@@ -3688,18 +3688,48 @@ class OverlayShell(QObject):
             logging.debug("overlay: 切换动画失败 %s", name, exc_info=True)
             return False
 
-    def apply_crosspet_costume(self, character_id: str, pose: str, image) -> None:
-        """按 CrossPet 当前角色盖立绘；image 为 None 时恢复肥鱼。"""
+    def apply_crosspet_costume(
+        self,
+        character_id: str,
+        pose: str,
+        image,
+        meta: dict | None = None,
+    ) -> None:
+        """按 CrossPet 当前角色盖立绘；image 为 None 时恢复肥鱼。
+
+        ``meta`` 可选：name / sessions / session_poses（浮动窗与脚下名牌）。
+        """
+        meta = meta if isinstance(meta, dict) else {}
         token = f"{character_id}:{pose}" if image is not None else ""
+        name = str(meta.get("name") or character_id or "")
+        sessions = int(meta.get("sessions") or 0)
+        session_poses = meta.get("session_poses") or []
+        if not isinstance(session_poses, list):
+            session_poses = []
         for sprite in self._all_sprites():
             setter = getattr(sprite, "set_crosspet_costume", None)
             if callable(setter):
                 try:
-                    setter(image, token=token)
+                    setter(
+                        image,
+                        token=token,
+                        name=name,
+                        pose=pose,
+                        sessions=sessions,
+                        session_poses=session_poses,
+                    )
+                except TypeError:
+                    try:
+                        setter(image, token=token)
+                    except Exception:
+                        logging.debug("overlay: CrossPet 换装失败", exc_info=True)
                 except Exception:
                     logging.debug("overlay: CrossPet 换装失败", exc_info=True)
         if image is not None:
-            logging.info("CrossPet 换装 → %s (%s)", character_id, pose)
+            logging.info(
+                "CrossPet 换装 → %s (%s) sessions=%s",
+                character_id, pose, sessions,
+            )
         else:
             logging.info("CrossPet 换装 → 肥鱼")
 
@@ -6328,22 +6358,38 @@ class OverlayShell(QObject):
             return main_id
         return slot_manager.slot_to_instance_id(int(slot))
 
-    def open_settings_for(self, sprite=None) -> bool:
+    def open_settings_for(self, sprite=None, page: str | None = None) -> bool:
         """按被点 sprite 的 config 身份打开设置页（D13 落点）。
 
         返回 True = 已交给独立设置进程（与 ``AppShell.open_settings_process``
-        同义）。只认 AppShell 的 opener：拿不到（测试替身）或开关关闭 → False；
-        overlay 拓扑没有 PetWindow 可挂 parent，故不做进程内回退。
+        同义）。``page`` 可指定初始侧栏（如「接入 AI」）。
+
+        只认 AppShell 的 opener：拿不到（测试替身）或开关关闭 → 回退
+        ``PetInstance.open_modern_settings``（进程内对话框）；再不行才气泡提示。
 
         交不出去时必须给可见反馈（``_notify_settings_unavailable``）：菜单项看着
         可用、点下去毫无反应是最难自查的一类"坏了"。
         """
+        page = str(page).strip() if page else None
+        identity = _SettingsIdentity(self.sprite_instance_id(sprite))
         opener = getattr(getattr(self._instance, "shell", None),
                          "open_settings_process", None)
-        if not callable(opener):
-            return False
-        if bool(opener(_SettingsIdentity(self.sprite_instance_id(sprite)))):
-            return True
+        if callable(opener):
+            try:
+                if bool(opener(identity, page=page)):
+                    return True
+            except TypeError:
+                if bool(opener(identity)):
+                    return True
+        # 进程隔离关 / 拉起失败：走实例设置（可带 initial_page）
+        open_fn = getattr(self._instance, "open_modern_settings", None)
+        if callable(open_fn):
+            try:
+                open_fn(page)
+                return True
+            except TypeError:
+                open_fn()
+                return True
         self._notify_settings_unavailable()
         return False
 

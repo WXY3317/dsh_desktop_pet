@@ -598,6 +598,10 @@ class PetWindow(QWidget, WindowFeatureGateMixin):
         # CrossPet 按 Agent 换装立绘罩层（None = 用肥鱼帧）
         self._crosspet_costume_pm: QPixmap | None = None
         self._crosspet_costume_token: str = ""
+        self._crosspet_name: str = ""
+        self._crosspet_pose: str = ""
+        self._crosspet_sessions: int = 0
+        self._crosspet_session_poses: list = []
         self._frame_ready_emitted = False  # 首帧就绪信号（frame_ready）只发一次
         # 角色可见轮廓（窗口局部坐标）与逐像素命中缓存；贴边功能复用 _mask_bounds
         self._mask_bounds: QRect | None = None
@@ -2295,13 +2299,46 @@ class PetWindow(QWidget, WindowFeatureGateMixin):
             _paint_t0 = perfstats.clock()
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
-        # CrossPet 换装：有立绘罩层时盖住肥鱼帧
+        # CrossPet 换装：立绘+FX+名牌离屏合成后 Source 贴回（名牌底边拖影同 CrossPet #caption）
         if self._crosspet_costume_pm is not None and not self._crosspet_costume_pm.isNull():
+            from PySide6.QtGui import QColor, QImage
+
+            from .crosspet_fx import overlay_margin, paint_crosspet_overlays
+
             content_rect = _content_frame_rect(self)
+            l, t, r, b = overlay_margin(float(getattr(self, "scale", 1.0) or 1.0))
+            bounds = content_rect.adjusted(-l, -t, r, b).intersected(self.rect())
+            if bounds.isEmpty():
+                bounds = content_rect
+            dpr = max(1.0, float(self.devicePixelRatioF()))
+            pw = max(1, int(math.ceil(bounds.width() * dpr)))
+            ph = max(1, int(math.ceil(bounds.height() * dpr)))
+            img = QImage(pw, ph, QImage.Format.Format_ARGB32_Premultiplied)
+            img.setDevicePixelRatio(dpr)
+            img.fill(QColor(0, 0, 0, 0))
+            buf = QPainter(img)
+            buf.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+            buf.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            buf.translate(-bounds.x(), -bounds.y())
             pm = self._crosspet_costume_pm
             x = content_rect.x() + max(0, (content_rect.width() - pm.width()) // 2)
             y = content_rect.y() + max(0, content_rect.height() - pm.height())
-            painter.drawPixmap(x, y, pm)
+            buf.drawPixmap(x, y, pm)
+            try:
+                paint_crosspet_overlays(
+                    buf,
+                    content_rect,
+                    pose=getattr(self, "_crosspet_pose", "") or "idle",
+                    name=getattr(self, "_crosspet_name", "") or "",
+                    sessions=int(getattr(self, "_crosspet_sessions", 0) or 0),
+                    session_poses=getattr(self, "_crosspet_session_poses", None) or [],
+                    scale=float(getattr(self, "scale", 1.0) or 1.0),
+                )
+            except Exception:
+                logger.debug("CrossPet FX 绘制失败", exc_info=True)
+            buf.end()
+            painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
+            painter.drawImage(bounds.topLeft(), img)
             painter.end()
             if perfstats.ENABLED:
                 perfstats.time('paint.draw', perfstats.clock() - _paint_t0)
@@ -4090,18 +4127,47 @@ class PetWindow(QWidget, WindowFeatureGateMixin):
         """公开转发：请求切换角色（等价 _request_switch_character）。"""
         self._request_switch_character(character_id)
 
-    def set_crosspet_costume(self, image, *, token: str = "") -> None:
+    def set_crosspet_costume(
+        self,
+        image,
+        *,
+        token: str = "",
+        name: str = "",
+        pose: str = "",
+        sessions: int = 0,
+        session_poses: list | None = None,
+    ) -> None:
         """CrossPet 立绘罩层；image 为 None / 空图时恢复肥鱼帧。"""
         from PySide6.QtGui import QImage, QPixmap
 
         if image is None or (isinstance(image, QImage) and image.isNull()):
-            if self._crosspet_costume_pm is None and not self._crosspet_costume_token:
+            if (
+                self._crosspet_costume_pm is None
+                and not self._crosspet_costume_token
+                and not self._crosspet_name
+            ):
                 return
             self._crosspet_costume_pm = None
             self._crosspet_costume_token = ""
+            self._crosspet_name = ""
+            self._crosspet_pose = ""
+            self._crosspet_sessions = 0
+            self._crosspet_session_poses = []
             self.update()
             return
-        if token and token == self._crosspet_costume_token and self._crosspet_costume_pm is not None:
+        new_name = str(name or "")
+        new_pose = str(pose or "")
+        new_sessions = int(sessions or 0)
+        new_sp = [str(p) for p in (session_poses or []) if str(p).strip()]
+        if (
+            token
+            and token == self._crosspet_costume_token
+            and self._crosspet_costume_pm is not None
+            and new_name == self._crosspet_name
+            and new_pose == self._crosspet_pose
+            and new_sessions == self._crosspet_sessions
+            and new_sp == self._crosspet_session_poses
+        ):
             return
         if isinstance(image, QPixmap):
             pm = image
@@ -4113,6 +4179,10 @@ class PetWindow(QWidget, WindowFeatureGateMixin):
             pm = pm.scaledToHeight(target_h, Qt.TransformationMode.SmoothTransformation)
         self._crosspet_costume_pm = pm
         self._crosspet_costume_token = token
+        self._crosspet_name = new_name
+        self._crosspet_pose = new_pose
+        self._crosspet_sessions = new_sessions
+        self._crosspet_session_poses = new_sp
         self.update()
 
     def set_playback_speed(self, speed: float) -> None:

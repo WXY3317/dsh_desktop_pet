@@ -128,6 +128,11 @@ class PetSprite(QObject):
         # CrossPet 按 Agent 换装：非空时绘制立绘罩层，代替肥鱼 clip 帧
         self._crosspet_costume: QImage | None = None
         self._crosspet_costume_token: str = ""
+        self._crosspet_name: str = ""
+        self._crosspet_pose: str = ""
+        self._crosspet_sessions: int = 0
+        self._crosspet_session_poses: list[str] = []
+        self._crosspet_fx_phase_at: float = 0.0
         self._dragging = False
         self._drag_offset: QPointF | None = None
         # 拖拽轨迹（(monotonic_ts, x, y) 光标样本）：松手初速估算的输入，
@@ -695,12 +700,13 @@ class PetSprite(QObject):
         )
 
     def paint_bounds(self) -> QRect:
-        """当前绘制外接矩形（含探头旋转溢出）：角度 0 时恒等于 rect()。
+        """当前绘制外接矩形（含探头旋转溢出 / CrossPet 浮动窗与名牌）：角度 0
+        且无立绘罩层时恒等于 rect()。
 
         脏上报与 advance 的 old/new 都用它——旋转让绘制溢出 rect()，只报
         rect() 会在 45° 姿态的旋转角上留残影；同时它恒包含 rect()，保证
-        overlay.paintEvent 的 ``region.intersects(sprite.rect())`` 闸门不会
-        漏画。角度 0 时无额外计算成本。
+        overlay.paintEvent 的相交闸门不会漏画。角度 0 且无 CrossPet 罩层时
+        无额外计算成本。
         """
         # 热路径直接读惰性字段（一次属性访问，省去 property 调用；见
         # set_throw_rotation）：抛掷角为 0 时与改造前路径同成本。
@@ -711,12 +717,20 @@ class PetSprite(QObject):
             # 相加，故投影外接矩形直接按 (探头角 + 抛掷角) 算。抛掷角为 0 时
             # 不进本分支，下面保持改造前的零成本路径。
             rect = self.rect()
-            return rotated_region_bounds(
+            bounds = rotated_region_bounds(
                 rect, rect, self._probe_angle + throw).united(rect)
-        rect = self.rect()
-        if abs(self._probe_angle) < 1e-6:
-            return rect
-        return rotated_region_bounds(rect, rect, self._probe_angle).united(rect)
+        else:
+            rect = self.rect()
+            if abs(self._probe_angle) < 1e-6:
+                bounds = rect
+            else:
+                bounds = rotated_region_bounds(rect, rect, self._probe_angle).united(rect)
+        if self._crosspet_costume is not None:
+            from .crosspet_fx import overlay_margin
+
+            l, t, r, b = overlay_margin(self.scale)
+            bounds = bounds.adjusted(-l, -t, r, b)
+        return bounds
 
     def set_probe_pose(self, angle_deg: float, exposure: float) -> None:
         """写入探头姿态（角度 + 曝光）并按既有脏矩形通道上报。
@@ -1065,8 +1079,15 @@ class PetSprite(QObject):
             if self._squash_progress >= 1.0:
                 self._squash_progress = None
             squashing = True  # 收势帧也要再画一次（回正）
+        # CrossPet 浮动窗 / 光晕微动：约 10fps 刷脏，立绘 webp 本身静止时也能活起来
+        fx_tick = False
+        if self._crosspet_costume is not None:
+            now = self._clock()
+            if now - self._crosspet_fx_phase_at >= 0.05:
+                self._crosspet_fx_phase_at = now
+                fx_tick = True
         new = self.paint_bounds()
-        if new != old or self._frame_dirty or self._squash_progress is not None or squashing:
+        if new != old or self._frame_dirty or self._squash_progress is not None or squashing or fx_tick:
             self._frame_dirty = False
             self._last_reported_rect = new
             return (old, new)
@@ -1176,18 +1197,46 @@ class PetSprite(QObject):
         self._frame_sig = sig
         return True
 
-    def set_crosspet_costume(self, image: QImage | None, *, token: str = "") -> None:
-        """CrossPet 立绘罩层：非空则绘制立绘；None 恢复肥鱼 clip。"""
+    def set_crosspet_costume(
+        self,
+        image: QImage | None,
+        *,
+        token: str = "",
+        name: str = "",
+        pose: str = "",
+        sessions: int = 0,
+        session_poses: list | None = None,
+    ) -> None:
+        """CrossPet 立绘罩层：非空则绘制立绘；None 恢复肥鱼 clip。
+
+        ``name`` / ``pose`` / ``sessions`` 供浮动窗与脚下名牌；肥鱼时清空。
+        """
         if image is not None and image.isNull():
             image = None
         new_token = token if image is not None else ""
-        if image is self._crosspet_costume and new_token == self._crosspet_costume_token:
+        new_name = str(name or "") if image is not None else ""
+        new_pose = str(pose or "") if image is not None else ""
+        new_sessions = int(sessions or 0) if image is not None else 0
+        new_sp = [str(p) for p in (session_poses or []) if str(p).strip()] if image is not None else []
+        same_image = image is self._crosspet_costume and new_token == self._crosspet_costume_token
+        same_meta = (
+            new_name == self._crosspet_name
+            and new_pose == self._crosspet_pose
+            and new_sessions == self._crosspet_sessions
+            and new_sp == self._crosspet_session_poses
+        )
+        if same_image and same_meta:
             return
         old = self.paint_bounds()
-        self._crosspet_costume = image.copy() if image is not None else None
-        self._crosspet_costume_token = new_token
-        self._frame_sig = None
-        self._rebuild_pixmap()
+        if not same_image:
+            self._crosspet_costume = image.copy() if image is not None else None
+            self._crosspet_costume_token = new_token
+            self._frame_sig = None
+            self._rebuild_pixmap()
+        self._crosspet_name = new_name
+        self._crosspet_pose = new_pose
+        self._crosspet_sessions = new_sessions
+        self._crosspet_session_poses = new_sp
         new = self.paint_bounds()
         self._notify_dirty(old, new)
 
@@ -1221,6 +1270,12 @@ class PetSprite(QObject):
         self._rebuild_pixmap()
         if self._pixmap is None:
             return
+        # CrossPet：立绘+浮动窗+名牌整块离屏合成后 Source 贴回。
+        # Win 分层透明窗脏区擦不干净时，名牌底边会拖一条横影（CrossPet 自己
+        # 也在 #caption 注释里提过）；整块 Source 替换 alpha 才能根治。
+        if self._crosspet_costume is not None:
+            self._paint_crosspet_composited(painter)
+            return
         # 抛掷旋转（pet/sprite_throw_egg 彩蛋）：先入栈（外层），原有探头旋转
         # 在内层；同一旋转中心 → 合成等价于「探头角 + 抛掷角」（paint_bounds
         # 同口径）。角度 0（非彩蛋稳态）只多一次惰性字段读取、不进任何变换，
@@ -1232,13 +1287,71 @@ class PetSprite(QObject):
         begin_rotation(painter, self.rect(), angle)
         try:
             if self._squash_progress is not None:
-                painter.drawPixmap(self._squashed_rect(), self._pixmap)
+                dest = self._squashed_rect()
+                painter.drawPixmap(dest, self._pixmap)
             else:
+                dest = self.rect()
                 painter.drawPixmap(self.pos, self._pixmap)
         finally:
             end_rotation(painter, angle)
         if abs(throw_angle) >= 1e-6:  # 与上面的 begin 配对出栈
             self._end_throw_rotation(painter, throw_angle)
+
+    def _paint_crosspet_composited(self, painter: QPainter) -> None:
+        """CrossPet 罩层：paint_bounds → 透明缓冲 → Source 贴回 overlay。"""
+        from PySide6.QtGui import QColor, QImage
+
+        bounds = self.paint_bounds()
+        if bounds.isEmpty() or bounds.width() <= 0 or bounds.height() <= 0:
+            return
+        dpr = max(1.0, float(self._dpr or 1.0))
+        pw = max(1, int(math.ceil(bounds.width() * dpr)))
+        ph = max(1, int(math.ceil(bounds.height() * dpr)))
+        img = QImage(pw, ph, QImage.Format.Format_ARGB32_Premultiplied)
+        img.setDevicePixelRatio(dpr)
+        img.fill(QColor(0, 0, 0, 0))
+
+        buf = QPainter(img)
+        buf.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        buf.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+        buf.translate(-bounds.x(), -bounds.y())
+        throw_angle = self._throw_angle
+        if abs(throw_angle) >= 1e-6:
+            self._begin_throw_rotation(buf, throw_angle)
+        angle = self._probe_angle
+        begin_rotation(buf, self.rect(), angle)
+        try:
+            if self._squash_progress is not None:
+                dest = self._squashed_rect()
+                buf.drawPixmap(dest, self._pixmap)
+            else:
+                dest = self.rect()
+                buf.drawPixmap(self.pos, self._pixmap)
+            self._paint_crosspet_fx(buf, dest)
+        finally:
+            end_rotation(buf, angle)
+        if abs(throw_angle) >= 1e-6:
+            self._end_throw_rotation(buf, throw_angle)
+        buf.end()
+
+        painter.save()
+        painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
+        painter.drawImage(bounds.topLeft(), img)
+        painter.restore()
+
+    def _paint_crosspet_fx(self, painter: QPainter, dest: QRect) -> None:
+        """立绘上叠 CrossPet 光晕 / 浮动窗 / 名牌（肥鱼路径不进这里）。"""
+        from .crosspet_fx import paint_crosspet_overlays
+
+        paint_crosspet_overlays(
+            painter,
+            dest,
+            pose=self._crosspet_pose or "idle",
+            name=self._crosspet_name,
+            sessions=self._crosspet_sessions,
+            session_poses=self._crosspet_session_poses,
+            scale=self.scale,
+        )
 
     def alpha_at(self, local: QPoint | QPointF) -> int:
         """sprite 局部**逻辑**坐标处的 alpha（0-255）。镜像已烘焙进缓存帧，无需再翻转。

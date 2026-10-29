@@ -332,16 +332,29 @@ class SpriteMenuFacade:
 
     @property
     def on_open_modern_settings(self):
-        """「桌宠设置」：``OverlayShell.open_settings_for``（D13 逐 sprite 身份）。
+        """「桌宠设置」/「接入 AI…」：``OverlayShell.open_settings_for``（D13 逐 sprite）。
 
         必须闭包绑定本次菜单的作用对象：``open_settings_for`` 的默认参数是"主
         sprite"，直接把它交出去会让右击子肥鱼的设置入口静默打开主宠配置。
+
+        可接收可选页面名（如 ``接入 AI``）：右键「接入 AI…」会 ``callback("接入 AI")``，
+        旧 ``lambda: opener(sprite)`` 一接到参数就 TypeError，表现为点击无反应。
         """
         opener = getattr(self._shell, "open_settings_for", None)
         if not callable(opener):
             return None
         sprite = self.sprite
-        return lambda: opener(sprite)
+
+        def _open(page=None, *args, **kwargs):
+            # 兼容 add_action 直接连信号（无参）与 ``callback("接入 AI")``（带页名）
+            if page is None and args:
+                page = args[0]
+            try:
+                return opener(sprite, page=page)
+            except TypeError:
+                return opener(sprite)
+
+        return _open
 
     @property
     def on_look_screen(self):

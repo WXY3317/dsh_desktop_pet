@@ -743,10 +743,26 @@ class OverlayWindow(QWidget):
     def paintEvent(self, event) -> None:
         painter = QPainter(self)
         region = event.region()
+        # 透明分层窗：脏区重绘不会自动擦旧像素。CrossPet 浮动窗/名牌在
+        # paint_bounds 里微动时，若不先 Clear 会留下竖直拖影（用户实测）。
+        # 只清本轮脏区相交的那一段，避免整窗闪一下。
+        from PySide6.QtGui import QColor
+
+        painter.save()
+        if not region.isEmpty():
+            # 整段绘制都 clip 在脏区：Source 擦除 + sprite 自清 paint_bounds
+            # 都不会越界抹掉未 dirty 的邻居。Win 分层透明窗上 Source 比 Clear 稳。
+            painter.setClipRegion(region)
+            painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
+            painter.fillRect(region.boundingRect(), QColor(0, 0, 0, 0))
+            painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
         for sprite in self.sprites:  # 列表序 = z-order：先画底层，尾部最上
             if not getattr(sprite, "visible", True):
                 continue  # M14：隐藏 sprite 跳过绘制（脏区域照旧被覆盖擦除）
-            if region.intersects(sprite.rect()):
+            # 粗筛用 paint_bounds：CrossPet 浮动窗/名牌、探头旋转会溢出 rect()
+            bounds = (sprite.paint_bounds() if hasattr(sprite, "paint_bounds")
+                      else sprite.rect())
+            if region.intersects(bounds):
                 sprite.paint(painter)
         # 跨屏投影：不属于本窗、但身体有一部分落在本屏的那只，按映射平移重画。
         # 画在本窗自己的 sprite 之上（正在被拖的那只是活动对象，压在别人上面）。
@@ -768,6 +784,7 @@ class OverlayWindow(QWidget):
             finally:
                 painter.restore()
         self._paint_slingshot(painter)  # 瞄准 UI 层（橡皮带 + 轨迹预览，最上）
+        painter.restore()
         painter.end()
 
     # ---------------------------------------------------------------- 命中与鼠标路由

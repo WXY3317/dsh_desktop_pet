@@ -5330,27 +5330,87 @@ def main(argv: list[str] | None = None, enable_chat: bool = True) -> int:
         try:
             from .crosspet_follow import start_follow
 
-            def _on_crosspet_costume(character: str, pose: str, image) -> None:
+            def _on_crosspet_costume(character: str, pose: str, image, meta=None) -> None:
+                meta = meta if isinstance(meta, dict) else {}
                 overlay = getattr(controller, "_overlay_shell", None)
                 if overlay is not None and hasattr(overlay, "apply_crosspet_costume"):
-                    overlay.apply_crosspet_costume(character, pose, image)
+                    try:
+                        overlay.apply_crosspet_costume(character, pose, image, meta)
+                    except TypeError:
+                        overlay.apply_crosspet_costume(character, pose, image)
+                    # 立绘罩层盖住肥鱼时，仍用联动动作链推一下（底层 clip 在切回
+                    # deepseek 时更跟手；罩层姿态本身由 webp 换）。
+                    if image is None and pose:
+                        _drive_fish_pose_anim(overlay, pose)
+                    elif image is not None and hasattr(overlay, "mark_activity"):
+                        try:
+                            overlay.mark_activity()
+                        except Exception:
+                            pass
                     return
                 win = getattr(getattr(controller, "instance", None), "win", None)
                 setter = getattr(win, "set_crosspet_costume", None) if win is not None else None
                 if callable(setter):
-                    setter(image, token=f"{character}:{pose}" if image is not None else "")
+                    token = f"{character}:{pose}" if image is not None else ""
+                    try:
+                        setter(
+                            image,
+                            token=token,
+                            name=str(meta.get("name") or character or ""),
+                            pose=pose,
+                            sessions=int(meta.get("sessions") or 0),
+                            session_poses=list(meta.get("session_poses") or []),
+                        )
+                    except TypeError:
+                        setter(image, token=token)
+
+            def _drive_fish_pose_anim(overlay, pose: str) -> None:
+                """肥鱼模式：按 CrossPet 姿态点播一只「acts」忙碌动画（agent_link 同池）。"""
+                pose = str(pose or "")
+                if pose in ("idle", "sleeping", "happy", "proud", ""):
+                    idle = getattr(overlay, "request_link_idle", None)
+                    if callable(idle):
+                        try:
+                            idle()
+                        except Exception:
+                            pass
+                    return
+                req = getattr(overlay, "request_link_anim", None)
+                if not callable(req):
+                    return
+                cats = getattr(overlay, "cats", None) or {}
+                acts = list(cats.get("acts") or [])
+                if not acts:
+                    return
+                # 关键词贴近姿态；找不到就轮换池里下一个
+                keywords = {
+                    "thinking": ("思考", "冒泡", "写代码"),
+                    "listening": ("思考", "冒泡"),
+                    "reading": ("清点", "归档", "阅读"),
+                    "writing": ("写代码", "写"),
+                    "running": ("忙碌", "点按", "踱步"),
+                    "searching": ("忙碌", "点按"),
+                    "asking": ("踱步", "张望"),
+                    "oops": ("叹气", "垂头"),
+                    "surprised": ("吓", "惊"),
+                }.get(pose, ("忙碌", "思考", "写代码"))
+                pick = next((a for a in acts if any(k in a for k in keywords)), None)
+                if pick is None:
+                    pick = acts[int(time.time()) % len(acts)]
+                try:
+                    req(pick)
+                except Exception:
+                    logging.debug("CrossPet→肥鱼动作失败", exc_info=True)
 
             def _on_crosspet_speech(name: str, line: str) -> None:
                 text = str(line or "").strip()
                 if not text:
                     return
                 overlay = getattr(controller, "_overlay_shell", None)
-                win = None
-                if overlay is not None:
-                    win = getattr(overlay, "primary_window", None) or getattr(overlay, "win", None)
-                if win is None:
+                show = getattr(overlay, "show_bubble", None) if overlay is not None else None
+                if not callable(show):
                     win = getattr(getattr(controller, "instance", None), "win", None)
-                show = getattr(win, "show_bubble", None) if win is not None else None
+                    show = getattr(win, "show_bubble", None) if win is not None else None
                 if callable(show):
                     try:
                         show(text, duration_ms=4500)

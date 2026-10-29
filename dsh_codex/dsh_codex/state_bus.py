@@ -240,6 +240,10 @@ class StateBus:
             pose = str(chosen.get("pose") or "idle")
             tool = str(chosen.get("tool") or "")
             event = str(chosen.get("event") or "")
+            # CrossPet 常把下一拍姿态写在 after（工具进行中 pose 还停在 thinking）
+            after = str(chosen.get("after") or "")
+            if after and after not in ("", "idle") and pose in ("thinking", "listening", "busy"):
+                pose = after
             ts = float(chosen.get("ts") or 0)
             model = str(chosen.get("model") or "")
             source = str(chosen.get("_from") or "state")

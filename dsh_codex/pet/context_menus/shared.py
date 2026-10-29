@@ -821,11 +821,20 @@ def add_agent_link_menu(menu: QMenu, pet) -> None:
     callback = getattr(pet, "on_open_modern_settings", None)
     if not callable(callback):
         return None
+
+    def _open_ai_integrate() -> None:
+        try:
+            callback("接入 AI")
+        except TypeError:
+            # 旧 facade 不接页名：至少打开设置总页，避免点击完全无反应
+            callback()
+
     return add_action(
         menu,
         "接入 AI…",
         "automation",
-        lambda: callback("接入 AI"),
+        _open_ai_integrate,
+        close_on_trigger=True,
     )
 
 
