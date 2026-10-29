@@ -2,7 +2,7 @@
 
 读 %LOCALAPPDATA%\\CrossPet\\state\\*-state.json（以及本机 dsh_codex 状态目录），
 往桌宠数据目录的 agent-events/crosspet.jsonl 追加六态事件。
-桌宠侧请打开「Agent 联动 → CrossPet」，或依赖本模块首次写入时登记的自定义 Agent。
+桌宠侧请用设置「接入 AI」装好钩子；本模块首次写入时会自动登记 CrossPet 通道。
 """
 
 from __future__ import annotations
@@ -59,7 +59,11 @@ def crosspet_state_dirs() -> list[Path]:
 
 
 def ensure_custom_agent(config) -> None:
-    """在 config.json 的 agent_link.custom_agents 里登记 CrossPet，并打开开关。"""
+    """在 config.json 的 agent_link.custom_agents 里登记 CrossPet，并打开开关。
+
+    AgentLinkManager / 右键菜单读的是扁平 ``agent_link.crosspet``，不只是
+    ``enabled["crosspet"]``——两处都写，避免只登记却不开监视。
+    """
     try:
         root = config.get("agent_link")
         if not isinstance(root, dict):
@@ -79,6 +83,7 @@ def ensure_custom_agent(config) -> None:
         enabled.setdefault("crosspet", True)
         root["enabled"] = enabled
         root.setdefault("enabled_master", True)
+        root["crosspet"] = True
         config.set("agent_link", root)
         config.save()
     except Exception:

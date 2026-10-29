@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import logging
+import random
 import time
 from pathlib import Path
 
@@ -75,9 +76,12 @@ class CrossPetFollow(QObject):
     """轮询 CrossPet 状态，发出 (character_id, pose, QImage|None)。
 
     ``image`` 为 None 表示回到肥鱼（清掉立绘罩层）。
+    姿态变化时另发 ``speech_changed(character_name, line)``，台词取自
+    ``characters/<id>/character.json`` 的 lines（与 CrossPet 气泡同源）。
     """
 
     costume_changed = Signal(str, str, object)  # character, pose, QImage|None
+    speech_changed = Signal(str, str)  # display_name, line
 
     def __init__(self, config, parent=None) -> None:
         super().__init__(parent)
@@ -86,6 +90,7 @@ class CrossPetFollow(QObject):
         self._characters = {}
         self._foreground_host: str | None = None
         self._last_key: tuple | None = None
+        self._last_speech_key: tuple | None = None
         self._timer = QTimer(self)
         self._timer.setInterval(350)
         self._timer.timeout.connect(self._tick)
@@ -189,13 +194,40 @@ class CrossPetFollow(QObject):
             return
         self._last_key = token
         self.costume_changed.emit(cid, pose, image)
+        self._maybe_speak(cid, pose)
+
+    def _maybe_speak(self, cid: str, pose: str) -> None:
+        """姿态切换时冒一句 CrossPet 角色台词（idle/sleeping 少说）。"""
+        if not cid or cid in self._fish_ids():
+            return
+        if pose in ("idle", "sleeping", ""):
+            return
+        speech_key = (cid, pose)
+        if speech_key == self._last_speech_key:
+            return
+        self._last_speech_key = speech_key
+        char = self._characters.get(cid)
+        if char is None:
+            return
+        pool = []
+        if getattr(char, "lines", None):
+            pool = list(char.lines.get(pose) or [])
+        if not pool:
+            line = char.line(pose, salt=random.randint(0, 9999)) if hasattr(char, "line") else ""
+        else:
+            line = random.choice(pool)
+        line = str(line or "").strip()
+        if not line:
+            return
+        name = str(getattr(char, "name", None) or cid)
+        self.speech_changed.emit(name, line)
 
 
 _follow: CrossPetFollow | None = None
 
 
-def start_follow(config, *, on_costume=None) -> CrossPetFollow | None:
-    """启动跟随；``on_costume(character, pose, image)`` 在 GUI 线程回调。"""
+def start_follow(config, *, on_costume=None, on_speech=None) -> CrossPetFollow | None:
+    """启动跟随；``on_costume(character, pose, image)`` / ``on_speech(name, line)`` 在 GUI 线程回调。"""
     global _follow
     from PySide6.QtWidgets import QApplication
 
@@ -210,6 +242,12 @@ def start_follow(config, *, on_costume=None) -> CrossPetFollow | None:
         except (TypeError, RuntimeError):
             pass
         _follow.costume_changed.connect(on_costume)
+    if on_speech is not None:
+        try:
+            _follow.speech_changed.disconnect(on_speech)
+        except (TypeError, RuntimeError):
+            pass
+        _follow.speech_changed.connect(on_speech)
     _follow.start()
     return _follow
 

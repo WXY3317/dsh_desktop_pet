@@ -5340,7 +5340,49 @@ def main(argv: list[str] | None = None, enable_chat: bool = True) -> int:
                 if callable(setter):
                     setter(image, token=f"{character}:{pose}" if image is not None else "")
 
-            start_follow(config, on_costume=_on_crosspet_costume)
+            def _on_crosspet_speech(name: str, line: str) -> None:
+                text = str(line or "").strip()
+                if not text:
+                    return
+                overlay = getattr(controller, "_overlay_shell", None)
+                win = None
+                if overlay is not None:
+                    win = getattr(overlay, "primary_window", None) or getattr(overlay, "win", None)
+                if win is None:
+                    win = getattr(getattr(controller, "instance", None), "win", None)
+                show = getattr(win, "show_bubble", None) if win is not None else None
+                if callable(show):
+                    try:
+                        show(text, duration_ms=4500)
+                    except TypeError:
+                        show(text)
+                # AI 干活自动出现：隐藏中则恢复显示（与 CrossPet ai-autostart 同口径）
+                try:
+                    from . import crosspet_integrate as _cpi
+
+                    if not _cpi.ai_autostart_enabled():
+                        return
+                except Exception:
+                    return
+                for target in (overlay, win, getattr(controller, "instance", None)):
+                    if target is None:
+                        continue
+                    reveal = getattr(target, "set_pet_visible", None) or getattr(target, "show_pet", None)
+                    if callable(reveal):
+                        try:
+                            reveal(True)
+                        except TypeError:
+                            try:
+                                reveal()
+                            except Exception:
+                                pass
+                        break
+
+            start_follow(
+                config,
+                on_costume=_on_crosspet_costume,
+                on_speech=_on_crosspet_speech,
+            )
             logging.info("已启动 CrossPet 按 Agent 换装")
         except Exception:
             logging.debug("CrossPet 换装未启动", exc_info=True)

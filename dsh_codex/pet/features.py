@@ -451,10 +451,10 @@ FEATURES: dict[str, FeatureSpec] = {
     #   （agent_link.py:5547-5579），所以记 True。
     "agent_link": FeatureSpec(
         id="agent_link",
-        name="Agent 联动",
-        desc="把 DSH、Claude Code、Cursor、OpenCode 的工作进度接到桌宠身上。",
+        name="接入 AI（后台）",
+        desc="后台通道：设置里请用「接入 AI」装 CrossPet 钩子；关掉本模块会停掉旧 JSONL 联动监视，换装跟随仍可用。",
         category=CATEGORY_LINK,
-        search_aliases=("Agent", "联动", "DSH", "Claude", "Cursor", "OpenCode", "harness"),
+        search_aliases=("Agent", "联动", "接入 AI", "CrossPet", "DSH", "Claude", "Cursor", "OpenCode", "harness"),
         requires=(),
         optional_deps=(),
         menu_action_ids=("agent_link", "agent_cost"),
@@ -480,7 +480,7 @@ FEATURES: dict[str, FeatureSpec] = {
         needs_paid=False,
         needs_external_process=True,  # 装桥走 pnpm 子进程（agent_link.py:2622-2711）
         batch=BATCH_THIRD,
-        entry_names=("「Agent 联动」与状态气泡、「消费统计」",),
+        entry_names=("设置「接入 AI」、CrossPet 状态桥",),
     ),
     # 灵动岛 dynamic_island（含 FPS、余额两个子能力）—— ENTRY-INVENTORY §dynamic_island
     #   菜单：registry.py:357（balance）、406-411（network_info）。岛本身是进程级窗口，

@@ -88,7 +88,7 @@ ACTION_LABELS = {
     "memory_trim": "回收内存",
     "harness": "启动 DeepSeek Harness", "deepseek_web": "打开网页版 DeepSeek",
     "check_update": "检查更新", "github_project": "GitHub 项目页",
-    "quark_download": "夸克网盘下载", "agent_link": "Agent 联动",
+    "quark_download": "夸克网盘下载", "agent_link": "接入 AI…",
     "proactive_screen": "主动识屏", "todo_panel": "待办提醒",
     "quiet_mode": "免打扰",
     "weather": "查看天气", "weather_cities": "天气城市",

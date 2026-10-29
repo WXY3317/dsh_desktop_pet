@@ -813,33 +813,20 @@ def end_quiet_mode(pet) -> list[str]:
 
 
 def add_agent_link_menu(menu: QMenu, pet) -> None:
-    """Agent 联动二级菜单（4 个 Agent 独立开关 + 自定义 Agent 三级子菜单 + 气泡提醒选项，失败/拒绝自动回滚勾选）。"""
-    sub = add_submenu(menu, "Agent 联动", None)
-    agent_cfg = dict(pet.cfg.get('agent_link', {}))
-    for agent_key, agent_label in (
-        ('dsh', 'DeepSeek Harness (DSH)'),
-        ('claude', 'Claude Code'),
-        ('cursor', 'Cursor'),
-        ('opencode', 'OpenCode'),
-    ):
-        act = sub.addAction(agent_label)
-        act.setCheckable(True)
-        act.setChecked(bool(agent_cfg.get(agent_key, False)))
-        act.toggled.connect(lambda on, k=agent_key, a=act: pet.toggle_agent_link(k, on, a))
-    # 自定义联动 Agent（config.json 的 agent_link.custom_agents，只读监听）：
-    # 收进三级子菜单，避免用户配了多个自定义通道后把联动菜单撑长。
-    custom_items = [
-        item for item in (agent_cfg.get('custom_agents') or [])
-        if str(item.get('key') or '')
-    ]
-    if custom_items:
-        custom_sub = add_submenu(sub, "自定义联动 Agent", None)
-        for item in custom_items:
-            key = str(item.get('key'))
-            act = custom_sub.addAction(str(item.get('name') or key))
-            act.setCheckable(True)
-            act.setChecked(bool(agent_cfg.get(key, False)))
-            act.toggled.connect(lambda on, k=key, a=act: pet.toggle_agent_link(k, on, a))
+    """原「Agent 联动」菜单入口：改为打开设置「接入 AI」（CrossPet 钩子接入）。
+
+    旧的 DSH/Claude/Cursor/OpenCode 勾选面已从用户路径撤下；后台 agent_link
+    模块与 CrossPet 状态桥仍可运行。
+    """
+    callback = getattr(pet, "on_open_modern_settings", None)
+    if not callable(callback):
+        return None
+    return add_action(
+        menu,
+        "接入 AI…",
+        "automation",
+        lambda: callback("接入 AI"),
+    )
 
 
 def build_size_menu(menu: QMenu, pet, *, icons: bool = True) -> QMenu:

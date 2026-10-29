@@ -84,6 +84,7 @@ SETTINGS_DOMAIN_NAV = (
     ("桌面组件", "island"),
     ("功能", "template"),
     ("AI 与对话", "chat"),
+    ("接入 AI", "automation"),
     ("自动化与联动", "automation"),
     ("语音", "sound"),
     ("文件识别", "file"),

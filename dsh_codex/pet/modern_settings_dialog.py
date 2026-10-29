@@ -174,6 +174,7 @@ from .persona_template import (
 )
 from . import settings_default_marks
 from .file_interpret import settings as settings_file_interpret
+from . import settings_ai_integrate
 from . import settings_interaction
 from .music import settings as settings_music
 from . import feature_activation as _fa
@@ -369,6 +370,8 @@ class ModernSettingsDialog(QDialog):
         self._build_pet_controls()
         # 「文件识别」域控件在本模块构建（行数预算原因），见 settings_file_interpret。
         self._build_file_interpret_controls()
+        # 「接入 AI」域：CrossPet 钩子接入 + 换装跟随（settings_ai_integrate）。
+        settings_ai_integrate.create_ai_integrate_controls(self)
         # 「音乐播放器路径」控件同样在本模块构建（行数预算原因），见 settings_music。
         settings_music.create_music_player_controls(self)
         # 「随桌宠启动 dsh 服务」开关（origin/main #80 合入带回）：构建留在
@@ -2098,48 +2101,24 @@ class ModernSettingsDialog(QDialog):
             phrases_box.add_group("事件气泡文案", phrase_rows)
         phrases_box.set_expanded(False)
         self.dialogue_phrases_box = phrases_box
-        # 「Agent 联动」折叠框只装「提示音效」子组（默认折叠）；「消费统计」已独立成
-        # 一级分组留在框外（见本域 sections 表）。用现成的 CollapsibleGroup.add_group。
-        agent_box = CollapsibleGroup("Agent 联动", self)
+        # 旧「Agent 联动」用户面已改由「接入 AI」承担。音效 / 消费统计行仍 claim
+        # 进隐藏折叠框（父=对话框），避免旧页 deleteLater 连坐销毁控件，也不挂
+        # 进自动化域侧栏。
         agent_cost_rows = [
             SettingRow("agent_cost", "显示本轮消费",
                        "Agent 每轮结束时查询一次余额，与开始时的余额相减得出本轮消费。"
                        "仅 DeepSeek 提供余额接口；余额精度为分，不足 ¥0.01 的消耗测不出。",
                        self.agent_cost_check),
         ]
-        crosspet_follow_rows = [
-            SettingRow(
-                "crosspet_follow_character",
-                "按 Agent 换装（CrossPet）",
-                "跟着当前 AI / 前台宿主换成 Claude、GPT、Grok 等立绘；DeepSeek 仍用肥鱼动画。",
-                self.crosspet_follow_check,
-            ),
-            SettingRow(
-                "crosspet_follow_apps",
-                "跟着前台 AI 换人",
-                "切到 Cursor / Codex / Claude 等窗口时优先换成对应角色。",
-                self.crosspet_follow_apps_check,
-            ),
-            SettingRow(
-                "crosspet_follow_events",
-                "跟着干活事件换人",
-                "后台 Agent 在干活时也可以把她换成正在干活的那家（前台 AI 优先）。",
-                self.crosspet_follow_events_check,
-            ),
-        ]
-        agent_box.add_group("CrossPet 换装", crosspet_follow_rows)
-        agent_box.add_group("提示音效", claim_prefix("agent_sound_"))
-        # 默认折叠：6 行提示音效不该首屏铺开；消费统计是独立一级分组，留在框外。
+        agent_box = CollapsibleGroup("Agent 联动", self)
+        agent_sound_rows = claim_prefix("agent_sound_")
+        agent_box.add_group("提示音效", agent_sound_rows)
+        agent_box.add_group("消费统计", agent_cost_rows)
         agent_box.set_expanded(False)
+        agent_box.setVisible(False)
         self.agent_link_box = agent_box
-        if not _fa.is_active("agent_link"):
-            # 不进布局的顶层子控件会浮在对话框 (0,0)（用户实测「左上角莫名
-            # Agent 按钮」）——未挂载时必须显式隐藏
-            agent_box.setVisible(False)
-        # 这些行已被上面的折叠框认领，必须登记，否则会再落进「待分类」。
         claimed.update(agent_cost_rows)
-        claimed.update(crosspet_follow_rows)
-        claimed.update(claim_prefix("agent_sound_"))
+        claimed.update(agent_sound_rows)
         # dialogue_* 里的全局风格控件（表达风格、专属文案对象、弹窗文案模板 JSON）
         # 不是某个事件的气泡文案，已被 claim_prefix("dialogue_") 认领（不再进
         # leftovers），若不显式放回本域就会从设置页里彻底消失。
@@ -2147,15 +2126,12 @@ class ModernSettingsDialog(QDialog):
         # 待办模块未激活：行照常被 claim（防掉「待分类」并保有控件），但不挂进
         # 域页、不写回配置——重新激活后原样回来。
         todo_rows = claim("todo_reminder_enabled", "todo_reminder_lead_minutes", "todo_reminder_speak")
-        # Agent 联动模块未激活：折叠框与「消费统计」两处同样只 claim 不挂出。
         automation = page_content(
             [
                 *([("待办提醒", todo_rows)] if _fa.is_active("todo") else []),
                 # 「免打扰」两行在本模块构建（settings_quiet，行数预算原因）。
                 ("免打扰", settings_quiet.build_quiet_rows(self)),
                 *proactive_sections,
-                *([("消费统计", agent_cost_rows)] if _fa.is_active("agent_link") else []),
-                *([agent_box] if _fa.is_active("agent_link") else []),
                 ("文案风格与模板", ungated_dialogue_rows),
                 phrases_box,
             ]
@@ -2193,6 +2169,12 @@ class ModernSettingsDialog(QDialog):
         # 行在本模块构建（settings_file_interpret，行数预算原因），不走 claim。
         file_interpret = settings_file_interpret.build_file_interpret_page(self)
 
+        # 「接入 AI」域：CrossPet 钩子接入列表 + 换装跟随（替代旧 Agent 联动面）。
+        ai_integrate = settings_ai_integrate.build_ai_integrate_page(self)
+        page_ai = getattr(self, "_ai_integrate_page", None)
+        if page_ai is not None:
+            claimed.update(page_ai.claimed_rows())
+
         # 「功能」域（2026-10-21 新增）：功能模块的启用/停用卡片，内容本体在
         # pet/settings_features.py（行数预算原因，本文件只留接线）。staged 语义：
         # 卡片开关只改内存 pending 集，保存由 _write_config 末尾统一委托。
@@ -2217,6 +2199,7 @@ class ModernSettingsDialog(QDialog):
             "桌面组件": desktop_components,
             "功能": self._features_page,
             "AI 与对话": ai_sections,
+            "接入 AI": ai_integrate,
             "自动化与联动": automation,
             "语音": voice,
             "文件识别": file_interpret,
@@ -2502,9 +2485,7 @@ class ModernSettingsDialog(QDialog):
                     "music_lyric_lead_seconds", float(self.music_lyric_lead_spin.value())
                 )
             settings_music.save_source_settings(self)
-        # 消费统计归 Agent 联动模块：未激活时该行未挂出（控件随旧页销毁），键不写回
-        if _fa.is_active("agent_link") and getattr(self, "agent_cost_check", None) is not None:
-            self.config.set("agent_cost_enabled", self.agent_cost_check.isChecked())
+        # 消费统计：旧 Agent 联动面已隐藏，键保留盘上原值（不从隐藏控件写回）
         self.config.set("golden_spin_on_click", self.golden_spin_click_check.isChecked())
         self.config.set("golden_spin_direct", self.golden_spin_direct_check.isChecked())
         self.config.set("edge_probe_enabled", self.edge_probe_check.isChecked())
@@ -2561,25 +2542,8 @@ class ModernSettingsDialog(QDialog):
             self.config.set("dialogue_phrases", new_global)
         # 记住上次编辑层：下次打开设置直接回到该 Agent 专属层（未知值回落全局）
         self.config.set("dialogue_last_scope", str(getattr(self, "_dialogue_scope", "") or ""))
-        # Agent 联动音效写回：模块未激活时折叠框未挂出——判活先于任何控件
-        # 读取（旧页 deleteLater 会连坐销毁未搬走的行控件，先读就是
-        # RuntimeError；与 dynamic_island 同型），整个字典不写回。
-        if _fa.is_active("agent_link"):
-            agent_cfg = dict(self.config.get("agent_link", {}))
-            agent_cfg["sound_enabled"] = self.agent_sound_check.isChecked()
-            agent_cfg["sound_start_enabled"] = self.agent_sound_start_check.isChecked()
-            agent_cfg["sound_start_path"] = self.agent_sound_start_picker.text().strip() or "builtin:agent-start"
-            agent_cfg["sound_done_enabled"] = self.agent_sound_done_check.isChecked()
-            agent_cfg["sound_done_path"] = self.agent_sound_done_picker.text().strip() or "builtin:agent-done"
-            agent_cfg["sound_error_enabled"] = self.agent_sound_error_check.isChecked()
-            agent_cfg["sound_error_path"] = self.agent_sound_error_picker.text().strip() or "builtin:agent-error"
-            agent_cfg["sound_volume"] = float(self.agent_sound_volume_spin.value()) / 100.0
-            agent_cfg["sound_cooldown_seconds"] = float(self.agent_sound_cooldown_spin.value())
-            if getattr(self, "crosspet_follow_check", None) is not None:
-                agent_cfg["crosspet_follow_character"] = self.crosspet_follow_check.isChecked()
-                agent_cfg["crosspet_follow_apps"] = self.crosspet_follow_apps_check.isChecked()
-                agent_cfg["crosspet_follow_events"] = self.crosspet_follow_events_check.isChecked()
-            self.config.set("agent_link", agent_cfg)
+        # CrossPet 换装 / AI 自动出现：由「接入 AI」页写回（不再经 Agent 联动折叠框）。
+        settings_ai_integrate.save_ai_integrate_settings(self)
         # 模块未激活的组未挂进页面（见 automation 装配），其键不写回
         if _fa.is_active("todo"):
             self.config.set("todo_reminder_enabled", self.todo_reminder_check.isChecked())
