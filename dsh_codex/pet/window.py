@@ -598,6 +598,7 @@ class PetWindow(QWidget, WindowFeatureGateMixin):
         # CrossPet 按 Agent 换装立绘罩层（None = 用肥鱼帧）
         self._crosspet_costume_pm: QPixmap | None = None
         self._crosspet_costume_token: str = ""
+        self._crosspet_fx_pose: str = ""
         self._crosspet_name: str = ""
         self._crosspet_pose: str = ""
         self._crosspet_sessions: int = 0
@@ -2333,6 +2334,9 @@ class PetWindow(QWidget, WindowFeatureGateMixin):
                     sessions=int(getattr(self, "_crosspet_sessions", 0) or 0),
                     session_poses=getattr(self, "_crosspet_session_poses", None) or [],
                     scale=float(getattr(self, "scale", 1.0) or 1.0),
+                    fx_pose=getattr(self, "_crosspet_fx_pose", "")
+                    or getattr(self, "_crosspet_pose", "")
+                    or "idle",
                 )
             except Exception:
                 logger.debug("CrossPet FX 绘制失败", exc_info=True)
@@ -4136,6 +4140,7 @@ class PetWindow(QWidget, WindowFeatureGateMixin):
         pose: str = "",
         sessions: int = 0,
         session_poses: list | None = None,
+        fx_pose: str = "",
     ) -> None:
         """CrossPet 立绘罩层；image 为 None / 空图时恢复肥鱼帧。"""
         from PySide6.QtGui import QImage, QPixmap
@@ -4151,12 +4156,14 @@ class PetWindow(QWidget, WindowFeatureGateMixin):
             self._crosspet_costume_token = ""
             self._crosspet_name = ""
             self._crosspet_pose = ""
+            self._crosspet_fx_pose = ""
             self._crosspet_sessions = 0
             self._crosspet_session_poses = []
             self.update()
             return
         new_name = str(name or "")
         new_pose = str(pose or "")
+        new_fx = str(fx_pose or pose or "")
         new_sessions = int(sessions or 0)
         new_sp = [str(p) for p in (session_poses or []) if str(p).strip()]
         if (
@@ -4165,6 +4172,7 @@ class PetWindow(QWidget, WindowFeatureGateMixin):
             and self._crosspet_costume_pm is not None
             and new_name == self._crosspet_name
             and new_pose == self._crosspet_pose
+            and new_fx == getattr(self, "_crosspet_fx_pose", "")
             and new_sessions == self._crosspet_sessions
             and new_sp == self._crosspet_session_poses
         ):
@@ -4181,6 +4189,7 @@ class PetWindow(QWidget, WindowFeatureGateMixin):
         self._crosspet_costume_token = token
         self._crosspet_name = new_name
         self._crosspet_pose = new_pose
+        self._crosspet_fx_pose = new_fx
         self._crosspet_sessions = new_sessions
         self._crosspet_session_poses = new_sp
         self.update()

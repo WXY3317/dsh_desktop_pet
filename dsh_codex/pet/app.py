@@ -5360,6 +5360,7 @@ def main(argv: list[str] | None = None, enable_chat: bool = True) -> int:
                             pose=pose,
                             sessions=int(meta.get("sessions") or 0),
                             session_poses=list(meta.get("session_poses") or []),
+                            fx_pose=str(meta.get("fx_pose") or pose or ""),
                         )
                     except TypeError:
                         setter(image, token=token)

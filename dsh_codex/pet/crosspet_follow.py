@@ -255,6 +255,8 @@ class CrossPetFollow(QObject):
         tool = str(getattr(snap, "tool", "") or "")
         event = str(getattr(snap, "event", "") or "")
         pose = resolve_display_pose(raw_pose, tool=tool, event=event)
+        # 特效跟「干活姿态」（running/writing…）；立绘才可能被改成 busy_left
+        fx_pose = pose
         sessions = int(getattr(snap, "sessions", 0) or 0)
         session_poses: list[str] = []
         fish = self._fish_ids()
@@ -289,11 +291,14 @@ class CrossPetFollow(QObject):
                 "name": display_name,
                 "sessions": sessions,
                 "session_poses": list(session_poses),
+                # surroundings 用干活姿态（跑测试→终端），不被 busy_left 盖掉
+                "fx_pose": fx_pose,
             }
-            # session_poses 必须进 token：工具切换时姿态会变，否则侧窗卡在旧 kind
+            # fx_pose / session_poses 进 token：工具一切，右上角道具马上换
             token = (
                 cid,
                 pose,
+                fx_pose,
                 str(root) if root else "",
                 bool(image),
                 tool,

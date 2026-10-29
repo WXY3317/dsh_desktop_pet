@@ -3706,6 +3706,7 @@ class OverlayShell(QObject):
         session_poses = meta.get("session_poses") or []
         if not isinstance(session_poses, list):
             session_poses = []
+        fx_pose = str(meta.get("fx_pose") or pose or "")
         for sprite in self._all_sprites():
             setter = getattr(sprite, "set_crosspet_costume", None)
             if callable(setter):
@@ -3717,6 +3718,7 @@ class OverlayShell(QObject):
                         pose=pose,
                         sessions=sessions,
                         session_poses=session_poses,
+                        fx_pose=fx_pose,
                     )
                 except TypeError:
                     try:

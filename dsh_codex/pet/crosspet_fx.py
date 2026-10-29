@@ -137,28 +137,29 @@ def _win_frame(
 
 
 def _draw_terminal(painter: QPainter, rect: QRectF, phase: float) -> None:
+    """对齐 effects.js terminal：暗色窗 + `$ npm test` / `✓ 12 passed` / `$ git add .`。"""
     _win_frame(painter, rect, dark=True)
-    # 用色条模拟终端行（避免缺字库时画出 tofu 方块）
-    rows = [
-        (0.55, "#e8e8e8"),
-        (0.72, "#7CFC9A"),
-        (0.48, "#e5c07b"),
-        (0.64, "#61afef"),
+    lines = [
+        ("$ npm test", "#e8e8e8"),
+        ("✓ 12 passed", "#7CFC9A"),
+        ("$ git add .", "#e8e8e8"),
     ]
-    top = rect.y() + rect.height() * 0.30
-    row_h = rect.height() * 0.14
-    for i, (w, color) in enumerate(rows):
-        appear = (phase + i * 0.18) % 1.0
-        alpha = 1.0 if appear > 0.12 else max(0.15, appear / 0.12)
+    font = QFont("Consolas", max(7, int(rect.height() * 0.13)))
+    font.setStyleHint(QFont.StyleHint.Monospace)
+    painter.setFont(font)
+    top = rect.y() + rect.height() * 0.32
+    row_h = rect.height() * 0.20
+    for i, (text, color) in enumerate(lines):
+        # SMIL：按行延迟显现
+        appear = (phase - i * 0.25) % 1.0
+        alpha = 1.0 if appear > 0.08 else max(0.0, appear / 0.08)
         c = QColor(color)
         c.setAlphaF(alpha)
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(c)
-        y = top + i * row_h
-        # 提示符小块
-        painter.drawRoundedRect(QRectF(rect.x() + 8, y, 5, row_h * 0.4), 1.5, 1.5)
-        painter.drawRoundedRect(
-            QRectF(rect.x() + 16, y, (rect.width() - 26) * w, row_h * 0.4), 2, 2)
+        painter.setPen(c)
+        painter.drawText(
+            QPointF(rect.x() + 8, top + i * row_h + row_h * 0.55),
+            text,
+        )
 
 
 def _draw_viewer(painter: QPainter, rect: QRectF, phase: float) -> None:
@@ -411,19 +412,27 @@ def draw_card(
 
 
 def paint_aura(painter: QPainter, body: QRectF, pose: str, *, phase: float = 0.0) -> None:
+    """对齐 CrossPet #aura：约一身体高的径向柔光，中心在躯干，不拖到脚底外。
+
+    旧实现半径到 0.72·bodyH 且中心偏下，下沿远远探出 paint_bounds，透明窗上
+    就会竖直拖影（用户对照截图底边那串光晕残影）。
+    """
     key = aura_key(pose)
     hex_color, opacity = AURA.get(key, AURA["thinking"])
     base = QColor(hex_color)
-    pulse = 0.75 + 0.25 * (0.5 + 0.5 * math.sin(phase * 2 * math.pi))
+    # CrossPet pulse 只 scale(1.04)，幅度很小；过大半透明环是拖影主因
+    pulse = 0.97 + 0.03 * (0.5 + 0.5 * math.sin(phase * 2 * math.pi))
     cx = body.center().x()
-    cy = body.y() + body.height() * 0.55
-    for r_frac, mul in ((0.72, 0.16), (0.58, 0.16), (0.44, 0.16), (0.32, 0.16), (0.22, 0.16)):
+    cy = body.y() + body.height() * 0.48
+    # 直径约 0.95·bodyH，落在身体框内附近（对齐 stage 里 240/241 相对比例）
+    r0 = body.height() * 0.48 * pulse
+    for r_frac, mul in ((1.0, 0.22), (0.72, 0.18), (0.48, 0.16), (0.28, 0.14)):
         c = QColor(base)
-        c.setAlphaF(max(0.0, min(1.0, opacity * mul * pulse)))
+        c.setAlphaF(max(0.0, min(1.0, opacity * mul)))
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(c)
-        r = body.height() * r_frac
-        painter.drawEllipse(QPointF(cx, cy), r, r * 0.92)
+        r = r0 * r_frac
+        painter.drawEllipse(QPointF(cx, cy), r, r)
 
 
 def paint_nameplate(
@@ -554,13 +563,20 @@ def _paint_side_card(
     painter.restore()
 
 
-def _use_side_cards(pose: str, sessions: int, poses: list[str]) -> bool:
-    """对齐 CrossPet：多会话 / busy_* / swamped_* 才出两侧 .scard；
-    单会话 thinking 等只出 surroundings 一件道具。"""
-    p = (pose or "").strip().lower()
-    if int(sessions or 0) >= 2 or len(poses) >= 2:
-        return True
-    return p.startswith("busy") or p.startswith("swamped")
+def _fx_pose(pose: str, session_poses: list[str]) -> str:
+    """特效用姿态：busy_*/swamped_* 立绘可以是忙碌，但 surroundings 跟干活内容。
+
+    优先 session_poses[0]（当前会话真实姿态）；否则 busy → thinking。
+    对齐用户对照：跑测试时右上角是终端，而不是两侧固定卡。
+    """
+    p = (pose or "idle").strip().lower()
+    for sp in session_poses:
+        s = str(sp).strip().lower()
+        if s and not s.startswith(("busy", "swamped")):
+            return s
+    if p.startswith("busy") or p.startswith("swamped"):
+        return "thinking"
+    return p or "idle"
 
 
 def paint_crosspet_overlays(
@@ -573,87 +589,64 @@ def paint_crosspet_overlays(
     session_poses: Iterable[str] | None = None,
     scale: float = 1.0,
     now: float | None = None,
+    fx_pose: str = "",
 ) -> None:
     """在立绘帧矩形上叠画光晕 / 浮动窗 / 名牌。
 
     ``frame`` 为立绘（或整只 sprite）的绘制矩形（overlay/窗口局部坐标）。
+    特效对齐 CrossPet ``#fx`` surroundings：**一件**随姿态变的道具（跑命令→终端、
+    思考→云），不再默认画两侧 .scard（那是多会话 ``#cards``，和对照图不一致）。
     """
     if frame.isNull() or frame.width() <= 0 or frame.height() <= 0:
         return
     t = time.monotonic() if now is None else float(now)
-    # 周期略快，让 SMIL 感（打字/扫描/三点）肉眼更明显
     phase = (t % 2.4) / 2.4
     bob_phase = (t % 2.0) / 2.0
     frame_f = QRectF(frame)
     body = _body_from_frame(frame_f)
     pose_l = (pose or "idle").strip().lower()
+    poses = [str(p) for p in (session_poses or []) if str(p).strip()]
+    work = (fx_pose or "").strip().lower() or _fx_pose(pose_l, poses)
+    # sessions 仅影响是否「忙碌」立绘；surroundings 始终跟 work pose
+    _ = sessions
 
     painter.save()
     painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
 
-    # 光晕：有罩层时都轻轻铺一层（idle 也有暖色，对齐 CrossPet）
-    paint_aura(painter, body, pose_l or "idle", phase=phase)
+    paint_aura(painter, body, work or pose_l or "idle", phase=phase)
 
-    if pose_is_active(pose_l):
-        poses = [str(p) for p in (session_poses or []) if str(p).strip()]
-        amp = max(5.0, frame_f.height() * 0.028)
-
-        if _use_side_cards(pose_l, int(sessions or 0), poses):
-            # 多会话 .scard：内容跟会话姿态；卡住时时间片轮播；左右焦点 1.5s 翻
-            prefer = card_kind_for_pose(pose_l if not pose_l.startswith(("busy", "swamped")) else "thinking")
-            if len(poses) >= 2:
-                left_kind = card_kind_for_pose(poses[0])
-                right_kind = card_kind_for_pose(poses[1])
-                if left_kind == right_kind:
-                    right_kind = _cycle_kind(t, 1, prefer=prefer)
-            elif len(poses) == 1:
-                left_kind = card_kind_for_pose(poses[0])
-                right_kind = _cycle_kind(t, 2, prefer=prefer)
-                if right_kind == left_kind:
-                    right_kind = _cycle_kind(t, 5, prefer="")
-            else:
-                left_kind = _cycle_kind(t, 0, prefer="terminal")
-                right_kind = _cycle_kind(t + _SIDE_HOLD_SEC * 0.55, 3, prefer="viewer")
-                if right_kind == left_kind:
-                    right_kind = _cycle_kind(t, 6, prefer="")
-
-            left_r, right_r = side_card_rects(frame_f, body)
-            left_r = _shifted(left_r, _bob(bob_phase, amp, 0.0))
-            right_r = _shifted(right_r, _bob(bob_phase, amp * 0.9, 0.41))
-            focus_left = (int(t / _SIDE_FLIP_SEC) % 2) == 0
-            slot_frac = (t % _SIDE_HOLD_SEC) / _SIDE_HOLD_SEC
-            # 换内容时从缩小弹回（对齐 .scard 的 scale 过渡）
-            pop = 0.72 + 0.28 * min(1.0, slot_frac / 0.22)
-            fade = 0.55 + 0.45 * min(1.0, slot_frac / 0.18)
-
-            _paint_side_card(
-                painter, left_r, left_kind,
-                phase=phase, focus=focus_left, opacity=fade, pop=pop,
+    if pose_is_active(work) or pose_is_active(pose_l):
+        # 多会话时道具跟「焦点」会话轮换（动态），但始终只画一件——对齐对照图
+        if len(poses) >= 2:
+            idx = int(t / _SIDE_HOLD_SEC) % len(poses)
+            work = _fx_pose(poses[idx], [])
+        kind = card_kind_for_pose(work)
+        r = single_fx_rect(frame_f, body, kind)
+        amp = max(4.0, frame_f.height() * 0.022)
+        if kind == "thought":
+            r = QRectF(
+                r.x() - r.width() * 0.05,
+                r.y() - r.height() * 0.08,
+                r.width() * 1.12,
+                r.height() * 1.12,
             )
-            _paint_side_card(
-                painter, right_r, right_kind,
-                phase=(phase + 0.37) % 1.0, focus=not focus_left,
-                opacity=fade, pop=pop,
-            )
-        else:
-            # 单会话 surroundings：一件道具（thinking→思考云，running→终端…）
-            # 对齐 CrossFx.surroundings；位置用 single_fx_rect，上下明显浮动
-            kind = card_kind_for_pose(pose_l)
-            r = single_fx_rect(frame_f, body, kind)
-            # 思考云再大一点、浮动更明显（effects.js floatY amp≈5）
-            if kind == "thought":
-                r = QRectF(
-                    r.x() - r.width() * 0.05,
-                    r.y() - r.height() * 0.08,
-                    r.width() * 1.12,
-                    r.height() * 1.12,
-                )
-                amp = max(6.0, frame_f.height() * 0.035)
-            r = _shifted(r, _bob(bob_phase, amp, 0.0))
-            painter.save()
-            painter.setOpacity(0.95)
-            draw_card(painter, r, kind, phase=phase, flip=False)
-            painter.restore()
+            amp = max(5.0, frame_f.height() * 0.028)
+        elif kind == "terminal":
+            # CrossPet terminal 约 130×86 @ 640 舞台，相对略扁
+            r = QRectF(r.x(), r.y(), r.width() * 1.05, r.height() * 0.95)
+        # 换姿态时轻微弹出
+        slot_frac = (t % _SIDE_HOLD_SEC) / _SIDE_HOLD_SEC
+        pop = 0.85 + 0.15 * min(1.0, slot_frac / 0.2) if len(poses) >= 2 else 1.0
+        r = _shifted(r, _bob(bob_phase, amp, 0.0))
+        painter.save()
+        painter.setOpacity(0.92)
+        if pop < 0.999:
+            cx, cy = r.center().x(), r.center().y()
+            painter.translate(cx, cy)
+            painter.scale(pop, pop)
+            painter.translate(-cx, -cy)
+        draw_card(painter, r, kind, phase=phase, flip=False)
+        painter.restore()
 
     if name:
         paint_nameplate(painter, body, name, scale=scale)
@@ -663,8 +656,8 @@ def paint_crosspet_overlays(
 
 def overlay_margin(scale: float = 1.0) -> tuple[int, int, int, int]:
     """相对 sprite.rect() 的额外脏边距 (l,t,r,b)，给 paint_bounds 扩一圈。"""
-    # 侧卡/思考云 bob + 名牌底边余量（名牌拖影就出在 b 不够时）
-    side = max(12, int(round(64 * scale)))
-    bottom = max(14, int(round(32 * scale)))
-    top = max(10, int(round(28 * scale)))
+    # 右上 surroundings + 光晕（收紧后仍略超 frame）+ 名牌
+    side = max(10, int(round(52 * scale)))
+    bottom = max(10, int(round(24 * scale)))
+    top = max(8, int(round(36 * scale)))
     return side, top, side, bottom

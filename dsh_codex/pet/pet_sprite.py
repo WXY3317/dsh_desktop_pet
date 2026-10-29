@@ -130,9 +130,11 @@ class PetSprite(QObject):
         self._crosspet_costume_token: str = ""
         self._crosspet_name: str = ""
         self._crosspet_pose: str = ""
+        self._crosspet_fx_pose: str = ""
         self._crosspet_sessions: int = 0
         self._crosspet_session_poses: list[str] = []
         self._crosspet_fx_phase_at: float = 0.0
+        self._crosspet_last_blit: QRect | None = None
         self._dragging = False
         self._drag_offset: QPointF | None = None
         # 拖拽轨迹（(monotonic_ts, x, y) 光标样本）：松手初速估算的输入，
@@ -1079,7 +1081,7 @@ class PetSprite(QObject):
             if self._squash_progress >= 1.0:
                 self._squash_progress = None
             squashing = True  # 收势帧也要再画一次（回正）
-        # CrossPet 浮动窗 / 光晕微动：约 10fps 刷脏，立绘 webp 本身静止时也能活起来
+        # CrossPet 浮动窗 / 光晕微动：约 20fps 刷脏，立绘 webp 本身静止时也能活起来
         fx_tick = False
         if self._crosspet_costume is not None:
             now = self._clock()
@@ -1089,6 +1091,10 @@ class PetSprite(QObject):
         new = self.paint_bounds()
         if new != old or self._frame_dirty or self._squash_progress is not None or squashing or fx_tick:
             self._frame_dirty = False
+            # 并上上一帧 blit 区，避免光晕/道具缩小时旧像素留在脏区外
+            if self._crosspet_last_blit is not None:
+                old = old.united(self._crosspet_last_blit)
+                new = new.united(self._crosspet_last_blit)
             self._last_reported_rect = new
             return (old, new)
         return None
@@ -1206,28 +1212,34 @@ class PetSprite(QObject):
         pose: str = "",
         sessions: int = 0,
         session_poses: list | None = None,
+        fx_pose: str = "",
     ) -> None:
         """CrossPet 立绘罩层：非空则绘制立绘；None 恢复肥鱼 clip。
 
-        ``name`` / ``pose`` / ``sessions`` 供浮动窗与脚下名牌；肥鱼时清空。
+        ``name`` / ``pose`` / ``sessions`` / ``fx_pose`` 供浮动窗与脚下名牌；肥鱼时清空。
+        ``fx_pose`` 是 surroundings 用的干活姿态（running→终端），可与立绘 busy_* 不同。
         """
         if image is not None and image.isNull():
             image = None
         new_token = token if image is not None else ""
         new_name = str(name or "") if image is not None else ""
         new_pose = str(pose or "") if image is not None else ""
+        new_fx = str(fx_pose or pose or "") if image is not None else ""
         new_sessions = int(sessions or 0) if image is not None else 0
         new_sp = [str(p) for p in (session_poses or []) if str(p).strip()] if image is not None else []
         same_image = image is self._crosspet_costume and new_token == self._crosspet_costume_token
         same_meta = (
             new_name == self._crosspet_name
             and new_pose == self._crosspet_pose
+            and new_fx == self._crosspet_fx_pose
             and new_sessions == self._crosspet_sessions
             and new_sp == self._crosspet_session_poses
         )
         if same_image and same_meta:
             return
         old = self.paint_bounds()
+        if self._crosspet_last_blit is not None:
+            old = old.united(self._crosspet_last_blit)
         if not same_image:
             self._crosspet_costume = image.copy() if image is not None else None
             self._crosspet_costume_token = new_token
@@ -1235,8 +1247,11 @@ class PetSprite(QObject):
             self._rebuild_pixmap()
         self._crosspet_name = new_name
         self._crosspet_pose = new_pose
+        self._crosspet_fx_pose = new_fx
         self._crosspet_sessions = new_sessions
         self._crosspet_session_poses = new_sp
+        if image is None:
+            self._crosspet_last_blit = None
         new = self.paint_bounds()
         self._notify_dirty(old, new)
 
@@ -1299,14 +1314,15 @@ class PetSprite(QObject):
 
     def _paint_crosspet_composited(self, painter: QPainter) -> None:
         """CrossPet 罩层：paint_bounds → 透明缓冲 → Source 贴回 overlay。"""
+        from PySide6.QtCore import QRectF
         from PySide6.QtGui import QColor, QImage
 
         bounds = self.paint_bounds()
         if bounds.isEmpty() or bounds.width() <= 0 or bounds.height() <= 0:
             return
         dpr = max(1.0, float(self._dpr or 1.0))
-        pw = max(1, int(math.ceil(bounds.width() * dpr)))
-        ph = max(1, int(math.ceil(bounds.height() * dpr)))
+        pw = max(1, int(round(bounds.width() * dpr)))
+        ph = max(1, int(round(bounds.height() * dpr)))
         img = QImage(pw, ph, QImage.Format.Format_ARGB32_Premultiplied)
         img.setDevicePixelRatio(dpr)
         img.fill(QColor(0, 0, 0, 0))
@@ -1336,8 +1352,12 @@ class PetSprite(QObject):
 
         painter.save()
         painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
-        painter.drawImage(bounds.topLeft(), img)
+        # 先擦掉上一帧 blit 区（可能比本帧大），再精确贴入本帧——杜绝光晕残影
+        if self._crosspet_last_blit is not None and self._crosspet_last_blit != bounds:
+            painter.fillRect(self._crosspet_last_blit, QColor(0, 0, 0, 0))
+        painter.drawImage(QRectF(bounds), img)
         painter.restore()
+        self._crosspet_last_blit = QRect(bounds)
 
     def _paint_crosspet_fx(self, painter: QPainter, dest: QRect) -> None:
         """立绘上叠 CrossPet 光晕 / 浮动窗 / 名牌（肥鱼路径不进这里）。"""
@@ -1351,6 +1371,7 @@ class PetSprite(QObject):
             sessions=self._crosspet_sessions,
             session_poses=self._crosspet_session_poses,
             scale=self.scale,
+            fx_pose=self._crosspet_fx_pose or self._crosspet_pose or "idle",
         )
 
     def alpha_at(self, local: QPoint | QPointF) -> int:
