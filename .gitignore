@@ -1,0 +1,58 @@
+# Python / 虚拟环境
+.venv/
+**/__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+dist/
+build/
+*.spec
+
+# 日志与本地运行产物
+*.log
+tmp_appdata/
+tests/_tmp_*/
+.DS_Store
+**/.DS_Store
+Thumbs.db
+
+# 嵌套仓库备份（吸收进本仓前挪开的上游 .git）
+**/.git.bak-upstream/
+
+# 帧序列派生素材（单包很大，运行时可再生成）
+**/assets/characters/*/frameseq/
+**/frameseq/**/*.tmp/
+**/*.g*.tmp/
+
+# Node / .NET 构建
+node_modules/
+**/bin/
+**/obj/
+android/.gradle/
+android/**/build/
+*.keystore
+*.jks
+
+# 本地实验 / 编辑器
+.research/
+.serena/
+.scratch/
+.idea/
+.vscode/
+*.bak-crosspet-*
+
+# CrossPet 生图原图与时段素材
+**/raw/
+docs/prompts/时段与节日/*/
+docs/prompts/多会话/*/
+
+# 安装包与发布产物
+dist-onedir/
+dist-onedir-alt/
+build-onedir/
+dist-packs/
+dist-android/
+packaging/build_variant.py
