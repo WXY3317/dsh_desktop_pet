@@ -1012,13 +1012,30 @@ def add_golden_spin(menu: QMenu, pet, *, icons: bool = True):
 
 
 def add_edge_probe(menu: QMenu, pet, *, icons: bool = True):
-    """右键菜单开关：开启/关闭拖到屏幕边缘后的自动探头。"""
-    action = add_action(menu, "边缘探头", "corner" if icons else None)
+    """右键菜单开关：CrossPet 贴边（拖到左右边缘缩半身）。"""
+    action = add_action(menu, "贴边", "corner" if icons else None)
     action.setCheckable(True)
-    action.setChecked(bool(pet.cfg.get("edge_probe_enabled", False)))
-    action.toggled.connect(
-        lambda enabled, pet=pet: pet.set_edge_probe_enabled(enabled)
-    )
+    action.setChecked(bool(pet.cfg.get("crosspet_edge_dock", True)))
+
+    def _toggle(enabled, pet=pet):
+        setter = getattr(pet, "set_crosspet_edge_dock_enabled", None)
+        if callable(setter):
+            setter(bool(enabled))
+            return
+        pet.cfg.set("crosspet_edge_dock", bool(enabled))
+        try:
+            from ..crosspet_dock import get_dock
+
+            dock = get_dock()
+            if dock is not None:
+                dock.set_enabled(bool(enabled))
+        except Exception:
+            pass
+        save = getattr(pet, "_save", None) or getattr(pet, "save", None)
+        if callable(save):
+            save()
+
+    action.toggled.connect(_toggle)
     return action
 
 

@@ -5332,7 +5332,24 @@ def main(argv: list[str] | None = None, enable_chat: bool = True) -> int:
 
             def _on_crosspet_costume(character: str, pose: str, image, meta=None) -> None:
                 meta = meta if isinstance(meta, dict) else {}
+                work_pose = str(meta.get("fx_pose") or pose or "")
+                if work_pose not in ("", "idle", "sleeping", "happy", "proud"):
+                    try:
+                        from .crosspet_quota import kick_prober
+
+                        kick_prober(reason=work_pose)
+                    except Exception:
+                        pass
                 overlay = getattr(controller, "_overlay_shell", None)
+                dock = getattr(overlay, "crosspet_dock", None) if overlay is not None else None
+                if dock is not None:
+                    try:
+                        dock.note_follow(character, pose, meta)
+                    except Exception:
+                        pass
+                    # 缩在边上时由贴边管立绘，跟随只供忙判定
+                    if getattr(dock, "blocks_follow", lambda: False)():
+                        return
                 if overlay is not None and hasattr(overlay, "apply_crosspet_costume"):
                     try:
                         overlay.apply_crosspet_costume(character, pose, image, meta)
@@ -5361,6 +5378,8 @@ def main(argv: list[str] | None = None, enable_chat: bool = True) -> int:
                             sessions=int(meta.get("sessions") or 0),
                             session_poses=list(meta.get("session_poses") or []),
                             fx_pose=str(meta.get("fx_pose") or pose or ""),
+                            quota=str(meta.get("quota") or ""),
+                            low_quota=bool(meta.get("low_quota")),
                         )
                     except TypeError:
                         setter(image, token=token)
@@ -5368,7 +5387,7 @@ def main(argv: list[str] | None = None, enable_chat: bool = True) -> int:
             def _drive_fish_pose_anim(overlay, pose: str) -> None:
                 """肥鱼模式：按 CrossPet 姿态点播一只「acts」忙碌动画（agent_link 同池）。"""
                 pose = str(pose or "")
-                if pose in ("idle", "sleeping", "happy", "proud", ""):
+                if pose in ("idle", "sleeping", ""):
                     idle = getattr(overlay, "request_link_idle", None)
                     if callable(idle):
                         try:
@@ -5383,18 +5402,12 @@ def main(argv: list[str] | None = None, enable_chat: bool = True) -> int:
                 acts = list(cats.get("acts") or [])
                 if not acts:
                     return
-                # 关键词贴近姿态；找不到就轮换池里下一个
-                keywords = {
-                    "thinking": ("思考", "冒泡", "写代码"),
-                    "listening": ("思考", "冒泡"),
-                    "reading": ("清点", "归档", "阅读"),
-                    "writing": ("写代码", "写"),
-                    "running": ("忙碌", "点按", "踱步"),
-                    "searching": ("忙碌", "点按"),
-                    "asking": ("踱步", "张望"),
-                    "oops": ("叹气", "垂头"),
-                    "surprised": ("吓", "惊"),
-                }.get(pose, ("忙碌", "思考", "写代码"))
+                try:
+                    from dsh_codex.poses import fish_act_keywords
+
+                    keywords = fish_act_keywords(pose)
+                except Exception:
+                    keywords = ("忙碌", "思考", "写代码")
                 pick = next((a for a in acts if any(k in a for k in keywords)), None)
                 if pick is None:
                     pick = acts[int(time.time()) % len(acts)]
@@ -5447,6 +5460,14 @@ def main(argv: list[str] | None = None, enable_chat: bool = True) -> int:
             logging.info("已启动 CrossPet 按 Agent 换装")
         except Exception:
             logging.debug("CrossPet 换装未启动", exc_info=True)
+
+        try:
+            from .crosspet_quota import start_prober
+
+            start_prober(config)
+            logging.info("已启动 CrossPet 额度探针")
+        except Exception:
+            logging.debug("CrossPet 额度探针未启动", exc_info=True)
 
         logging.info("进入事件循环")
         return app.exec()

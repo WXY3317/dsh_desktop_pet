@@ -102,6 +102,7 @@ _ROW_DEFAULT_PATHS: dict[str, str | tuple[str, float]] = {
     "idle_low_fps": "idle_low_fps_enabled",
     # 桌宠
     "edge_probe": "edge_probe_enabled",
+    "crosspet_edge_dock": "crosspet_edge_dock",
     "collision_sound_volume": ("collision_sound_volume", 100),
     "music_sing": "music_sing_enabled",
     "music_lyric": "music_lyric_enabled",

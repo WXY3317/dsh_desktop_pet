@@ -16,6 +16,22 @@ from pathlib import Path
 
 log = logging.getLogger("dsh-pet-standalone.crosspet")
 
+# 联动气泡里的 {name}：不要写死 "CrossPet"（产品名会漏进「已完成本轮任务」）
+CHAR_LABELS = {
+    "deepseek": "DeepSeek",
+    "claude": "Claude",
+    "gpt": "GPT",
+    "gemini": "Gemini",
+    "glm": "GLM",
+    "grok": "Grok",
+    "qwen": "Qwen",
+    "cursor": "Cursor",
+    "current": "AI",
+}
+
+# 最近一次桥接角色展示名（agent_link 完成/开始气泡用）
+_last_agent_label = "AI"
+
 POSE_TO_STATE = {
     "idle": "idle",
     "sleeping": "sleeping",
@@ -32,10 +48,29 @@ POSE_TO_STATE = {
     "asking": "attention",
     "oops": "error",
     "surprised": "attention",
-    "happy": "idle",
-    "proud": "idle",
-    "pat": "idle",
+    # 庆祝姿态由换装跟随自己冒角色台词；这里若写成 idle 会再弹一条「xx 已完成本轮」
+    "happy": None,
+    "proud": None,
+    "pat": None,
 }
+
+
+def current_agent_label() -> str:
+    """Agent 联动气泡用的展示名（角色名，不是 CrossPet 产品名）。"""
+    return str(_last_agent_label or "AI")
+
+
+def label_for_character(character: str) -> str:
+    cid = str(character or "").strip().lower()
+    if not cid or cid.startswith("egg-"):
+        return "AI"
+    if cid in CHAR_LABELS:
+        return CHAR_LABELS[cid]
+    # gpt-onesie / deepseek-hoodie 等皮肤：取主名前缀
+    for key, label in CHAR_LABELS.items():
+        if cid.startswith(key):
+            return label
+    return cid[:1].upper() + cid[1:] if cid else "AI"
 
 
 def _local_app() -> Path:
@@ -69,16 +104,25 @@ def ensure_custom_agent(config) -> None:
         if not isinstance(root, dict):
             root = {}
         agents = list(root.get("custom_agents") or [])
-        if not any(isinstance(a, dict) and a.get("key") == "crosspet" for a in agents):
-            events = Path(config.dir) / "agent-events" / "crosspet.jsonl"
+        events = Path(config.dir) / "agent-events" / "crosspet.jsonl"
+        found = False
+        for item in agents:
+            if not isinstance(item, dict) or item.get("key") != "crosspet":
+                continue
+            found = True
+            # 旧配置写死了产品名「CrossPet」，改成中性名（运行时再换成角色名）
+            if str(item.get("name") or "") in ("", "CrossPet", "crosspet"):
+                item["name"] = "AI"
+            item.setdefault("path", str(events))
+        if not found:
             agents.append(
                 {
                     "key": "crosspet",
-                    "name": "CrossPet",
+                    "name": "AI",
                     "path": str(events),
                 }
             )
-            root["custom_agents"] = agents
+        root["custom_agents"] = agents
         enabled = dict(root.get("enabled") or {})
         enabled.setdefault("crosspet", True)
         root["enabled"] = enabled
@@ -142,9 +186,17 @@ class CrossPetBridge:
             return
         best = max(newest.values(), key=lambda d: float(d.get("ts") or 0))
         pose = str(best.get("pose") or "idle")
-        state = POSE_TO_STATE.get(pose, "working" if pose else "idle")
-        ts = float(best.get("ts") or time.time())
         char = str(best.get("_character") or "")
+        global _last_agent_label
+        _last_agent_label = label_for_character(char)
+        if pose in POSE_TO_STATE:
+            state = POSE_TO_STATE[pose]
+        else:
+            state = "working" if pose else "idle"
+        # happy/proud 等：不写联动态，避免再弹一条「CrossPet 已完成本轮」
+        if state is None:
+            return
+        ts = float(best.get("ts") or time.time())
         key = (ts, state, char, str(best.get("tool") or ""))
         last = self._last.get("active")
         if last == key:
@@ -161,6 +213,7 @@ class CrossPetBridge:
             "tool": str(best.get("tool") or ""),
             "character": char,
             "model": str(best.get("model") or ""),
+            "name": _last_agent_label,
         }
         self._out.parent.mkdir(parents=True, exist_ok=True)
         with self._out.open("a", encoding="utf-8") as handle:

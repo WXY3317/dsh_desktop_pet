@@ -674,7 +674,9 @@ class BehaviorController:
         # 域已被放宽（身体按曝光比例藏出屏幕缘），这里不能再按常规 bounds 钳，
         # 否则探头姿态每 tick 被拉回屏内。游荡同样要拦（见 _plan_move）：位置
         # 归探头控制器唯一所有。
-        probing = bool(getattr(sprite, "probe_active", False))
+        probing = bool(getattr(sprite, "probe_active", False)) or bool(
+            getattr(sprite, "dock_active", False)
+        )
         if probing and st.state == STATE_MOVE:
             # 进场时若恰在移动态（速度刚好低于静止阈值）：先收尾回待机，否则
             # 到点 snap 会把探头姿态一脚踹回走路目标点
@@ -1555,7 +1557,7 @@ class BehaviorController:
         / loops / loop_duration，F3）：旧架构 window.py:2753-2768 的计划键
         同款，位置由曲线（而非平均速度）决定，静帧段不位移。
         """
-        if getattr(sprite, "probe_active", False):
+        if getattr(sprite, "probe_active", False) or getattr(sprite, "dock_active", False):
             return False
         moves = cats["moves"]
         if not moves:

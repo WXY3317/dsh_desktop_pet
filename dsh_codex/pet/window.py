@@ -603,6 +603,12 @@ class PetWindow(QWidget, WindowFeatureGateMixin):
         self._crosspet_pose: str = ""
         self._crosspet_sessions: int = 0
         self._crosspet_session_poses: list = []
+        self._crosspet_quota: str = ""
+        self._crosspet_low_quota: bool = False
+        # CrossPet 立绘身体微动 / 浮动窗：约 20fps 刷 update（肥鱼靠 movie 帧驱动）
+        self._crosspet_motion_timer = QTimer(self)
+        self._crosspet_motion_timer.setInterval(50)
+        self._crosspet_motion_timer.timeout.connect(self.update)
         self._frame_ready_emitted = False  # 首帧就绪信号（frame_ready）只发一次
         # 角色可见轮廓（窗口局部坐标）与逐像素命中缓存；贴边功能复用 _mask_bounds
         self._mask_bounds: QRect | None = None
@@ -2324,7 +2330,34 @@ class PetWindow(QWidget, WindowFeatureGateMixin):
             pm = self._crosspet_costume_pm
             x = content_rect.x() + max(0, (content_rect.width() - pm.width()) // 2)
             y = content_rect.y() + max(0, content_rect.height() - pm.height())
-            buf.drawPixmap(x, y, pm)
+            try:
+                from .crosspet_fx import paint_crosspet_aura
+
+                paint_crosspet_aura(
+                    buf,
+                    content_rect,
+                    pose=getattr(self, "_crosspet_pose", "") or "idle",
+                    fx_pose=getattr(self, "_crosspet_fx_pose", "")
+                    or getattr(self, "_crosspet_pose", "")
+                    or "idle",
+                )
+            except Exception:
+                logger.debug("CrossPet aura 绘制失败", exc_info=True)
+            try:
+                from .crosspet_fx import begin_body_motion
+
+                art = QRect(x, y, pm.width(), pm.height())
+                buf.save()
+                begin_body_motion(
+                    buf,
+                    art,
+                    getattr(self, "_crosspet_pose", "") or "idle",
+                )
+                buf.drawPixmap(x, y, pm)
+                buf.restore()
+            except Exception:
+                logger.debug("CrossPet 身体微动失败", exc_info=True)
+                buf.drawPixmap(x, y, pm)
             try:
                 paint_crosspet_overlays(
                     buf,
@@ -2337,6 +2370,9 @@ class PetWindow(QWidget, WindowFeatureGateMixin):
                     fx_pose=getattr(self, "_crosspet_fx_pose", "")
                     or getattr(self, "_crosspet_pose", "")
                     or "idle",
+                    quota=getattr(self, "_crosspet_quota", "") or "",
+                    low_quota=bool(getattr(self, "_crosspet_low_quota", False)),
+                    draw_aura=False,
                 )
             except Exception:
                 logger.debug("CrossPet FX 绘制失败", exc_info=True)
@@ -4141,6 +4177,8 @@ class PetWindow(QWidget, WindowFeatureGateMixin):
         sessions: int = 0,
         session_poses: list | None = None,
         fx_pose: str = "",
+        quota: str = "",
+        low_quota: bool = False,
     ) -> None:
         """CrossPet 立绘罩层；image 为 None / 空图时恢复肥鱼帧。"""
         from PySide6.QtGui import QImage, QPixmap
@@ -4159,6 +4197,9 @@ class PetWindow(QWidget, WindowFeatureGateMixin):
             self._crosspet_fx_pose = ""
             self._crosspet_sessions = 0
             self._crosspet_session_poses = []
+            self._crosspet_quota = ""
+            self._crosspet_low_quota = False
+            self._crosspet_motion_timer.stop()
             self.update()
             return
         new_name = str(name or "")
@@ -4166,6 +4207,8 @@ class PetWindow(QWidget, WindowFeatureGateMixin):
         new_fx = str(fx_pose or pose or "")
         new_sessions = int(sessions or 0)
         new_sp = [str(p) for p in (session_poses or []) if str(p).strip()]
+        new_quota = str(quota or "")
+        new_low = bool(low_quota)
         if (
             token
             and token == self._crosspet_costume_token
@@ -4175,16 +4218,29 @@ class PetWindow(QWidget, WindowFeatureGateMixin):
             and new_fx == getattr(self, "_crosspet_fx_pose", "")
             and new_sessions == self._crosspet_sessions
             and new_sp == self._crosspet_session_poses
+            and new_quota == getattr(self, "_crosspet_quota", "")
+            and new_low == bool(getattr(self, "_crosspet_low_quota", False))
         ):
+            if not self._crosspet_motion_timer.isActive():
+                self._crosspet_motion_timer.start()
             return
         if isinstance(image, QPixmap):
-            pm = image
+            src_img = image.toImage()
         else:
-            pm = QPixmap.fromImage(image)
-        # 按窗口内容高度缩放，贴底居中在 paint 时用 content_rect
-        target_h = max(1, int(getattr(self, "_h", pm.height()) or pm.height()))
-        if pm.height() != target_h:
-            pm = pm.scaledToHeight(target_h, Qt.TransformationMode.SmoothTransformation)
+            src_img = image
+        from .crosspet_fx import CROSSPET_ART_BOOST
+
+        # 与 PetSprite 同口径：略放大贴底，少一次过度 Smooth 发糊
+        base_h = max(1, int(getattr(self, "_h", src_img.height()) or src_img.height()))
+        target_h = max(1, int(round(base_h * float(CROSSPET_ART_BOOST))))
+        mode = (
+            Qt.TransformationMode.FastTransformation
+            if target_h >= int(src_img.height() * 0.85)
+            else Qt.TransformationMode.SmoothTransformation
+        )
+        if src_img.height() != target_h:
+            src_img = src_img.scaledToHeight(target_h, mode)
+        pm = QPixmap.fromImage(src_img)
         self._crosspet_costume_pm = pm
         self._crosspet_costume_token = token
         self._crosspet_name = new_name
@@ -4192,6 +4248,10 @@ class PetWindow(QWidget, WindowFeatureGateMixin):
         self._crosspet_fx_pose = new_fx
         self._crosspet_sessions = new_sessions
         self._crosspet_session_poses = new_sp
+        self._crosspet_quota = new_quota
+        self._crosspet_low_quota = new_low
+        if not self._crosspet_motion_timer.isActive():
+            self._crosspet_motion_timer.start()
         self.update()
 
     def set_playback_speed(self, speed: float) -> None:

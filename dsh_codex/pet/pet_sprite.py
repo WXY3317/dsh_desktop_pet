@@ -113,6 +113,8 @@ class PetSprite(QObject):
         # 就位——构造期 set_pos 会读它选钳制域。
         self._probe_angle = 0.0
         self._probe_exposure = 1.0
+        # CrossPet 贴边：left/right/top/bottom；非空时放宽钳制，允许半身出屏
+        self._dock_side: str | None = None
         self.pos = QPointF(0, 0)
         self.set_pos(pos if pos is not None else QPointF(0, 0))
         self._clip = None
@@ -133,8 +135,11 @@ class PetSprite(QObject):
         self._crosspet_fx_pose: str = ""
         self._crosspet_sessions: int = 0
         self._crosspet_session_poses: list[str] = []
+        self._crosspet_quota: str = ""
+        self._crosspet_low_quota: bool = False
         self._crosspet_fx_phase_at: float = 0.0
         self._crosspet_last_blit: QRect | None = None
+        self._crosspet_art_extra_top: int = 0  # 物理像素：立绘放大后相对鱼框多出的顶边
         self._dragging = False
         self._drag_offset: QPointF | None = None
         # 拖拽轨迹（(monotonic_ts, x, y) 光标样本）：松手初速估算的输入，
@@ -677,18 +682,38 @@ class PetSprite(QObject):
         """
         return self._probe_exposure < 1.0
 
+    @property
+    def dock_active(self) -> bool:
+        """是否处于 CrossPet 贴边（半身可出屏）。"""
+        return bool(self._dock_side)
+
+    @property
+    def dock_side(self) -> str | None:
+        return self._dock_side
+
+    def set_dock_side(self, side: str | None) -> None:
+        """贴边侧：``left``/``right``/``top``/``bottom``；``None`` 取消。"""
+        side = (side or "").strip().lower() or None
+        if side not in (None, "left", "right", "top", "bottom"):
+            side = None
+        if side == self._dock_side:
+            return
+        self._dock_side = side
+        # 立刻按新域重钳一次（进贴边要允许出屏；退贴边要收回）
+        try:
+            self.set_pos(self.pos)
+        except Exception:
+            pass
+
     def probe_clamp_bounds(self) -> QRectF | None:
-        """探头放宽后的钳制域 = 旧 edge_probe.probe_body_bounds 同式。
+        """探头 / 贴边放宽后的钳制域。
 
-        正常移动时身体被钳在工作区内（角色不会被拖丢）；探头要「藏一半
-        出屏」，所以左右各放宽一个完整身体宽。**必须减去 body.x()**：身体框
-        在画布里本就右偏（body_box 局部 x>0），不减掉这一项时左向几乎不放宽，
-        那不是「藏半边」而是把身体钉在边缘（旧机注释同款坑）。
+        正常移动时身体被钳在工作区内；探头或 CrossPet 贴边要「藏一半出屏」，
+        所以四边各放宽一个完整身体尺寸。**必须减去 body 偏移**（同旧探头）。
 
-        未处于探头姿态（曝光 = 1）或未挂 bounds 的 sprite 返回 None——调用方
-        据此判断"当前是否用了放宽域"。
+        未处于探头/贴边或未挂 bounds 时返回 None。
         """
-        if not self.probe_active:
+        if not self.probe_active and not self.dock_active:
             return None
         b = self._bounds
         if b is None:
@@ -696,9 +721,9 @@ class PetSprite(QObject):
         body = self._body_local_rect()
         return QRectF(
             b.left() - body.x() - body.width(),
-            b.top() - body.y(),
+            b.top() - body.y() - body.height(),
             b.width() + 2 * body.width() + 2 * body.x(),
-            b.height() + 2 * body.y(),
+            b.height() + 2 * body.height() + 2 * body.y(),
         )
 
     def paint_bounds(self) -> QRect:
@@ -1145,34 +1170,56 @@ class PetSprite(QObject):
             sig = ("crosspet", self._crosspet_costume_token, self.scale, self._dpr)
             if sig == self._frame_sig:
                 return False
-            img = costume
+            # CrossPet 舞台近方形、立绘 CSS 放大到 body 的 155%；肥鱼画布是 640×360，
+            # 若只按高贴满会显得又小又糊。这里按物理像素一次缩放，并略放大贴底
+            # （头顶可探出逻辑框，由 paint_bounds / overlay_margin 收脏区）。
+            from .crosspet_fx import CROSSPET_ART_BOOST
+
             w, h = self._scaled_size()
-            if img.format() != QImage.Format.Format_ARGB32_Premultiplied:
-                img = img.convertToFormat(QImage.Format.Format_ARGB32_Premultiplied)
-            # 立绘按高度铺满画布，保持比例；水平居中、贴底（对齐肥鱼落地）
-            if img.height() != h:
-                img = img.scaledToHeight(h, Qt.TransformationMode.SmoothTransformation)
-            if img.width() > w:
-                img = img.scaledToWidth(w, Qt.TransformationMode.SmoothTransformation)
-            canvas = QImage(w, h, QImage.Format.Format_ARGB32_Premultiplied)
+            boost = float(CROSSPET_ART_BOOST)
+            target_h = max(1, int(round(h * boost)))
+            src = costume
+            # 先按高度缩到目标物理像素（保留源格式，避免预乘后再 Smooth 发灰）
+            if src.height() != target_h:
+                # 缩得少（≥0.85）用 Fast 更利落；大比例缩小才用 Smooth 抗锯齿
+                mode = (
+                    Qt.TransformationMode.FastTransformation
+                    if target_h >= int(src.height() * 0.85)
+                    else Qt.TransformationMode.SmoothTransformation
+                )
+                src = src.scaledToHeight(target_h, mode)
+            if src.width() > int(w * 1.35):
+                src = src.scaledToWidth(int(w * 1.35), Qt.TransformationMode.SmoothTransformation)
+            if src.format() != QImage.Format.Format_ARGB32_Premultiplied:
+                src = src.convertToFormat(QImage.Format.Format_ARGB32_Premultiplied)
+            # 画布加高，容纳放大后的头顶；逻辑命中仍以鱼框为主（底部对齐）
+            canvas_h = max(h, src.height())
+            canvas = QImage(w, canvas_h, QImage.Format.Format_ARGB32_Premultiplied)
             canvas.fill(0)
             painter = QPainter(canvas)
-            painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
-            x = max(0, (w - img.width()) // 2)
-            y = max(0, h - img.height())
-            painter.drawImage(x, y, img)
+            painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, False)
+            x = max(0, (w - src.width()) // 2)
+            y = max(0, canvas_h - src.height())
+            painter.drawImage(x, y, src)
             painter.end()
-            img = canvas
-            pm = QPixmap.fromImage(img)
+            # 贴到底部：若 canvas 更高，裁成底部 h 行作为 sprite 帧（头顶溢出由 paint 时再画）
+            # 实际策略：整幅更高的 pixmap 用负 y 偏移画进 overlay——见 _paint_crosspet_composited
+            self._crosspet_art_extra_top = max(0, canvas_h - h)
+            pm = QPixmap.fromImage(canvas)
             pm.setDevicePixelRatio(self._dpr)
             self._pixmap = pm
-            self._hit_image = img.copy()
+            # 命中图用底部鱼框区域，避免点到虚空头顶
+            if canvas_h > h:
+                self._hit_image = canvas.copy(0, canvas_h - h, w, h)
+            else:
+                self._hit_image = canvas.copy()
             self._frame_sig = sig
             return True
 
         clip = self._clip
         if clip is None:
             return False
+        self._crosspet_art_extra_top = 0
         try:
             frame_n = clip.currentFrameNumber()
         except AttributeError:
@@ -1213,10 +1260,12 @@ class PetSprite(QObject):
         sessions: int = 0,
         session_poses: list | None = None,
         fx_pose: str = "",
+        quota: str = "",
+        low_quota: bool = False,
     ) -> None:
         """CrossPet 立绘罩层：非空则绘制立绘；None 恢复肥鱼 clip。
 
-        ``name`` / ``pose`` / ``sessions`` / ``fx_pose`` 供浮动窗与脚下名牌；肥鱼时清空。
+        ``name`` / ``pose`` / ``sessions`` / ``fx_pose`` / ``quota`` 供浮动窗与脚下名牌；肥鱼时清空。
         ``fx_pose`` 是 surroundings 用的干活姿态（running→终端），可与立绘 busy_* 不同。
         """
         if image is not None and image.isNull():
@@ -1227,6 +1276,8 @@ class PetSprite(QObject):
         new_fx = str(fx_pose or pose or "") if image is not None else ""
         new_sessions = int(sessions or 0) if image is not None else 0
         new_sp = [str(p) for p in (session_poses or []) if str(p).strip()] if image is not None else []
+        new_quota = str(quota or "") if image is not None else ""
+        new_low = bool(low_quota) if image is not None else False
         same_image = image is self._crosspet_costume and new_token == self._crosspet_costume_token
         same_meta = (
             new_name == self._crosspet_name
@@ -1234,6 +1285,8 @@ class PetSprite(QObject):
             and new_fx == self._crosspet_fx_pose
             and new_sessions == self._crosspet_sessions
             and new_sp == self._crosspet_session_poses
+            and new_quota == self._crosspet_quota
+            and new_low == self._crosspet_low_quota
         )
         if same_image and same_meta:
             return
@@ -1250,8 +1303,11 @@ class PetSprite(QObject):
         self._crosspet_fx_pose = new_fx
         self._crosspet_sessions = new_sessions
         self._crosspet_session_poses = new_sp
+        self._crosspet_quota = new_quota
+        self._crosspet_low_quota = new_low
         if image is None:
             self._crosspet_last_blit = None
+            self._crosspet_art_extra_top = 0
         new = self.paint_bounds()
         self._notify_dirty(old, new)
 
@@ -1337,12 +1393,42 @@ class PetSprite(QObject):
         angle = self._probe_angle
         begin_rotation(buf, self.rect(), angle)
         try:
+            dest = self.rect()
+            # CrossPet DOM：aura → body → fx。光晕必须在立绘之下，否则深色桌面上
+            # 会像一圈脏盘罩在角色上（对照截图右侧发灰）。
+            from .crosspet_fx import paint_crosspet_aura
+
+            paint_crosspet_aura(
+                buf,
+                dest,
+                pose=self._crosspet_pose or "idle",
+                fx_pose=self._crosspet_fx_pose or self._crosspet_pose or "idle",
+            )
+            # 对齐 CrossPet #body：立绘脚底为轴轻微晃动；aura/fx/名牌不跟抖
+            from .crosspet_fx import begin_body_motion
+
+            body_pose = self._crosspet_pose or "idle"
             if self._squash_progress is not None:
                 dest = self._squashed_rect()
+                buf.save()
+                begin_body_motion(buf, dest, body_pose)
                 buf.drawPixmap(dest, self._pixmap)
+                buf.restore()
             else:
-                dest = self.rect()
-                buf.drawPixmap(self.pos, self._pixmap)
+                # 立绘放大后 pixmap 更高：脚底对齐 sprite.pos，头顶向上探出
+                dpr = max(1.0, float(self._dpr or 1.0))
+                extra = int(round(float(self._crosspet_art_extra_top or 0) / dpr))
+                top_left = self.pos if extra <= 0 else self.pos - QPoint(0, extra)
+                art = QRect(
+                    top_left.x(),
+                    top_left.y(),
+                    self._pixmap.width(),
+                    self._pixmap.height(),
+                )
+                buf.save()
+                begin_body_motion(buf, art, body_pose)
+                buf.drawPixmap(top_left, self._pixmap)
+                buf.restore()
             self._paint_crosspet_fx(buf, dest)
         finally:
             end_rotation(buf, angle)
@@ -1372,6 +1458,8 @@ class PetSprite(QObject):
             session_poses=self._crosspet_session_poses,
             scale=self.scale,
             fx_pose=self._crosspet_fx_pose or self._crosspet_pose or "idle",
+            quota=self._crosspet_quota,
+            low_quota=self._crosspet_low_quota,
         )
 
     def alpha_at(self, local: QPoint | QPointF) -> int:

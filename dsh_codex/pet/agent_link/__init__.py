@@ -3364,7 +3364,11 @@ class AgentLinkManager(QObject):
             self.monitors[key] = CustomAgentMonitor(
                 key, self.config_dir, str(item.get("path") or ""), self,
             )
-            self.agent_names[key] = str(item.get("name") or key)
+            raw_name = str(item.get("name") or key)
+            # 旧桥接把展示名写成产品名 CrossPet，气泡会变成「CrossPet 已完成本轮」
+            if key == "crosspet" and raw_name in ("CrossPet", "crosspet", ""):
+                raw_name = "AI"
+            self.agent_names[key] = raw_name
 
         # 阻塞交互兜底清理：会话/turn 结束或 agent 停止时，任何 pending 的
         # 审批/问题交互必然失效（DSH 漏发 resolved 的异常场景），据此清掉，
@@ -4475,13 +4479,26 @@ class AgentLinkManager(QObject):
                     vals["projectName"] = project_name
         return vals
 
-    def _thinking_text(self, agent_key: str) -> str:
-        """thinking 气泡文案：统一预设 agents delta/global > 旧 per-Agent 自定义 > 内置默认。"""
-        agent_cfg = self.cfg.get("agent_link", {})
-        name = self.agent_names.get(
+    def _link_agent_name(self, agent_key: str) -> str:
+        """联动气泡里的 {name}。CrossPet 桥用当前角色名，不暴露产品名。"""
+        if agent_key == "crosspet":
+            try:
+                from ..crosspet_bridge import current_agent_label
+
+                label = str(current_agent_label() or "").strip()
+                if label:
+                    return label
+            except Exception:
+                pass
+        return self.agent_names.get(
             agent_key,
             self.AGENT_NAMES.get(agent_key, agent_key),
         )
+
+    def _thinking_text(self, agent_key: str) -> str:
+        """thinking 气泡文案：统一预设 agents delta/global > 旧 per-Agent 自定义 > 内置默认。"""
+        agent_cfg = self.cfg.get("agent_link", {})
+        name = self._link_agent_name(agent_key)
 
         # 1) 统一预设（dialogue_mode=custom 且配置了 agents/global 时优先）
         mode = str(self.cfg.get("dialogue_mode", "legacy") or "legacy")
@@ -4519,7 +4536,7 @@ class AgentLinkManager(QObject):
         低优先级：气泡位被占时直接丢弃。thinking 状态用更有趣的文案。"""
         if prev_raw in self._BUSY_STATES:
             return
-        name = self.agent_names.get(agent_key, agent_key)
+        name = self._link_agent_name(agent_key)
         if state == "thinking":
             self._show_link_bubble(self._thinking_text(agent_key), important=False, duration_ms=3000)
         else:
@@ -5483,7 +5500,7 @@ class AgentLinkManager(QObject):
             self._cost.abort(agent_key)
             return
         self._done_cooldown[agent_key] = now
-        name = self.agent_names.get(agent_key, agent_key)
+        name = self._link_agent_name(agent_key)
         if self._alert_marked(agent_key, owner) or context_state == "error":
             # busy 期间出现过 attention/error：不暗示"成功完成"
             text = self._dialogue("done.attention", f"{name} 那边停了，结果怎么样要主人自己看一眼哦", agent_key=agent_key, name=name)

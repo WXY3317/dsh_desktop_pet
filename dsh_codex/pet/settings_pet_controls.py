@@ -468,6 +468,9 @@ def build_pet_controls(host) -> None:
     host.crosspet_follow_events_check = ToggleSwitch(host)
     host.crosspet_follow_events_check.setChecked(
         bool(agent_link_cfg0.get("crosspet_follow_events", True)))
+    host.crosspet_show_gpt_quota_check = ToggleSwitch(host)
+    host.crosspet_show_gpt_quota_check.setChecked(
+        bool(agent_link_cfg0.get("crosspet_show_gpt_quota", False)))
     host.music_lyric_lead_spin = BrowserDoubleSpinBox(host)
     host.music_lyric_lead_spin.setRange(LEAD_MIN_SECONDS, LEAD_MAX_SECONDS)
     host.music_lyric_lead_spin.setSingleStep(0.1)
@@ -482,6 +485,9 @@ def build_pet_controls(host) -> None:
     host.golden_spin_direct_check.setChecked(bool(host.config.get("golden_spin_direct", False)))
     host.edge_probe_check = ToggleSwitch(host)
     host.edge_probe_check.setChecked(bool(host.config.get("edge_probe_enabled", False)))
+    host.crosspet_edge_dock_check = ToggleSwitch(host)
+    host.crosspet_edge_dock_check.setChecked(
+        bool(host.config.get("crosspet_edge_dock", True)))
     host.balance_refresh_spin = None
     host.balance_tier_mode_select = None
     host.balance_tier_peak_edit = None

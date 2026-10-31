@@ -20,13 +20,17 @@ def hide_console() -> None:
 
 
 def acquire_mutex() -> bool:
+    """单例：已有实例则退出。先清 LastError，避免 ctypes 中间调用冲掉 ALREADY_EXISTS。"""
     if os.name != "nt":
         return True
     kernel32 = ctypes.windll.kernel32
+    ERROR_ALREADY_EXISTS = 183
+    kernel32.SetLastError(0)
     handle = kernel32.CreateMutexW(None, False, MUTEX_NAME)
+    err = int(kernel32.GetLastError() or 0)
     if not handle:
         return True
-    if kernel32.GetLastError() == 183:
+    if err == ERROR_ALREADY_EXISTS:
         kernel32.CloseHandle(handle)
         return False
     globals()["_mutex_handle"] = handle

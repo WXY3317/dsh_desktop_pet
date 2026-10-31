@@ -13,6 +13,8 @@ from .router import character_for_model
 
 STALE_POSE_SEC = 180
 SESSION_KEEP_SEC = 10 * 60
+# current-state 代演：只认近几分钟内的活（对齐 CrossPet 读 state 的新鲜度）
+CURRENT_ACTIVE_SEC = 180
 
 
 @dataclass
@@ -29,6 +31,9 @@ class Snapshot:
     low_quota: bool = False
     quota_left: float | None = None
     line_pose: str = "idle"
+    # CrossPet 钩子捎带的「先演工具再思考」
+    after: str = ""
+    after_ts: float = 0.0
 
 
 class _Tail:
@@ -37,15 +42,16 @@ class _Tail:
 
 
 def _read_json(path: Path) -> dict | None:
+    # utf-8-sig：兼容 Windows 记事本 / PowerShell Set-Content 带 BOM 的状态文件
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
     except (OSError, json.JSONDecodeError, UnicodeError):
         return None
     return data if isinstance(data, dict) else None
 
 
 def load_states(dirs: list[Path]) -> dict[str, dict]:
-    """每个角色留时间戳最新的一份 <角色>-state.json。"""
+    """每个角色留时间戳最新的一份 <角色>-state.json（含 current）。"""
     found: dict[str, dict] = {}
     for folder in dirs:
         if not folder.is_dir():
@@ -128,7 +134,48 @@ def load_quotas(dirs: list[Path], now: float) -> tuple[str, bool, float | None]:
     return quota_line(views), low, left
 
 
+def load_character_quota(
+    dirs: list[Path], character: str, now: float
+) -> tuple[str, bool, float | None]:
+    """名牌用：当前角色 ``*-quota.json``；多目录时取 ``at`` 最新的一份。"""
+    cid = (character or "").strip()
+    names: list[str] = []
+    if cid:
+        names.append(cid)
+        if cid == "gpt":
+            names.append("codex")
+        elif cid == "codex":
+            names.append("gpt")
+    best: dict | None = None
+    best_at = -1.0
+    for folder in dirs:
+        if not folder.is_dir():
+            continue
+        for name in names:
+            data = _read_json(folder / f"{name}-quota.json")
+            if not data:
+                continue
+            view = summarize_quota(data, now)
+            if not view or not view.get("text"):
+                continue
+            at = float(data.get("at") or 0)
+            # 同刻优先带 rateLimits 的（完整）；否则按 at
+            score = at + (0.5 if isinstance(data.get("rateLimits"), dict) else 0.0)
+            if score >= best_at:
+                best_at = score
+                best = view
+    if not best:
+        return "", False, None
+    left = best.get("left")
+    return (
+        str(best["text"]),
+        bool(best.get("low")),
+        float(left) if isinstance(left, (int, float)) else None,
+    )
+
+
 def newest_state(states: dict[str, dict]) -> tuple[str | None, dict | None]:
+    """换角色用：跳过 current（它只代演姿态，不单独成角色）。"""
     best_id = None
     best = None
     best_ts = -1.0
@@ -141,6 +188,74 @@ def newest_state(states: dict[str, dict]) -> tuple[str | None, dict | None]:
             best_id = cid
             best = data
     return best_id, best
+
+
+def _pose_active(data: dict | None, now: float) -> bool:
+    if not data:
+        return False
+    ts = float(data.get("ts") or 0)
+    if now - ts > CURRENT_ACTIVE_SEC:
+        return False
+    pose = str(data.get("pose") or "")
+    after = str(data.get("after") or "")
+    if after and after not in ("", "idle"):
+        return True
+    return pose not in ("", "idle", "sleeping")
+
+
+def merge_current_onto(chosen: dict | None, current: dict | None, now: float) -> dict | None:
+    """对齐 CrossPet ``applyCharState('current', s)``：current 叠到当前角色上。
+
+    Cursor Composer/Auto 等认不出的模型只写 current-state.json；若不合并，
+    桌宠永远看不到工具 after 姿态。
+    """
+    if not _pose_active(current, now):
+        return chosen
+    assert current is not None
+    if chosen is None:
+        out = dict(current)
+        out["_from"] = "current"
+        return out
+    cur_ts = float(current.get("ts") or 0)
+    own_ts = float(chosen.get("ts") or 0)
+    own_pose = str(chosen.get("pose") or "idle")
+    # current 更新，或本角色已闲着：用 current 的活
+    if cur_ts >= own_ts or own_pose in ("idle", "sleeping", "happy", "proud"):
+        out = dict(chosen)
+        for key in ("pose", "event", "tool", "ts", "after", "afterTs", "model", "host", "session"):
+            if key in current:
+                out[key] = current[key]
+        out["_from"] = "current"
+        return out
+    return chosen
+
+
+def refine_pose_fields(chosen: dict) -> tuple[str, str, str, str, float]:
+    """从状态字典抽出 pose/tool/event/after/after_ts（不做 after→pose 永久替换）。"""
+    pose = str(chosen.get("pose") or "idle")
+    tool = str(chosen.get("tool") or "")
+    event = str(chosen.get("event") or "")
+    after = str(chosen.get("after") or "")
+    after_ts = float(chosen.get("afterTs") or chosen.get("after_ts") or 0)
+    generic = ("thinking", "listening", "busy", "working", "")
+    # 钩子把工具类别写进 tool（Cursor bridge: tool=reading）时，也能收成细姿态
+    if tool and pose in (*generic, "idle"):
+        # tool 本身已是姿态名
+        if tool in (
+            "reading", "writing", "running", "searching", "drawing",
+            "delegating", "asking", "compact",
+        ):
+            mapped = tool
+        else:
+            mapped = pose_for_agent_record({"event": "PreToolUse", "tool": tool})
+        if mapped and mapped not in ("thinking", "idle"):
+            ev = event.lower()
+            active = pose != "idle" or any(
+                k in ev for k in ("pretool", "beforetool", "tool", "agent", "posttool")
+            )
+            if active and not after:
+                pose = mapped
+    return pose, tool, event, after, after_ts
 
 
 class StateBus:
@@ -210,6 +325,7 @@ class StateBus:
         follow_apps: bool,
         follow_events: bool,
         known: set[str],
+        previous: str | None = None,
     ) -> Snapshot:
         self.poll_files(agent_dirs)
         states = load_states(state_dirs)
@@ -228,29 +344,32 @@ class StateBus:
             follow_apps=follow_apps,
             follow_events=follow_events,
             known=known,
+            previous=previous,
         )
-        chosen = states.get(character)
+        chosen = merge_current_onto(states.get(character), states.get("current"), now)
         pose = "idle"
         tool = ""
         event = ""
+        after = ""
+        after_ts = 0.0
         ts = 0.0
         model = ""
         source = ""
         if chosen:
-            pose = str(chosen.get("pose") or "idle")
-            tool = str(chosen.get("tool") or "")
-            event = str(chosen.get("event") or "")
-            # CrossPet 常把下一拍姿态写在 after（工具进行中 pose 还停在 thinking）
-            after = str(chosen.get("after") or "")
-            if after and after not in ("", "idle") and pose in ("thinking", "listening", "busy"):
-                pose = after
+            pose, tool, event, after, after_ts = refine_pose_fields(chosen)
             ts = float(chosen.get("ts") or 0)
             model = str(chosen.get("model") or "")
             source = str(chosen.get("_from") or "state")
             if pose not in ("idle", "sleeping", "happy", "proud") and now - ts > STALE_POSE_SEC:
                 pose = "idle"
-        quota, low, left = load_quotas(state_dirs, now)
+                tool = ""
+                after = ""
+                after_ts = 0.0
+        quota, low, left = load_character_quota(state_dirs, character, now)
         sessions = load_sessions(state_dirs, character, now)
+        # current 会话卡也算进多会话忙碌
+        if character != "current":
+            sessions = max(sessions, load_sessions(state_dirs, "current", now))
         line_pose = "busy" if sessions >= 2 and pose not in ("idle", "sleeping") else pose
         return Snapshot(
             character=character,
@@ -265,4 +384,6 @@ class StateBus:
             low_quota=low,
             quota_left=left,
             line_pose=line_pose,
+            after=after,
+            after_ts=after_ts,
         )

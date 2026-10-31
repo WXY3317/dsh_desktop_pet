@@ -10,7 +10,7 @@ import math
 import time
 from typing import Iterable
 
-from PySide6.QtCore import QPointF, QRect, QRectF, Qt
+from PySide6.QtCore import QByteArray, QPointF, QRect, QRectF, Qt
 from PySide6.QtGui import (
     QColor,
     QFont,
@@ -18,18 +18,31 @@ from PySide6.QtGui import (
     QPainterPath,
     QPen,
 )
+from PySide6.QtSvg import QSvgRenderer
 
 INK = QColor("#4a2418")
 CAPTION_BG = QColor(255, 255, 255, 217)  # rgba(255,255,255,.85)
 CAPTION_FG = QColor("#6b4a3a")
+CAPTION_QUOTA_FG = QColor("#8a6a5a")
+CAPTION_QUOTA_LOW = QColor("#c45c26")  # 额度偏低时偏暖
+
+# CrossPet 网页里 #body img 宽 155%、舞台近方形；肥鱼画布偏扁，立绘按此倍率
+# 放大贴底，观感更接近原版大小与清晰度（源 webp 与安装版字节相同）。
+CROSSPET_ART_BOOST = 1.32
 
 # 忙碌姿态：出浮动小窗；idle/sleep 等不出
 ACTIVE_POSES = frozenset({
     "thinking", "listening", "asking", "reading", "writing", "running",
     "searching", "delegating", "drawing", "hum", "update", "compact",
     "busy", "busy_left", "busy_right", "swamped", "swamped_left", "swamped_right",
-    "oops", "surprised", "happy", "proud",
+    "oops", "surprised", "happy",
 })
+# 原版 idle / 待机类：surroundings 只有星星，绝不画小窗
+REST_POSES = frozenset({
+    "idle", "sleeping", "tired", "hungry", "",
+})
+# proud 的「奖杯」在立绘里，surroundings 是皇冠不是清单框；不画 checklist 小窗
+NO_WINDOW_POSES = REST_POSES | frozenset({"proud", "pat"})
 
 AURA = {
     "idle": ("#ffd9b0", 0.35),
@@ -62,6 +75,143 @@ def pose_is_active(pose: str) -> bool:
     return p.startswith("busy_") or p.startswith("swamped_")
 
 
+def pose_shows_window(pose: str) -> bool:
+    """是否该画右上角/左上角小窗（对齐 CrossPet surroundings 有卡片的姿态）。"""
+    p = (pose or "").strip().lower()
+    if p in NO_WINDOW_POSES:
+        return False
+    if p.startswith(("greet_", "fest_", "edge_")):
+        return False
+    return pose_is_active(p)
+
+
+# 对齐 CrossPet index.html MOTION / @keyframes：脚底为轴的轻微晃动
+# (kind, period_sec, amp) — bob 的 amp 是身高比例；rock 的 amp 是角度（度）
+# CrossPet 网页 #body 只有舞台高的 ~75%，我们画的是放大后的整幅立绘；
+# 同百分比像素位移会更大，所以整体再乘 MOTION_SCALE 压到接近原版观感。
+MOTION_SCALE = 0.55
+_MOTION_DEFAULT = ("bob", 3.2, 0.025)
+_POSE_MOTION: dict[str, tuple[str, float, float]] = {
+    "idle": ("bob", 3.2, 0.025),
+    "listening": ("bob", 0.8, 0.05),
+    "thinking": ("rock", 3.0, 2.5),
+    "reading": ("rock", 3.0, 2.5),
+    "writing": ("bob", 3.2, 0.025),
+    "running": ("bob", 0.45, 0.018),
+    "searching": ("rock", 1.8, 2.5),
+    "delegating": ("rock", 1.8, 2.5),
+    "drawing": ("rock", 3.0, 2.5),
+    "happy": ("bob", 0.7, 0.09),
+    "proud": ("bob", 0.8, 0.05),
+    "oops": ("shake", 1.4, 0.03),
+    "surprised": ("bob", 3.2, 0.025),
+    "asking": ("bob", 0.8, 0.05),
+    "pat": ("rock", 1.8, 2.5),
+    "sleeping": ("bob", 4.5, 0.008),
+    "tired": ("bob", 4.5, 0.008),
+    "hum": ("rock", 1.8, 2.5),
+    "compact": ("squish", 1.6, 0.04),
+    "update": ("bob", 0.8, 0.05),
+    "busy": ("rock", 3.0, 2.5),
+    "busy_left": ("rock", 3.0, 2.5),
+    "busy_right": ("rock", 3.0, 2.5),
+    "swamped": ("rock", 1.8, 2.5),
+    "swamped_left": ("rock", 1.8, 2.5),
+    "swamped_right": ("rock", 1.8, 2.5),
+}
+
+
+def motion_for_pose(pose: str) -> tuple[str, float, float]:
+    p = (pose or "idle").strip().lower() or "idle"
+    if p in _POSE_MOTION:
+        return _POSE_MOTION[p]
+    if p.startswith("busy"):
+        return _POSE_MOTION["busy"]
+    if p.startswith("swamped"):
+        return _POSE_MOTION["swamped"]
+    if p.startswith("greet_") or p.startswith("fest_"):
+        return ("bob", 0.8, 0.05)
+    return _MOTION_DEFAULT
+
+
+def _motion_pulse(phase: float) -> float:
+    """CSS ease-in-out 0→1→0（关键帧 0/50/100）。"""
+    return 0.5 - 0.5 * math.cos(2.0 * math.pi * (phase % 1.0))
+
+
+def body_motion(
+    pose: str,
+    *,
+    now: float | None = None,
+    height: float = 200.0,
+    width: float = 160.0,
+) -> tuple[float, float, float, float, float]:
+    """返回 (dx, dy, rot_deg, sx, sy)，对齐 CrossPet ``#body`` transform-origin: 50% 100%。"""
+    kind, period, amp = motion_for_pose(pose)
+    t = time.monotonic() if now is None else float(now)
+    period = max(0.05, float(period))
+    phase = (t % period) / period
+    p = _motion_pulse(phase)
+    scale = float(MOTION_SCALE)
+    # 位移按「未放大的参考身高」算，避免 CROSSPET_ART_BOOST 把晃动一起放大
+    h = max(1.0, float(height) / max(1.0, float(CROSSPET_ART_BOOST)))
+    w = max(1.0, float(width) / max(1.0, float(CROSSPET_ART_BOOST)))
+    if kind == "rock":
+        # 0% -amp° → 50% +amp°；角度也乘 scale，立绘更大时同样角度弧长更大
+        deg = amp * scale
+        return 0.0, 0.0, -deg + 2.0 * deg * p, 1.0, 1.0
+    if kind == "shake":
+        wobble = (
+            math.sin(phase * 2.0 * math.pi * 5.0)
+            * amp
+            * scale
+            * w
+            * (1.0 if phase < 0.5 else 0.35)
+        )
+        return wobble, 0.0, 0.0, 1.0, 1.0
+    if kind == "squish":
+        a = amp * scale
+        sy = 1.0 + a * p
+        sx = 1.0 - a * 0.8 * p
+        return 0.0, 0.0, 0.0, sx, sy
+    # bob / hop / jump：向上抬（负 y）
+    dy = -amp * scale * h * p
+    if kind == "bob" and amp >= 0.08:
+        sx = 1.0 - 0.012 * scale * p
+        sy = 1.0 + 0.012 * scale * p
+        return 0.0, dy, 0.0, sx, sy
+    if amp <= 0.01:
+        return 0.0, dy, 0.0, 1.0 + 0.006 * scale * p, 1.0 + 0.009 * scale * p
+    return 0.0, dy, 0.0, 1.0, 1.0
+
+
+def begin_body_motion(
+    painter: QPainter,
+    body: QRect | QRectF,
+    pose: str,
+    *,
+    now: float | None = None,
+) -> None:
+    """以脚底中心为轴套上身体微动（调用方须 ``painter.save/restore``）。"""
+    rect = QRectF(body)
+    if rect.width() <= 0 or rect.height() <= 0:
+        return
+    dx, dy, rot, sx, sy = body_motion(
+        pose, now=now, height=rect.height(), width=rect.width()
+    )
+    if abs(dx) < 1e-4 and abs(dy) < 1e-4 and abs(rot) < 1e-4 and abs(sx - 1.0) < 1e-4 and abs(sy - 1.0) < 1e-4:
+        return
+    # transform-origin: 50% 100%（脚底中心）
+    ox = rect.center().x()
+    oy = rect.bottom()
+    painter.translate(ox + dx, oy + dy)
+    if abs(rot) >= 1e-4:
+        painter.rotate(rot)
+    if abs(sx - 1.0) >= 1e-4 or abs(sy - 1.0) >= 1e-4:
+        painter.scale(sx, sy)
+    painter.translate(-ox, -oy)
+
+
 def aura_key(pose: str) -> str:
     p = (pose or "idle").strip().lower() or "idle"
     if p.startswith("busy"):
@@ -92,8 +242,11 @@ def card_kind_for_pose(pose: str) -> str:
         return "easel"
     if p in ("oops", "surprised"):
         return "error"
-    if p in ("happy", "proud"):
+    if p in ("happy",):
         return "checklist"
+    # proud：原版 surroundings 是 trophy/crown，没有清单小窗
+    if p in ("proud",):
+        return ""
     if p in ("hum",):
         return "music"
     return "thought"  # thinking / busy / default
@@ -240,61 +393,129 @@ def _draw_browser(painter: QPainter, rect: QRectF, phase: float) -> None:
         painter.drawRoundedRect(QRectF(rect.x() + 10, y, (rect.width() - 20) * w, 4), 2, 2)
 
 
+# effects.js thoughtCloud 原路径（画布 CW×CH=580×560，云心约 470,58）
+# 用 SVG 渲染，避免多椭圆 OddEven 描边叠出「脏双边」
+_THOUGHT_VIEW = (388.0, 16.0, 150.0, 110.0)  # x,y,w,h
+_THOUGHT_SVG = """<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="388 16 150 110">
+  <circle cx="408" cy="96" r="8" fill="#fff" stroke="#4a2418" stroke-width="3"/>
+  <circle cx="396" cy="112" r="5" fill="#fff" stroke="#4a2418" stroke-width="3"/>
+  <path d="M420 76 a22 22 0 0 1 10 -40 a28 28 0 0 1 50 -10 a24 24 0 0 1 40 18 a20 20 0 0 1 -6 38 z"
+        fill="#fff" stroke="#4a2418" stroke-width="3" stroke-linejoin="round"/>
+</svg>
+"""
+_thought_renderer: QSvgRenderer | None = None
+
+
+def _thought_svg() -> QSvgRenderer:
+    global _thought_renderer
+    if _thought_renderer is None or not _thought_renderer.isValid():
+        _thought_renderer = QSvgRenderer(QByteArray(_THOUGHT_SVG.encode("utf-8")))
+    return _thought_renderer
+
+
+def _fit_aspect(bounds: QRectF, aspect: float) -> QRectF:
+    """在 bounds 内居中放入固定宽高比矩形（不拉伸）。"""
+    if bounds.width() <= 0 or bounds.height() <= 0 or aspect <= 0:
+        return QRectF(bounds)
+    bw, bh = bounds.width(), bounds.height()
+    if bw / bh > aspect:
+        w = bh * aspect
+        h = bh
+    else:
+        w = bw
+        h = bw / aspect
+    return QRectF(
+        bounds.x() + (bw - w) * 0.5,
+        bounds.y() + (bh - h) * 0.5,
+        w,
+        h,
+    )
+
+
 def _draw_thought(painter: QPainter, rect: QRectF, phase: float, *, flip: bool = False) -> None:
+    """对齐 CrossPet ``thoughtCloud``：单路径白云 + 两尾泡 + 三蓝点依次亮。"""
     painter.save()
+    painter.setOpacity(1.0)
+    # 原版 float 幅度 5px @ 560 高 ≈ 0.9%
+    bob = math.sin(phase * 2 * math.pi) * max(2.0, min(5.0, rect.height() * 0.04))
+    painter.translate(0, bob)
     if flip:
         cx = rect.center().x()
         painter.translate(cx, 0)
         painter.scale(-1, 1)
         painter.translate(-cx, 0)
-    path = QPainterPath()
-    # 云朵主体
-    path.addEllipse(QRectF(rect.x() + rect.width() * 0.08, rect.y() + rect.height() * 0.18,
-                           rect.width() * 0.55, rect.height() * 0.55))
-    path.addEllipse(QRectF(rect.x() + rect.width() * 0.35, rect.y() + rect.height() * 0.05,
-                           rect.width() * 0.5, rect.height() * 0.55))
-    path.addEllipse(QRectF(rect.x() + rect.width() * 0.15, rect.y() + rect.height() * 0.35,
-                           rect.width() * 0.7, rect.height() * 0.5))
-    # effects.js thoughtCloud：整朵云 translate 0→-5→0，三点 opacity 0.2↔1
-    bob = math.sin(phase * 2 * math.pi) * 5.0
-    painter.translate(0, bob)
-    painter.setPen(QPen(INK, 2.2))
-    painter.setBrush(QColor("#ffffff"))
-    painter.drawPath(path)
-    # 尾泡
-    painter.drawEllipse(QPointF(rect.x() + rect.width() * 0.12, rect.y() + rect.height() * 0.78), 5, 5)
-    painter.drawEllipse(QPointF(rect.x() + rect.width() * 0.02, rect.y() + rect.height() * 0.92), 3.2, 3.2)
-    # 三点（相位错开，跳动更明显）
+
+    # 原 viewBox 150×110 ≈ 1.36，必须等比；塞进扁框会把云压扁
+    aspect = _THOUGHT_VIEW[2] / _THOUGHT_VIEW[3]
+    cloud = _fit_aspect(rect, aspect)
+    renderer = _thought_svg()
+    if renderer.isValid():
+        renderer.render(painter, cloud)
+    else:
+        path = QPainterPath()
+        path.setFillRule(Qt.FillRule.WindingFill)
+        path.addEllipse(QRectF(cloud.x() + cloud.width() * 0.12, cloud.y() + cloud.height() * 0.22,
+                               cloud.width() * 0.55, cloud.height() * 0.55))
+        path.addEllipse(QRectF(cloud.x() + cloud.width() * 0.38, cloud.y() + cloud.height() * 0.08,
+                               cloud.width() * 0.48, cloud.height() * 0.52))
+        path.addEllipse(QRectF(cloud.x() + cloud.width() * 0.22, cloud.y() + cloud.height() * 0.38,
+                               cloud.width() * 0.62, cloud.height() * 0.48))
+        painter.setPen(QPen(INK, max(1.8, cloud.width() * 0.025)))
+        painter.setBrush(QColor("#ffffff"))
+        painter.drawPath(path)
+
+    # 三点：原版 cx = 448,470,492；cy≈60
+    vx, vy, vw, vh = _THOUGHT_VIEW
     for i in range(3):
-        pulse = 0.2 + 0.8 * (0.5 + 0.5 * math.sin((phase * 2 * math.pi) + i * 0.9))
+        local = (phase + i * 0.25) % 1.0
+        pulse = 0.2 + 0.8 * (0.5 + 0.5 * math.sin(local * 2 * math.pi))
         c = QColor("#5b8def")
         c.setAlphaF(pulse)
+        ox = 448.0 + i * 22.0
+        oy = 60.0
+        px = cloud.x() + (ox - vx) / vw * cloud.width()
+        py = cloud.y() + (oy - vy) / vh * cloud.height()
+        r = max(3.2, cloud.width() * 0.04)
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(c)
-        painter.drawEllipse(
-            QPointF(rect.x() + rect.width() * (0.35 + i * 0.18), rect.y() + rect.height() * 0.42),
-            5.0, 5.0)
+        painter.drawEllipse(QPointF(px, py), r, r)
     painter.restore()
 
 
 def _draw_task(painter: QPainter, rect: QRectF, phase: float) -> None:
+    """对齐 effects.js taskCard：转圈加载依次变成绿色对勾（不是清单方框）。"""
     _win_frame(painter, rect, dark=False)
     for i in range(3):
         cy = rect.y() + rect.height() * (0.38 + i * 0.2)
-        done = (phase + i * 0.25) % 1.0 > 0.55
-        painter.setPen(QPen(QColor("#c9ced6"), 2))
+        cx = rect.x() + 14
+        # 原版 keyTimes：约 0.3 / 0.52 / 0.74 完成
+        done_at = 0.30 + i * 0.22
+        done = (phase % 1.0) >= done_at
+        painter.setPen(QPen(QColor("#c9ced6"), 2.2))
         painter.setBrush(Qt.BrushStyle.NoBrush)
-        painter.drawEllipse(QPointF(rect.x() + 14, cy), 5.5, 5.5)
+        painter.drawEllipse(QPointF(cx, cy), 5.5, 5.5)
         if done:
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(QColor("#3fb950"))
-            painter.drawEllipse(QPointF(rect.x() + 14, cy), 6, 6)
+            painter.drawEllipse(QPointF(cx, cy), 6.2, 6.2)
             painter.setPen(QPen(QColor("#ffffff"), 2))
-            painter.drawLine(QPointF(rect.x() + 11, cy), QPointF(rect.x() + 13.5, cy + 2.5))
-            painter.drawLine(QPointF(rect.x() + 13.5, cy + 2.5), QPointF(rect.x() + 18, cy - 3))
+            painter.drawLine(QPointF(cx - 3.5, cy), QPointF(cx - 1.0, cy + 2.5))
+            painter.drawLine(QPointF(cx - 1.0, cy + 2.5), QPointF(cx + 4.0, cy - 3))
+        else:
+            # 蓝色加载弧
+            painter.save()
+            painter.translate(cx, cy)
+            painter.rotate(phase * 360.0 * 4.0)
+            painter.setPen(QPen(QColor("#5b8def"), 2.2))
+            painter.drawArc(QRectF(-6, -6, 12, 12), 0, 90 * 16)
+            painter.restore()
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(QColor("#c9ced6"))
-        painter.drawRoundedRect(QRectF(rect.x() + 26, cy - 2.5, rect.width() * (0.55 - i * 0.06), 5), 2.5, 2.5)
+        widths = (0.55, 0.44, 0.60)
+        painter.drawRoundedRect(
+            QRectF(rect.x() + 26, cy - 2.5, rect.width() * widths[i], 5), 2.5, 2.5
+        )
 
 
 def _draw_error(painter: QPainter, rect: QRectF, phase: float) -> None:
@@ -411,28 +632,48 @@ def draw_card(
         drawer(painter, rect, phase)
 
 
-def paint_aura(painter: QPainter, body: QRectF, pose: str, *, phase: float = 0.0) -> None:
-    """对齐 CrossPet #aura：约一身体高的径向柔光，中心在躯干，不拖到脚底外。
+def aura_enabled_auto() -> bool:
+    """对齐 CrossPet：自动模式下深色系统主题不画光晕（否则透明窗上会像一圈脏盘）。"""
+    try:
+        from PySide6.QtGui import QGuiApplication
+        from PySide6.QtCore import Qt as _Qt
 
-    旧实现半径到 0.72·bodyH 且中心偏下，下沿远远探出 paint_bounds，透明窗上
-    就会竖直拖影（用户对照截图底边那串光晕残影）。
+        app = QGuiApplication.instance()
+        if app is None:
+            return True
+        hints = app.styleHints()
+        scheme = hints.colorScheme()
+        # Qt6.5+ ColorScheme.Dark；浅色 / 未知仍画
+        dark = getattr(_Qt, "ColorScheme", None)
+        if dark is not None and scheme == dark.Dark:
+            return False
+    except Exception:
+        pass
+    return True
+
+
+def paint_aura(painter: QPainter, body: QRectF, pose: str, *, phase: float = 0.0) -> None:
+    """对齐 CrossPet #aura：径向渐变柔光，必须画在立绘**后面**。
+
+    CrossPet DOM：``#aura`` → ``#body`` → ``#fx``；且深色桌面默认关掉光晕
+    （``prefers-color-scheme: dark``），否则会像截图右侧那样罩一层脏圆。
     """
+    if not aura_enabled_auto():
+        return
     key = aura_key(pose)
     hex_color, opacity = AURA.get(key, AURA["thinking"])
     base = QColor(hex_color)
-    # CrossPet pulse 只 scale(1.04)，幅度很小；过大半透明环是拖影主因
-    pulse = 0.97 + 0.03 * (0.5 + 0.5 * math.sin(phase * 2 * math.pi))
+    pulse = 0.98 + 0.02 * (0.5 + 0.5 * math.sin(phase * 2 * math.pi))
     cx = body.center().x()
-    cy = body.y() + body.height() * 0.48
-    # 直径约 0.95·bodyH，落在身体框内附近（对齐 stage 里 240/241 相对比例）
-    r0 = body.height() * 0.48 * pulse
-    for r_frac, mul in ((1.0, 0.22), (0.72, 0.18), (0.48, 0.16), (0.28, 0.14)):
+    cy = body.y() + body.height() * 0.42
+    r0 = max(body.width(), body.height()) * 0.52 * pulse
+    # 模拟 radial-gradient：外圈很淡，中心略亮，整体透明度压低，避免盖住立绘观感
+    for r_frac, mul in ((1.0, 0.12), (0.7, 0.10), (0.42, 0.08), (0.2, 0.06)):
         c = QColor(base)
         c.setAlphaF(max(0.0, min(1.0, opacity * mul)))
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(c)
-        r = r0 * r_frac
-        painter.drawEllipse(QPointF(cx, cy), r, r)
+        painter.drawEllipse(QPointF(cx, cy), r0 * r_frac, r0 * r_frac)
 
 
 def paint_nameplate(
@@ -441,24 +682,52 @@ def paint_nameplate(
     name: str,
     *,
     scale: float = 1.0,
+    quota: str = "",
+    low_quota: bool = False,
 ) -> QRectF:
-    """脚下白色圆角名牌；返回绘制矩形（便于脏区估算）。"""
+    """脚下白色圆角名牌（角色名和/或额度）；可只画额度一行。"""
     text = (name or "").strip()
-    if not text:
+    sub = (quota or "").strip()
+    if not text and not sub:
         return QRectF()
+    # 名牌宽度有限：过长额度截断，避免铺满半个屏幕
+    if len(sub) > 42:
+        sub = sub[:41] + "…"
+    # 仅额度：用额度字号当主行，避免空名占高
+    quota_only = bool(sub) and not text
     px = max(9, int(round(11 * scale)))
+    sub_px = max(8, int(round(9 * scale)))
     font = QFont()
     font.setFamilies(["Segoe UI", "Microsoft YaHei UI", "PingFang SC", "sans-serif"])
-    font.setPixelSize(px)
-    font.setBold(True)
+    font.setPixelSize(sub_px if quota_only else px)
+    font.setBold(not quota_only)
     painter.setFont(font)
     metrics = painter.fontMetrics()
-    tw = max(metrics.horizontalAdvance(text), px * len(text) * 0.55)
-    th = max(metrics.height(), px + 2)
+    if quota_only:
+        tw = float(metrics.horizontalAdvance(sub))
+        th = float(max(metrics.height(), sub_px + 2))
+        sub_h = 0.0
+        sub_w = 0.0
+    else:
+        tw = max(metrics.horizontalAdvance(text), px * len(text) * 0.55)
+        th = max(metrics.height(), px + 2)
+        sub_h = 0.0
+        sub_w = 0.0
+        if sub:
+            sub_font = QFont(font)
+            sub_font.setPixelSize(sub_px)
+            sub_font.setBold(False)
+            painter.setFont(sub_font)
+            sm = painter.fontMetrics()
+            sub_w = float(sm.horizontalAdvance(sub))
+            sub_h = float(max(sm.height(), sub_px + 1))
+            painter.setFont(font)
     pad_x = max(8.0, 9.0 * scale)
     pad_y = max(2.0, 2.0 * scale)
-    w = tw + pad_x * 2
-    h = max(th + pad_y * 2, 14.0 * scale)
+    gap = 1.0 * scale if (sub and text) else 0.0
+    w = max(tw, sub_w) + pad_x * 2
+    h = th + sub_h + gap + pad_y * 2
+    h = max(h, 14.0 * scale)
     x = body.center().x() - w / 2
     # 贴在脚底：大半在身体框内，下沿略探出（对齐 CrossPet #caption）
     y = body.bottom() - h * 0.72
@@ -468,8 +737,28 @@ def paint_nameplate(
     painter.setPen(Qt.PenStyle.NoPen)
     painter.setBrush(CAPTION_BG)
     painter.drawPath(path)
-    painter.setPen(CAPTION_FG)
-    painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, text)
+    if quota_only:
+        painter.setPen(CAPTION_QUOTA_LOW if low_quota else CAPTION_QUOTA_FG)
+        painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, sub)
+    elif sub:
+        name_rect = QRectF(rect.x(), rect.y() + pad_y * 0.4, rect.width(), th)
+        sub_rect = QRectF(
+            rect.x(),
+            name_rect.bottom() + gap,
+            rect.width(),
+            sub_h + pad_y * 0.6,
+        )
+        painter.setPen(CAPTION_FG)
+        painter.drawText(name_rect, Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter, text)
+        sub_font = QFont(font)
+        sub_font.setPixelSize(sub_px)
+        sub_font.setBold(False)
+        painter.setFont(sub_font)
+        painter.setPen(CAPTION_QUOTA_LOW if low_quota else CAPTION_QUOTA_FG)
+        painter.drawText(sub_rect, Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop, sub)
+    else:
+        painter.setPen(CAPTION_FG)
+        painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, text)
     return rect
 
 
@@ -502,7 +791,20 @@ def side_card_rects(frame: QRectF, body: QRectF) -> tuple[QRectF, QRectF]:
 
 
 def single_fx_rect(frame: QRectF, body: QRectF, kind: str) -> QRectF:
-    """单会话 surroundings：多数道具在右上；browser/checklist 在左上。"""
+    """单会话 surroundings：多数道具在右上；browser/checklist 在左上。
+
+    思考云对齐 effects.js viewBox 150×110（约 1.36:1），相对身体约 38% 宽，
+    不要按扁鱼画布比例硬拉，否则会压成扁云。
+    """
+    if kind == "thought":
+        aspect = _THOUGHT_VIEW[2] / _THOUGHT_VIEW[3]  # 150/110
+        # 原版云宽 ≈ 150/374 ≈ 体宽 40%；略收一点贴对照图
+        cw = max(56.0, min(body.width() * 0.42, frame.width() * 0.22))
+        ch = cw / aspect
+        # 右上、略高于头顶
+        left = frame.right() - cw - frame.width() * 0.02
+        top = body.y() - ch * 0.15
+        return QRectF(left, top, cw, ch)
     cw = max(56.0, frame.width() * 0.22)
     ch = max(48.0, frame.height() * 0.30)
     top = body.y() + body.height() * 0.02
@@ -579,6 +881,29 @@ def _fx_pose(pose: str, session_poses: list[str]) -> str:
     return p or "idle"
 
 
+def paint_crosspet_aura(
+    painter: QPainter,
+    frame: QRect,
+    *,
+    pose: str = "idle",
+    fx_pose: str = "",
+    now: float | None = None,
+) -> None:
+    """只画身后光晕（须在立绘之前调用）。"""
+    if frame.isNull() or frame.width() <= 0 or frame.height() <= 0:
+        return
+    t = time.monotonic() if now is None else float(now)
+    phase = (t % 2.4) / 2.4
+    frame_f = QRectF(frame)
+    body = _body_from_frame(frame_f)
+    pose_l = (pose or "idle").strip().lower()
+    work = (fx_pose or "").strip().lower() or pose_l
+    painter.save()
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    paint_aura(painter, body, work or pose_l or "idle", phase=phase)
+    painter.restore()
+
+
 def paint_crosspet_overlays(
     painter: QPainter,
     frame: QRect,
@@ -590,12 +915,15 @@ def paint_crosspet_overlays(
     scale: float = 1.0,
     now: float | None = None,
     fx_pose: str = "",
+    quota: str = "",
+    low_quota: bool = False,
+    draw_aura: bool = False,
 ) -> None:
-    """在立绘帧矩形上叠画光晕 / 浮动窗 / 名牌。
+    """在立绘帧矩形上叠画浮动窗 / 名牌（默认不含光晕）。
 
     ``frame`` 为立绘（或整只 sprite）的绘制矩形（overlay/窗口局部坐标）。
-    特效对齐 CrossPet ``#fx`` surroundings：**一件**随姿态变的道具（跑命令→终端、
-    思考→云），不再默认画两侧 .scard（那是多会话 ``#cards``，和对照图不一致）。
+    光晕请用 ``paint_crosspet_aura`` 画在立绘之前（对齐 CrossPet DOM 顺序）。
+    ``draw_aura=True`` 仅兼容旧单次调用路径。
     """
     if frame.isNull() or frame.width() <= 0 or frame.height() <= 0:
         return
@@ -607,57 +935,62 @@ def paint_crosspet_overlays(
     pose_l = (pose or "idle").strip().lower()
     poses = [str(p) for p in (session_poses or []) if str(p).strip()]
     work = (fx_pose or "").strip().lower() or _fx_pose(pose_l, poses)
-    # sessions 仅影响是否「忙碌」立绘；surroundings 始终跟 work pose
     _ = sessions
 
     painter.save()
     painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
 
-    paint_aura(painter, body, work or pose_l or "idle", phase=phase)
+    if draw_aura:
+        paint_aura(painter, body, work or pose_l or "idle", phase=phase)
 
-    if pose_is_active(work) or pose_is_active(pose_l):
-        # 多会话时道具跟「焦点」会话轮换（动态），但始终只画一件——对齐对照图
+    # 立绘已是 idle/proud 等：即使 fx_pose 残留旧工具态，也不画小窗（对齐原版空闲无框）
+    show_fx = pose_shows_window(pose_l) and pose_shows_window(work)
+    if show_fx:
         if len(poses) >= 2:
             idx = int(t / _SIDE_HOLD_SEC) % len(poses)
             work = _fx_pose(poses[idx], [])
-        kind = card_kind_for_pose(work)
-        r = single_fx_rect(frame_f, body, kind)
-        amp = max(4.0, frame_f.height() * 0.022)
-        if kind == "thought":
-            r = QRectF(
-                r.x() - r.width() * 0.05,
-                r.y() - r.height() * 0.08,
-                r.width() * 1.12,
-                r.height() * 1.12,
-            )
-            amp = max(5.0, frame_f.height() * 0.028)
-        elif kind == "terminal":
-            # CrossPet terminal 约 130×86 @ 640 舞台，相对略扁
-            r = QRectF(r.x(), r.y(), r.width() * 1.05, r.height() * 0.95)
-        # 换姿态时轻微弹出
-        slot_frac = (t % _SIDE_HOLD_SEC) / _SIDE_HOLD_SEC
-        pop = 0.85 + 0.15 * min(1.0, slot_frac / 0.2) if len(poses) >= 2 else 1.0
-        r = _shifted(r, _bob(bob_phase, amp, 0.0))
-        painter.save()
-        painter.setOpacity(0.92)
-        if pop < 0.999:
-            cx, cy = r.center().x(), r.center().y()
-            painter.translate(cx, cy)
-            painter.scale(pop, pop)
-            painter.translate(-cx, -cy)
-        draw_card(painter, r, kind, phase=phase, flip=False)
-        painter.restore()
+            if not pose_shows_window(work):
+                work = ""
+        kind = card_kind_for_pose(work) if work else ""
+        if kind:
+            r = single_fx_rect(frame_f, body, kind)
+            # 原版小窗几乎不浮动；思考云只轻微上下
+            amp = max(2.0, frame_f.height() * 0.008) if kind == "thought" else 0.0
+            if kind == "terminal":
+                r = QRectF(r.x(), r.y(), r.width() * 1.05, r.height() * 0.95)
+            slot_frac = (t % _SIDE_HOLD_SEC) / _SIDE_HOLD_SEC
+            pop = 0.85 + 0.15 * min(1.0, slot_frac / 0.2) if len(poses) >= 2 else 1.0
+            r = _shifted(r, _bob(bob_phase, amp, 0.0))
+            painter.save()
+            painter.setOpacity(1.0 if kind == "thought" else 0.96)
+            if pop < 0.999:
+                cx, cy = r.center().x(), r.center().y()
+                painter.translate(cx, cy)
+                painter.scale(pop, pop)
+                painter.translate(-cx, -cy)
+            draw_card(painter, r, kind, phase=phase, flip=False)
+            painter.restore()
 
-    if name:
-        paint_nameplate(painter, body, name, scale=scale)
+    # 默认不画角色名；仅当传入额度（设置「显示 GPT 额度」）时画脚下额度行
+    if (quota or "").strip():
+        paint_nameplate(
+            painter,
+            body,
+            "",  # 不显示角色名
+            scale=scale,
+            quota=quota,
+            low_quota=low_quota,
+        )
+    else:
+        _ = name
 
     painter.restore()
 
 
 def overlay_margin(scale: float = 1.0) -> tuple[int, int, int, int]:
     """相对 sprite.rect() 的额外脏边距 (l,t,r,b)，给 paint_bounds 扩一圈。"""
-    # 右上 surroundings + 光晕（收紧后仍略超 frame）+ 名牌
-    side = max(10, int(round(52 * scale)))
-    bottom = max(10, int(round(24 * scale)))
-    top = max(8, int(round(36 * scale)))
+    # 放大立绘探出顶边 + 大光晕 + 右上道具 + 名牌 + 身体微动（jump ~9%）
+    side = max(14, int(round(62 * scale)))
+    bottom = max(14, int(round(36 * scale)))
+    top = max(20, int(round(88 * scale * CROSSPET_ART_BOOST)))
     return side, top, side, bottom

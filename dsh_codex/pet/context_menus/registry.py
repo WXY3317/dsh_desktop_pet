@@ -75,7 +75,7 @@ ACTION_LABELS = {
     "on_top": "窗口置顶", "autostart": "开机自启",
     "return_corner": "回到右下角", "hide_pet": "隐藏桌宠",
     "spawn_pet": "生小肥鱼", "clear_spawned_pets": "退出子肥鱼",
-    "golden_spin": "黄金回旋", "edge_probe": "边缘探头",
+    "golden_spin": "黄金回旋", "edge_probe": "贴边",
     "music": "音乐", "music_pause": "暂停 / 播放", "music_next": "切歌",
     "music_prev": "上一首",
     "music_quit": "退出音乐模式", "music_open_netease": "打开网易云并播放",

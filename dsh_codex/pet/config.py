@@ -269,6 +269,8 @@ def _default_agent_link_data() -> dict:
         "crosspet_follow_character": True,
         "crosspet_follow_apps": True,
         "crosspet_follow_events": True,
+        # 换装到 GPT / ChatGPT / Codex 时，脚下是否显示额度（今日/本周剩余 %）
+        "crosspet_show_gpt_quota": False,
         "crosspet_character": "auto",
         "crosspet_fish_ids": ["deepseek"],
         # 音效配置
@@ -380,6 +382,7 @@ def _clean_agent_link_data(raw: Any) -> dict:
         "crosspet_follow_character",
         "crosspet_follow_apps",
         "crosspet_follow_events",
+        "crosspet_show_gpt_quota",
     ):
         if key in raw:
             result[key] = bool(raw[key])
@@ -1238,7 +1241,8 @@ class Config:
             "agent_cost_enabled": False,  # Agent 本轮结束时显示消费金额（用余额差值估算）
             "golden_spin_on_click": False,  # 点击回应动画结束后自动接一段黄金回旋
             "golden_spin_direct": False,  # 点击触发黄金回旋时跳过点击动画，直接回旋并逐圈加速
-            "edge_probe_enabled": False,  # 拖到屏幕左右边缘后自动进入探头姿态
+            "edge_probe_enabled": False,  # 旧 45° 探头（已停用，改用 crosspet_edge_dock）
+            "crosspet_edge_dock": True,  # CrossPet 贴边：拖到左右边缘缩半身，AI 干活跑出
             # 「回收内存」菜单动作（#210）：只作用于**别的**进程（自己/前台/自己
             # 的子进程/系统关键进程一律不碰，见 pet/memory_trim.py）。菜单动作类
             # 功能不进设置页，这两个键只存在于 config.json。
@@ -1593,6 +1597,7 @@ class Config:
             "golden_spin_on_click",
             "golden_spin_direct",
             "edge_probe_enabled",
+            "crosspet_edge_dock",
             "mem_skip_foreground",
             "mem_min_size_mb",
             "balance_tier_labels_mode",
@@ -2081,6 +2086,7 @@ class Config:
         self.data["golden_spin_on_click"] = _bool_or_default(self.data.get("golden_spin_on_click"), False)
         self.data["golden_spin_direct"] = _bool_or_default(self.data.get("golden_spin_direct"), False)
         self.data["edge_probe_enabled"] = _bool_or_default(self.data.get("edge_probe_enabled"), False)
+        self.data["crosspet_edge_dock"] = _bool_or_default(self.data.get("crosspet_edge_dock"), True)
         # 「回收内存」(#210)：布尔走 _bool_or_default 防字符串布尔误开；阈值夹到
         # [0, 8192]（上限与 pet/memory_trim.py::MIN_SIZE_MB_MAX 同值，由
         # test_memory_trim 的漂移断言钉住）——脏值直接打死 worker 线程不可接受，

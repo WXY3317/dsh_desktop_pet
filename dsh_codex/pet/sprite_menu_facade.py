@@ -575,15 +575,22 @@ class SpriteMenuFacade:
             fn(self.sprite)
 
     def set_edge_probe_enabled(self, on: bool) -> None:
-        """「边缘探头」开关：只写 config 键。
+        """兼容旧名：转发到 CrossPet 贴边开关。"""
+        self.set_crosspet_edge_dock_enabled(on)
 
-        等价性：sprite 世界的探头（``sprite_edge_probe``）每 tick 进入判定前
-        热读 ``edge_probe_enabled``（见 overlay_shell._build 的注释），而窗口版
-        ``set_edge_probe_enabled`` = 写配置 + ``controller.set_enabled``——后者
-        读的就是同一个键，故直写配置即等价、立即生效。
-        """
-        self.cfg.set("edge_probe_enabled", bool(on))
+    def set_crosspet_edge_dock_enabled(self, on: bool) -> None:
+        """「拖到屏幕边缘时贴边」：写 config + 热更新运行中的 dock。"""
+        self.cfg.set("crosspet_edge_dock", bool(on))
+        self.cfg.set("edge_probe_enabled", False)
         self._save()
+        try:
+            from .crosspet_dock import get_dock
+
+            dock = get_dock()
+            if dock is not None:
+                dock.set_enabled(bool(on))
+        except Exception:
+            pass
 
     # ---------------------------------------------------------------- 角色/设置/退出
     def request_switch_character(self, character_id: str) -> None:

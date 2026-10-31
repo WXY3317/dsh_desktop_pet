@@ -81,6 +81,67 @@ KNOWN_POSES = set(EVENT_POSE.values()) | set(AGENT_STATE_POSE.values()) | {
     "proud", "happy", "oops", "surprised", "asking", "compact", "pat", "drag", "listening", "thinking",
 }
 
+_GENERIC_POSES = frozenset({"thinking", "listening", "busy", "working", ""})
+
+
+def resolve_display_pose(pose: str, tool: str = "", event: str = "") -> str:
+    """把 CrossPet 状态收成真正该画的姿态（干活时优先跟工具名）。
+
+    PostToolUse / AfterTool 时文件里常留下 ``tool=reading`` 且 ``pose=thinking``：
+    这时应保持思考，不能再被 tool 名拽回 reading（否则 Follow 的 after 排队
+    会被每一 tick 盖掉，看起来反应迟钝、卡在工具姿势上）。
+    """
+    pose = (pose or "idle").strip() or "idle"
+    tool = (tool or "").strip()
+    event = (event or "").strip()
+    el = event.lower()
+    post_tool = any(k in el for k in ("posttool", "aftertool", "subagentstop"))
+    if tool and not post_tool:
+        mapped = pose_for_tool(tool)
+        if mapped and pose in _GENERIC_POSES:
+            return mapped
+        if mapped and pose == "idle":
+            if any(k in el for k in ("pretool", "beforetool", "tooluse", "tool")):
+                return mapped
+    if post_tool:
+        return pose
+    if pose in _GENERIC_POSES or pose == "thinking":
+        if any(k in el for k in ("read", "grep", "glob", "view")):
+            return "reading"
+        if any(k in el for k in ("write", "edit", "patch")):
+            return "writing"
+        if any(k in el for k in ("bash", "shell", "terminal", "run")):
+            return "running"
+        if any(k in el for k in ("search", "web", "fetch")):
+            return "searching"
+    return pose
+
+
+def fish_act_keywords(pose: str) -> tuple[str, ...]:
+    """肥鱼模式：细姿态 → acts 关键词。"""
+    p = (pose or "").strip().lower()
+    table = {
+        "thinking": ("思考", "冒泡", "写代码"),
+        "listening": ("思考", "冒泡", "张望"),
+        "reading": ("清点", "归档", "阅读", "冒泡"),
+        "writing": ("写代码", "写", "忙碌"),
+        "running": ("忙碌", "点按", "踱步", "跑"),
+        "searching": ("忙碌", "点按", "张望"),
+        "drawing": ("写代码", "忙碌"),
+        "delegating": ("点按", "忙碌", "踱步"),
+        "asking": ("踱步", "张望", "冒泡"),
+        "compact": ("归档", "清点", "忙碌"),
+        "oops": ("叹气", "垂头", "委屈"),
+        "surprised": ("吓", "惊", "冒泡"),
+        "happy": ("开心", "庆祝", "蹦"),
+        "proud": ("庆祝", "得意", "开心"),
+    }
+    if p in table:
+        return table[p]
+    if p.startswith(("busy", "swamped")):
+        return ("忙碌", "点按", "思考")
+    return ("忙碌", "思考", "写代码")
+
 
 def pose_for_agent_record(record: dict) -> str | None:
     direct = str(record.get("pose") or "")

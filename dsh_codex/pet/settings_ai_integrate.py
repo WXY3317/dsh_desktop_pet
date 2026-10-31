@@ -26,8 +26,51 @@ log = logging.getLogger(__name__)
 
 INFO_LINE = (
     "把本机的 Claude Code / Codex / Cursor 等接到桌宠：点「接入」写入 CrossPet 钩子，"
-    "AI 干活时她会换装、换姿态、冒气泡。撤销只删 CrossPet 自己的条目。"
+    "AI 干活时她会换装、跟工具换姿态、名牌显示额度。撤销只删 CrossPet 自己的条目。"
+    "Codex 接入后需在 CLI 里用 /hooks 信任一次；Cursor / 多数工具要新开会话才生效。"
 )
+
+
+def _format_follow_diag() -> str:
+    """最近一次跟随快照 + 额度探针状态（只读）。"""
+    try:
+        from .crosspet_follow import follow_diagnostics
+        from .crosspet_quota import prober_status
+
+        d = follow_diagnostics()
+        q = prober_status()
+    except Exception:
+        return "跟随尚未启动，或诊断模块不可用。"
+    if not d:
+        return "还没有读到跟随状态。请先接入 AI 并让它干点活（读文件 / 跑命令）。"
+    cid = d.get("character") or d.get("name") or "-"
+    pose = d.get("pose") or "-"
+    fx = d.get("fx_pose") or pose
+    tool = d.get("tool") or "-"
+    quota = d.get("quota") or "-"
+    age = d.get("age_sec")
+    age_s = f"{age:.0f}s 前" if isinstance(age, (int, float)) else "-"
+    host = d.get("foreground_host") or "-"
+    lines = [
+        f"角色 {cid} · 姿态 {pose}"
+        + (f"（特效 {fx}）" if fx and fx != pose else "")
+        + f" · 工具 {tool}",
+        f"状态年龄 {age_s} · 前台宿主 {host}",
+        f"名牌额度：{quota}",
+    ]
+    if q:
+        bits = []
+        if q.get("deepseek"):
+            bits.append("DeepSeek 已写入")
+        if q.get("gpt"):
+            bits.append("GPT 已写入")
+        if q.get("codex_bin"):
+            bits.append(f"Codex={q['codex_bin']}")
+        if bits:
+            lines.append("探针：" + " · ".join(bits))
+        elif q.get("at"):
+            lines.append("探针已跑过，本轮未写入额度（未登录 / 无 Key / 无 CLI 时正常）")
+    return "\n".join(lines)
 
 
 class _IntegrateWorker(QThread):
@@ -199,6 +242,13 @@ class AiIntegratePage(QWidget):
                     "后台 Agent 在干活时也可以把她换成正在干活的那家（前台 AI 优先）。",
                     dialog.crosspet_follow_events_check,
                 ),
+                SettingRow(
+                    "crosspet_show_gpt_quota",
+                    "显示 GPT 额度",
+                    "换装到 GPT / ChatGPT / Codex 时，在脚下显示额度（如「今日剩余 xx% ｜ 本周剩余 xx%」）。"
+                    "默认关闭；不显示角色名，只显示额度一行。需本机能查到 Codex 额度。",
+                    dialog.crosspet_show_gpt_quota_check,
+                ),
             ]
         if auto_rows:
             layout.addWidget(SettingsSection("自动出现", auto_rows, self))
@@ -206,6 +256,22 @@ class AiIntegratePage(QWidget):
             layout.addWidget(SettingsSection("换装跟随", follow_rows, self))
         self.follow_rows = list(follow_rows)
         self.auto_rows = list(auto_rows)
+
+        diag_head = QHBoxLayout()
+        diag_head.setContentsMargins(0, 0, 0, 0)
+        diag_title = QLabel("跟随自检", self)
+        diag_title.setObjectName("sectionTitle")
+        diag_head.addWidget(diag_title, 1)
+        self.diag_refresh_btn = QPushButton("刷新自检", self)
+        self.diag_refresh_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.diag_refresh_btn.clicked.connect(self.refresh_diag)
+        diag_head.addWidget(self.diag_refresh_btn)
+        layout.addLayout(diag_head)
+        self.diag_label = QLabel("", self)
+        self.diag_label.setObjectName("settingHint")
+        self.diag_label.setWordWrap(True)
+        layout.addWidget(self.diag_label)
+        self.refresh_diag()
 
         head = QHBoxLayout()
         head.setContentsMargins(0, 0, 0, 0)
@@ -231,7 +297,15 @@ class AiIntegratePage(QWidget):
     def claimed_rows(self) -> list[SettingRow]:
         return list(self.auto_rows) + list(self.follow_rows)
 
+    def refresh_diag(self) -> None:
+        try:
+            self.diag_label.setText(_format_follow_diag())
+        except Exception:
+            log.debug("刷新跟随自检失败", exc_info=True)
+            self.diag_label.setText("自检刷新失败。")
+
     def refresh(self) -> None:
+        self.refresh_diag()
         while self.list_layout.count():
             item = self.list_layout.takeAt(0)
             w = item.widget()
@@ -290,6 +364,8 @@ def save_ai_integrate_settings(dialog) -> None:
     agent_cfg["crosspet_follow_character"] = dialog.crosspet_follow_check.isChecked()
     agent_cfg["crosspet_follow_apps"] = dialog.crosspet_follow_apps_check.isChecked()
     agent_cfg["crosspet_follow_events"] = dialog.crosspet_follow_events_check.isChecked()
+    if getattr(dialog, "crosspet_show_gpt_quota_check", None) is not None:
+        agent_cfg["crosspet_show_gpt_quota"] = dialog.crosspet_show_gpt_quota_check.isChecked()
     # 保证 CrossPet 状态桥可被 Agent 联动读到（扁平键）
     agent_cfg.setdefault("crosspet", True)
     dialog.config.set("agent_link", agent_cfg)

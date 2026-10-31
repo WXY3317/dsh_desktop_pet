@@ -729,10 +729,14 @@ class ModernSettingsDialog(QDialog):
         )
         behavior_layout.addWidget(
             SettingsSection(
-                "边缘探头",
+                "贴边",
                 [
                     SettingRow(
-                        "edge_probe", "边缘探头", "拖到屏幕左/右边缘后自动以 45° 探头姿态窥视；点击真实角色会拉直约 5 秒后自动退回。", self.edge_probe_check
+                        "crosspet_edge_dock",
+                        "拖到屏幕边缘时贴边",
+                        "拖到屏幕左右边缘松手，她就缩到边上只露半个身子；"
+                        "AI 干活时自己跑出来，干完缩回去。（CrossPet 同款；替代旧边缘探头）",
+                        self.crosspet_edge_dock_check,
                     ),
                 ],
                 behavior_content,
@@ -1920,7 +1924,7 @@ class ModernSettingsDialog(QDialog):
                 [
                     ("动画与移动", claim("playback_speed", "animation_gap", "idle_low_fps", "no_move")),
                     ("拖拽与弹射", claim("drag_physics", "drop_gravity", "throw_strength", "slingshot_enabled", "lock_position", "shift_drag")),
-                    ("边缘探头", claim("edge_probe")),
+                    ("贴边", claim("crosspet_edge_dock")),
                     ("生小肥鱼", claim("spawn_inherit_size", "spawn_scale", "clear_spawned_pets")),
                     ("多开碰撞", collision_primary),
                     ("碰撞参数（高级）", collision_advanced, True),
@@ -2488,7 +2492,19 @@ class ModernSettingsDialog(QDialog):
         # 消费统计：旧 Agent 联动面已隐藏，键保留盘上原值（不从隐藏控件写回）
         self.config.set("golden_spin_on_click", self.golden_spin_click_check.isChecked())
         self.config.set("golden_spin_direct", self.golden_spin_direct_check.isChecked())
-        self.config.set("edge_probe_enabled", self.edge_probe_check.isChecked())
+        self.config.set("edge_probe_enabled", False)  # 旧探头停用
+        if getattr(self, "crosspet_edge_dock_check", None) is not None:
+            on = self.crosspet_edge_dock_check.isChecked()
+            self.config.set("crosspet_edge_dock", on)
+            # 热更新运行中贴边
+            try:
+                from .crosspet_dock import get_dock
+
+                dock = get_dock()
+                if dock is not None:
+                    dock.set_enabled(on)
+            except Exception:
+                pass
         if self.balance_refresh_spin is not None and _fa.is_active("dynamic_island"):
             self.config.set("balance_refresh_minutes", int(self.balance_refresh_spin.value()))
             self.config.set(

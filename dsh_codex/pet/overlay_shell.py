@@ -842,6 +842,13 @@ class ShellOverlayWindow(OverlayWindow):
         return QPointF(local_pos) + QPointF(delta)
 
     def _on_real_drag_started(self, sprite) -> None:
+        shell = getattr(self, "_owner_shell", None)
+        dock = getattr(shell, "crosspet_dock", None) if shell is not None else None
+        if dock is not None:
+            try:
+                dock.on_drag_started(sprite)
+            except Exception:
+                logging.debug("CrossPet 贴边拖起失败", exc_info=True)
         probe = self._probe_of(sprite)
         if probe is not None:
             probe.on_sprite_drag_started(sprite)
@@ -895,15 +902,19 @@ class ShellOverlayWindow(OverlayWindow):
                 anim_of = getattr(behavior, "anim_of", None)
                 click_name = anim_of(grab) if (clicked and callable(anim_of)) else None
                 click_cb(grab, str(click_name or ""))
-        elif probe is not None:
-            # 真拖拽释放（非单击）：通知探头按 tick 静止判定重新评估进入
-            probe.on_sprite_drag_released(grab)
-            # F1：真拖拽松手切回待机池（旧 window.py:3260-3264）。点击候选
-            # 分支不走这里——它由 on_sprite_clicked 改绑 click clip；无 click
-            # 素材时控制器的接管态自愈会在下一 tick 收回待机（不卡悬空动画）。
-            behavior.on_drag_released(grab)
         else:
-            # 无探头世界：真拖拽松手的待机收尾同样要走到（F1）
+            # 真拖拽释放：CrossPet 贴边优先；旧探头仅在仍开启时评估
+            dock = None
+            shell = getattr(self, "_owner_shell", None)
+            if shell is not None:
+                dock = getattr(shell, "crosspet_dock", None)
+            if dock is not None and getattr(dock, "enabled", lambda: False)():
+                try:
+                    dock.on_drag_released(grab)
+                except Exception:
+                    logging.debug("CrossPet 贴边松手失败", exc_info=True)
+            elif probe is not None:
+                probe.on_sprite_drag_released(grab)
             behavior.on_drag_released(grab)
 
     def dragEnterEvent(self, event) -> None:  # noqa: N802 (Qt 命名)
@@ -1507,17 +1518,15 @@ class OverlayShell(QObject):
         host.collision.add_collision_listener(self._on_collision_squash)
         host.collision.add_collision_listener(self._on_collision_probe)
         host.collision.add_collision_listener(self._on_collision_sound)
-        # 边缘探头（edge_probe 移植）：tick 尾段（姿态最终写入口）；config 键
-        # edge_probe_enabled（默认 False）世界内每次进入判定前热读，设置页即切即生效
+        # 旧「边缘探头」保留世界但默认关；贴边改走 CrossPet dock（crosspet_edge_dock）
         from .sprite_edge_probe import create_edge_probe_world
         host.probe = create_edge_probe_world(self._config, self._probe_bounds(host))
-        # throw_egg 彩蛋：探头被撞飞头部跟随速度（extras 尾段，读物理结算后的
-        # 速度——落地兜底依赖 physics 已切回 normal，顺序天然满足）
         from .sprite_throw_egg import create_throw_egg_world
         host.throw_egg = create_throw_egg_world(
             QRect(host.bounds), probe=host.probe)
         host.extras = [host.probe, host.throw_egg]
         self._wire_host_overlay(host, host.overlay)
+        self._ensure_crosspet_dock()
         self._connect_host_screen(host)
         self._bind_feeding(host)
 
@@ -1550,6 +1559,7 @@ class OverlayShell(QObject):
         # 真拖拽升级（过 DRAG_THRESHOLD）：窗口先取消探头会话，再把这只的钳制域
         # 放宽到整张窗——两件事都在壳层做，因为放宽/恢复要碰宿主的活动区。
         overlay._drag_committed_cb = self._on_drag_committed
+        overlay._owner_shell = self
         # 穿透态收敛的两个时机（见 _converge_auto_cursor_hidden）：显示/恢复
         # 与真到达窗口的鼠标输入，同一入口、同一语义
         overlay._shown_cb = self._converge_auto_cursor_hidden
@@ -3697,7 +3707,7 @@ class OverlayShell(QObject):
     ) -> None:
         """按 CrossPet 当前角色盖立绘；image 为 None 时恢复肥鱼。
 
-        ``meta`` 可选：name / sessions / session_poses（浮动窗与脚下名牌）。
+        ``meta`` 可选：name / sessions / session_poses / quota（浮动窗与脚下名牌）。
         """
         meta = meta if isinstance(meta, dict) else {}
         token = f"{character_id}:{pose}" if image is not None else ""
@@ -3707,6 +3717,8 @@ class OverlayShell(QObject):
         if not isinstance(session_poses, list):
             session_poses = []
         fx_pose = str(meta.get("fx_pose") or pose or "")
+        quota = str(meta.get("quota") or "")
+        low_quota = bool(meta.get("low_quota"))
         for sprite in self._all_sprites():
             setter = getattr(sprite, "set_crosspet_costume", None)
             if callable(setter):
@@ -3719,6 +3731,8 @@ class OverlayShell(QObject):
                         sessions=sessions,
                         session_poses=session_poses,
                         fx_pose=fx_pose,
+                        quota=quota,
+                        low_quota=low_quota,
                     )
                 except TypeError:
                     try:
@@ -5167,10 +5181,48 @@ class OverlayShell(QObject):
         窗口自带的 ``_on_real_drag_started`` 只做探头取消；放宽域要碰宿主的活动区，
         所以整条升级钩子接到壳层来（``_wire_host_overlay`` 里覆盖）。
         """
+        dock = getattr(self, "crosspet_dock", None)
+        if dock is not None:
+            try:
+                dock.on_drag_started(sprite)
+            except Exception:
+                logging.debug("CrossPet 贴边拖起失败", exc_info=True)
         probe = self._probe_of_sprite(sprite)
         if probe is not None:
             probe.on_sprite_drag_started(sprite)
         self._relax_drag_domain(sprite)
+
+    def _ensure_crosspet_dock(self) -> None:
+        """启动 CrossPet 贴边（拖到上下左右边缩半身；AI 忙时跑出）。"""
+        if getattr(self, "crosspet_dock", None) is not None:
+            return
+        try:
+            from .crosspet_dock import start_dock
+            from PySide6.QtCore import QRectF
+
+            def _sprite():
+                return getattr(self, "sprite", None)
+
+            def _work():
+                host = getattr(self, "_main_host", None)
+                if host is not None and getattr(host, "bounds", None) is not None:
+                    return QRectF(host.bounds)
+                ov = getattr(self, "overlay", None)
+                if ov is not None:
+                    return QRectF(ov.rect())
+                return QRectF()
+
+            self.crosspet_dock = start_dock(
+                self._config,
+                get_sprite=_sprite,
+                get_work_rect=_work,
+                apply_costume=self.apply_crosspet_costume,
+                parent=self,
+            )
+            logging.info("CrossPet 贴边已启动")
+        except Exception:
+            logging.debug("CrossPet 贴边未启动", exc_info=True)
+            self.crosspet_dock = None
 
     def _probe_of_sprite(self, sprite):
         host = self._host_of(sprite) or self._main_host
