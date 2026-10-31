@@ -18,20 +18,22 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
-from PySide6.QtCore import QObject, QPointF, QRectF, QTimer, Qt
+from PySide6.QtCore import QObject, QPointF, QRectF, QTimer
 from PySide6.QtGui import QCursor, QGuiApplication, QImage
 
 log = logging.getLogger("dsh-pet-standalone.crosspet-dock")
 
 # 身体外缘距工作区边 ≤ 此像素即视为「放到边框」（钳制后中心永远够不着 0.3*宽）
 EDGE_TOUCH_PX = 16.0
+# 多屏拼缝：邻屏边界距 ≤ 此值则该侧不贴边（对齐 CrossPet Neighbor）
+NEIGHBOR_GAP_PX = 4.0
 HOVER_ENTER_SEC = 0.15
 HOVER_LEAVE_SEC = 0.30
 TICK_MS = 100
-# 对齐 CrossPet DockBusy
+# 对齐 CrossPet DockBusy；干活新鲜度与 follow.BUSY_FRESH_SEC 一致，避免缩回太慢
 ASKING_SEC = 600.0
 CELEBRATE_SEC = 10.0
-WORK_SEC = 180.0
+WORK_SEC = 60.0
 WORK_POSES = frozenset({
     "thinking", "listening", "asking", "reading", "writing", "running",
     "searching", "delegating", "drawing", "hum", "update", "compact",
@@ -141,6 +143,12 @@ class CrossPetDock(QObject):
     def on_drag_released(self, sprite) -> None:
         if not self.enabled():
             return
+        # 甩出去不贴边（对齐 CrossPet：shook 松手不 CheckDock）
+        try:
+            if str(getattr(sprite, "interaction_state", "") or "") == "thrown":
+                return
+        except Exception:
+            pass
         self._check_dock(sprite)
 
     def undock(self, *, reason: str = "") -> None:
@@ -183,6 +191,42 @@ class CrossPetDock(QObject):
             self.undock(reason="feature_off")
 
     # ---- 内部 ----
+    def _neighbor_blocks(self, work: QRectF, side: str) -> bool:
+        """该侧外侧是否还有显示器（拼缝上不贴边）。"""
+        try:
+            screens = QGuiApplication.screens()
+        except Exception:
+            return False
+        if not screens or len(screens) < 2:
+            return False
+        # work 是 overlay 局部；用虚拟桌面几何比邻屏
+        try:
+            # 用身体当前所在屏的工作区外接去比邻屏更稳；这里用 work 的全局近似：
+            # overlay 通常覆盖虚拟桌面，work≈某屏可用区（局部=全局若 overlay 原点在虚拟桌面左上）
+            left, right = work.left(), work.right()
+            top, bottom = work.top(), work.bottom()
+        except Exception:
+            return False
+        for scr in screens:
+            try:
+                g = scr.geometry()
+            except Exception:
+                continue
+            # 垂直方向有重叠才算左右邻屏；水平重叠才算上下邻屏
+            if side == "left":
+                if abs(g.right() - left) <= NEIGHBOR_GAP_PX and g.top() < bottom and g.bottom() > top:
+                    return True
+            elif side == "right":
+                if abs(g.left() - right) <= NEIGHBOR_GAP_PX and g.top() < bottom and g.bottom() > top:
+                    return True
+            elif side == "top":
+                if abs(g.bottom() - top) <= NEIGHBOR_GAP_PX and g.left() < right and g.right() > left:
+                    return True
+            elif side == "bottom":
+                if abs(g.top() - bottom) <= NEIGHBOR_GAP_PX and g.left() < right and g.right() > left:
+                    return True
+        return False
+
     def _pick_side(self, work: QRectF, body: QRectF) -> str | None:
         """身体外缘已贴到工作区某边 → 该侧贴边；角上取最近的一边。"""
         gaps = {
@@ -192,7 +236,11 @@ class CrossPetDock(QObject):
             "bottom": work.bottom() - body.bottom(),
         }
         # 允许轻微越界（gap 负）也算贴边；钳制后典型 gap≈0
-        hit = [(side, gap) for side, gap in gaps.items() if gap <= EDGE_TOUCH_PX]
+        hit = [
+            (side, gap)
+            for side, gap in gaps.items()
+            if gap <= EDGE_TOUCH_PX and not self._neighbor_blocks(work, side)
+        ]
         if not hit:
             return None
         hit.sort(key=lambda item: item[1])

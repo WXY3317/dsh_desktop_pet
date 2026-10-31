@@ -469,6 +469,16 @@ class CrossPetFollow(QObject):
         after = str(getattr(snap, "after", "") or "")
         after_ts = float(getattr(snap, "after_ts", 0) or 0)
         desired = resolve_display_pose(raw_pose, tool=tool, event=event)
+        # 干活中角色尚未解析（current / 空）：沿用上次角色，避免闪回肥鱼
+        fish_ids = self._fish_ids()
+        if (
+            desired not in ("idle", "sleeping", "tired", "")
+            and (not cid or cid == "current" or cid in fish_ids)
+            and self._last_character
+            and self._last_character not in fish_ids
+            and self._last_character != "current"
+        ):
+            cid = self._last_character
         urgent = False
         # 对齐 CrossPet applyCharState：新 after → show(after, true); show(pose)
         if after and after not in ("", "idle") and after_ts and after_ts != self._seen_after_ts:
@@ -520,7 +530,7 @@ class CrossPetFollow(QObject):
         sessions = int(getattr(snap, "sessions", 0) or 0)
         self._last_sessions = sessions
         session_poses: list[str] = []
-        fish = self._fish_ids()
+        fish = fish_ids
         raw_quota = str(getattr(snap, "quota", "") or "")
         raw_low = bool(getattr(snap, "low_quota", False))
         # show_gpt_quota 已在 tick 入口读过
