@@ -360,7 +360,9 @@ class StateBus:
             ts = float(chosen.get("ts") or 0)
             model = str(chosen.get("model") or "")
             source = str(chosen.get("_from") or "state")
-            if pose not in ("idle", "sleeping", "happy", "proud") and now - ts > STALE_POSE_SEC:
+            # happy/proud 也必须过期：否则 Stop 留下的庆祝态会在其它状态文件一刷新时
+            # 再次弹出清单框（用户已无任务仍看见勾选小窗）。
+            if pose not in ("idle", "sleeping") and now - ts > STALE_POSE_SEC:
                 pose = "idle"
                 tool = ""
                 after = ""

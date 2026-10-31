@@ -235,6 +235,8 @@ class CrossPetFollow(QObject):
         self._last_sessions: int = 0
         self._transient_pose: str = ""
         self._transient_until: float = 0.0
+        # 已演完的短暂姿态 (pose, ts)：同一条 Stop/happy 不再反复弹出清单框
+        self._consumed_transient: tuple[str, float] | None = None
         self._timer = QTimer(self)
         self._timer.setInterval(POLL_MS)
         self._timer.timeout.connect(self._tick)
@@ -336,7 +338,7 @@ class CrossPetFollow(QObject):
         self._shown_at = now
         return pose
 
-    def _apply_transient(self, pose: str, *, now: float) -> str:
+    def _apply_transient(self, pose: str, *, now: float, state_ts: float = 0.0) -> str:
         """happy/proud 等演够 TRANSIENT 秒后回 idle。"""
         p = (pose or "idle").strip().lower() or "idle"
         dur = TRANSIENT_SEC.get(p)
@@ -347,11 +349,15 @@ class CrossPetFollow(QObject):
                 self._transient_pose = ""
                 self._transient_until = 0.0
                 return p
+        # 同一条状态的庆祝已演完 → 直接当 idle（避免清单框随文件刷新反复出现）
+        if self._consumed_transient == (p, float(state_ts or 0.0)):
+            return "idle"
         if p != self._transient_pose:
             self._transient_pose = p
             self._transient_until = now + float(dur)
             return p
         if now >= self._transient_until:
+            self._consumed_transient = (p, float(state_ts or 0.0))
             self._transient_pose = ""
             self._transient_until = 0.0
             self._shown_pose = "idle"
@@ -494,7 +500,9 @@ class CrossPetFollow(QObject):
             if flushed:
                 pose = flushed
         # 短暂姿态（happy/proud…）演完回 idle——对齐 CrossPet TRANSIENT，去掉残留清单框
-        pose = self._apply_transient(pose, now=now)
+        pose = self._apply_transient(
+            pose, now=now, state_ts=float(getattr(snap, "ts", 0) or 0)
+        )
         # 状态文件过久未刷新：当闲着（原版换角时也是 ts<60 才算 busy）
         age = max(0.0, now - float(getattr(snap, "ts", 0) or 0)) if getattr(snap, "ts", 0) else 1e9
         base = pose.split("_", 1)[0] if pose.startswith(("busy_", "swamped_")) else pose

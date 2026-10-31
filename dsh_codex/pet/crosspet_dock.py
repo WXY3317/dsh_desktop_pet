@@ -101,11 +101,12 @@ class CrossPetDock(QObject):
         self._docked_at = 0.0
         self._hover_since: float | None = None
         self._leave_since: float | None = None
-        self._character = "deepseek"
+        self._character = ""  # 贴边时用的角色；空 = 肥鱼
         self._follow_pose = "idle"
         self._follow_meta: dict = {}
         self._last_key: tuple | None = None
         self._using_edge_art = False  # 当前缩着是否用了真 edge_* 立绘
+        self._dock_fish = False  # 贴边时若正在显示肥鱼，保持肥鱼，不换 CrossPet
         self._timer = QTimer(self)
         self._timer.setInterval(TICK_MS)
         self._timer.timeout.connect(self._tick)
@@ -154,6 +155,7 @@ class CrossPetDock(QObject):
         self._last_key = None
         self._docked_at = 0.0
         self._using_edge_art = False
+        self._dock_fish = False
         sprite = None
         try:
             sprite = self._get_sprite()
@@ -220,19 +222,52 @@ class CrossPetDock(QObject):
                 setter(side)
         except Exception:
             log.debug("贴边 set_dock_side 失败", exc_info=True)
-        # 记住当前跟随角色
-        try:
-            from .crosspet_follow import follow_diagnostics
-
-            d = follow_diagnostics()
-            cid = str(d.get("character") or "")
-            if cid and cid not in ("", "current", "fish"):
-                self._character = cid
-            self._follow_pose = str(d.get("pose") or d.get("fx_pose") or "idle")
-        except Exception:
-            pass
-        log.info("CrossPet 贴边 → %s out=%s char=%s", side, self.out, self._character)
+        # 按「当前屏幕上正在显示的」角色贴边：肥鱼就肥鱼，Grok 就 Grok
+        self._capture_visible_character(sprite)
+        log.info(
+            "CrossPet 贴边 → %s out=%s char=%s fish=%s",
+            side, self.out, self._character or "-", self._dock_fish,
+        )
         self._apply()
+
+    def _capture_visible_character(self, sprite) -> None:
+        """以 sprite 当前罩层为准，不要用跟随里上次 Agent 角色顶掉肥鱼。"""
+        costume = getattr(sprite, "_crosspet_costume", None)
+        token = str(getattr(sprite, "_crosspet_costume_token", "") or "")
+        if costume is None or getattr(costume, "isNull", lambda: True)():
+            self._dock_fish = True
+            # 仍记下跟随角色，忙时跑出来可换装；缩着时不强制换
+            try:
+                from .crosspet_follow import follow_diagnostics
+
+                d = follow_diagnostics()
+                cid = str(d.get("character") or "")
+                if cid and cid not in ("", "current", "fish"):
+                    self._character = cid
+                self._follow_pose = str(d.get("pose") or d.get("fx_pose") or "idle")
+            except Exception:
+                pass
+            return
+        self._dock_fish = False
+        cid = token.split(":", 1)[0].strip() if token else ""
+        if cid and cid not in ("", "current", "fish"):
+            self._character = cid
+        else:
+            try:
+                from .crosspet_follow import follow_diagnostics
+
+                d = follow_diagnostics()
+                alt = str(d.get("character") or "")
+                if alt and alt not in ("", "current", "fish"):
+                    self._character = alt
+                self._follow_pose = str(d.get("pose") or d.get("fx_pose") or "idle")
+            except Exception:
+                pass
+        pose = ""
+        if ":" in token:
+            pose = token.split(":", 1)[1].strip()
+        if pose:
+            self._follow_pose = pose
 
     def _body(self, sprite) -> QRectF:
         if sprite is None:
@@ -434,10 +469,37 @@ class CrossPetDock(QObject):
             if key != self._last_key:
                 self._last_key = key
             return
+        # 贴边时是肥鱼 → 保持肥鱼半身藏出，绝不换成上次 Agent 的 CrossPet
+        if self._dock_fish:
+            self._using_edge_art = False
+            key = ("tuck-fish", self.side, self.peek)
+            if key != self._last_key:
+                meta = {
+                    "name": "",
+                    "quota": "",
+                    "dock": True,
+                    "dock_fish": True,
+                    "dock_side": self.side,
+                    "dock_peek": self.peek,
+                    "fx_pose": "idle",
+                    "character": "fish",
+                    "pose": "idle",
+                    "fish": True,
+                }
+                try:
+                    self._apply_costume("", "idle", None, meta)
+                except TypeError:
+                    self._apply_costume("", "idle", None)
+                except Exception:
+                    log.debug("贴边保持肥鱼失败", exc_info=True)
+                self._last_key = key
+            self._place(sprite, mode="peek" if self.peek else "tuck")
+            return
         pose = self._tuck_pose_name()
-        key = ("tuck", self.side, self.peek, self._character, pose)
+        cid = (self._character or "").strip() or "deepseek"
+        key = ("tuck", self.side, self.peek, cid, pose)
         if key != self._last_key:
-            img, is_edge = _load_edge_image(self._character, pose)
+            img, is_edge = _load_edge_image(cid, pose)
             self._using_edge_art = bool(is_edge and self.side in ("left", "right"))
             meta = {
                 "name": "",
@@ -446,13 +508,13 @@ class CrossPetDock(QObject):
                 "dock_side": self.side,
                 "dock_peek": self.peek,
                 "fx_pose": pose,
-                "character": self._character,
+                "character": cid,
                 "pose": pose,
             }
             try:
-                self._apply_costume(self._character, pose, img, meta)
+                self._apply_costume(cid, pose, img, meta)
             except TypeError:
-                self._apply_costume(self._character, pose, img)
+                self._apply_costume(cid, pose, img)
             except Exception:
                 log.debug("贴边换装失败", exc_info=True)
             self._last_key = key
