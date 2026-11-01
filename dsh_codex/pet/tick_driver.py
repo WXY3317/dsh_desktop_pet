@@ -36,9 +36,10 @@
 零 Qt 时钟可注入：offscreen 测试同步直调 ``on_tick(dt=...)``，不启动真实
 QTimer、不 sleep 赌时序（AGENTS.md 时序测试纪律）。
 
-tick 仪表（归因"偶发卡顿"）与电源感知（AC 下 T1 满速）见 ``TickMetrics`` /
+tick 仪表（归因"偶发卡顿"）与可选电源感知见 ``TickMetrics`` /
 ``TickGovernor.on_ac_power``：仪表默认开、``PET_TICK_METRICS=0`` 全关；
-电源感知只在 T1 的有效间隔上体现，T0/T2/T3 与降档滞回语义不变。
+设置 ``PET_IDLE_FULL_SPEED_ON_AC=1`` 可恢复 AC 下 T1 满速；默认空闲动画
+保持 24fps，T0/T2/T3 与降档滞回语义不变。
 
 隐藏降载（O3/O4）：档位判定的可见性从"窗口可见"扩到"有可见 sprite"——
 逐只藏光与整窗隐藏同义（``note_sprite_visibility_changed`` 立即重评，目标
@@ -72,6 +73,14 @@ logger = logging.getLogger(__name__)
 TICK_METRICS_ENABLED = (
     (os.environ.get("PET_TICK_METRICS") or "1").strip().lower()
     not in ("0", "false", "no", "off")
+)
+# Idle animation frames are already delivered independently of the simulation
+# heartbeat. Running the whole physics/behavior tick at monitor refresh rate on
+# AC power wastes a substantial amount of CPU for a stationary desktop pet.
+# Keep the legacy full-speed behavior available for users who explicitly want it.
+IDLE_FULL_SPEED_ON_AC = (
+    (os.environ.get("PET_IDLE_FULL_SPEED_ON_AC") or "0").strip().lower()
+    in ("1", "true", "yes", "on")
 )
 #: 间隔分位统计输出周期（s）：每周期打一行 p50/p99/max + 当前档
 TICK_METRICS_REPORT_S = 60.0
@@ -341,14 +350,18 @@ class TickDriver(QObject):
             self._timer.setInterval(self.tick_interval_ms(self._refresh_rate()))
 
     def _full_speed(self, tier: int) -> bool:
-        """该档是否按满速（刷新率）跑：T0 恒是；AC 供电时 T1 也是（M-1 补刀）。
+        """该档是否按满速跑：T0 恒是；显式开启时 AC 下 T1 也是。
 
-        T2/T3 短路返回 False，不触发电源查询；只有 T1 每 tick 问一次 5s 缓存
-        的电源状态（一次时钟比较，无系统调用）。
+        默认 T1/T2/T3 都降载；仅 ``PET_IDLE_FULL_SPEED_ON_AC=1`` 时，T1
+        每 tick 查询一次带 5s 缓存的电源状态。
         """
         if tier == TIER_ACTIVE:
             return True
-        return tier == TIER_IDLE_ANIM and self._governor.on_ac_power()
+        return (
+            IDLE_FULL_SPEED_ON_AC
+            and tier == TIER_IDLE_ANIM
+            and self._governor.on_ac_power()
+        )
 
     def _tier_reason(self, *, any_motion: bool, animating: bool,
                      visible: bool) -> str:
@@ -447,7 +460,7 @@ class TickDriver(QObject):
             self._apply_tier(tier, reason="power")
 
     def _apply_tier(self, tier: int, reason: str = "") -> None:
-        """把档位应用到 QTimer：满速档（T0；AC 下 T1）按刷新率 + Precise，
+        """把档位应用到 QTimer：满速档（T0；可选 AC 下 T1）按刷新率 + Precise，
         其余固定间隔 + Coarse。"""
         old_tier = self._applied_tier
         old_full_speed = self._applied_full_speed

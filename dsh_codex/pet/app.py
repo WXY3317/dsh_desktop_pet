@@ -10,7 +10,7 @@
 批5.1（纯重构）把原 PetApp 按「进程级 / 每窗」拆成两块，行为逐位不变；
 批5.2 spike 扩成多窗集合（AppShell 持有 ``_instances`` 列表，``self.instance``
 指主窗 = 列表头，兼容既有调用面）：
-- ``AppShell``：进程级服务（托盘、灵动岛、dock 菜单、更新、余额、系统通知、
+- ``AppShell``：进程级服务（托盘、灵动岛、dock 菜单、余额、系统通知、
   broker、aboutToQuit 收口），持有 ``PetInstance`` 集合。
 - ``PetInstance``：每窗容器（config/lib/win/聊天窗/设置窗/气泡），持 backref
   到 ``AppShell``，窗口级操作都从这里路由，``self.win`` 主窗单窗假设据此收敛。
@@ -43,12 +43,14 @@ from . import feature_activation as feature_activation_mod
 from . import overlay_instance_gate as overlay_gate_mod
 from .voice import self_talk as self_talk_voice
 from . import slot_manager as slot_manager_mod
-from . import updater
 from . import webm_clip as webm_clip_mod
 from .config import APP_DIR_NAME, Config, _default_base
 from .context_menus.icons import vector_menu_icon
-from .context_menus.shared import add_tray_action, open_deepseek_web
-from .desktop_notify import DesktopNotification, position_stack
+from .context_menus.shared import (
+    add_ai_launcher_actions,
+    add_tray_action,
+    open_deepseek_web,
+)
 from .harness_launcher import launch_harness_gui
 from .library import MovieLibrary
 from .window import PetWindow
@@ -56,8 +58,6 @@ from .fun_image_popup import restore_ojingjing_windows
 from .runtime_cleanup import cleanup_stale_runtime_dirs
 from .session_watcher import install_session_watcher
 from .decode_fanout import DecodeFanoutHub
-from .todo.reminder import TodoReminderService
-from .voice.chime_service import VoiceChimeService
 from .persona_phrases import PhrasePicker
 
 
@@ -313,39 +313,6 @@ class _EmptyPetHost:
         self._bubble_suppressed = bool(suppressed)
 
 
-class _UpdateBridge(_BackgroundResult):
-    def __init__(self, parent, owner=None):
-        super().__init__()
-        self.parent = parent
-        self.owner = owner
-        self.done.connect(self._show)
-
-    def _show(self, ok: bool, payload) -> None:
-        # 异步回调可能晚于窗口销毁，先探活再触碰 Qt 对象
-        alive = self.parent is not None and shiboken6.isValid(self.parent)
-        if not ok:
-            if alive:
-                self.parent.show_bubble(f"检查更新失败：{payload}", duration_ms=7000)
-            return
-        release = payload
-        tag = str(release.get("version", ""))
-        if not updater.is_newer(tag):
-            if alive:
-                self.parent.show_bubble(f"已经是最新版本（{updater.APP_VERSION}）啦")
-            return
-        if alive:
-            self.parent.show_bubble(
-                f"发现新版本 v{tag}（当前 {updater.APP_VERSION}）。"
-                "正在打开“更新”页，可直接下载并安装。",
-                duration_ms=9000,
-            )
-            owner = self.owner
-            instance = getattr(owner, "instance", None) if owner is not None else None
-            open_settings = getattr(instance, "open_modern_settings", None)
-            if callable(open_settings):
-                QTimer.singleShot(0, lambda: open_settings(initial_page="更新"))
-
-
 # 批5.2 §③.7：多窗日志用 [slot-N] 前缀区分。单进程多窗共享一份日志文件，
 # 故用线程本地记录「当前执行的窗」由日志 Filter 加前缀；flag 关（单进程单窗）
 # 时前缀为 None，日志格式与现状逐位一致。
@@ -378,7 +345,10 @@ def _setup_logging(config: Config) -> None:
     _cleanup_old_pet_logs(config.dir)
 
 
-def _cleanup_old_pet_logs(log_dir, *, max_age_days: float = 7.0) -> int:
+def _cleanup_old_pet_logs(
+    log_dir, *, max_age_days: float = 7.0, max_files: int = 12,
+    max_total_bytes: int = 12_000_000,
+) -> int:
     """启动时清理过期的 pet-<pid>.log（含滚动备份 .log.1/.2）。
 
     每实例每次启动都产生新文件，不清理会无界累积（审查 GLM-M2）。
@@ -387,11 +357,33 @@ def _cleanup_old_pet_logs(log_dir, *, max_age_days: float = 7.0) -> int:
     removed = 0
     try:
         cutoff = time.time() - max_age_days * 86400
-        for path in Path(log_dir).glob('pet-*.log*'):
+        paths = list(Path(log_dir).glob('pet-*.log*'))
+        for path in paths:
             try:
                 if path.is_file() and path.stat().st_mtime < cutoff:
                     path.unlink()
                     removed += 1
+            except OSError:
+                pass
+        remaining = []
+        for path in Path(log_dir).glob('pet-*.log*'):
+            try:
+                if path.is_file():
+                    stat = path.stat()
+                    remaining.append((stat.st_mtime, stat.st_size, path))
+            except OSError:
+                pass
+        remaining.sort(reverse=True)
+        kept_bytes = 0
+        for index, (_mtime, size, path) in enumerate(remaining):
+            # Always retain the newest (normally the currently open log). Older
+            # files count against both limits only when they are actually kept.
+            if index == 0 or (index < max_files and kept_bytes + size <= max_total_bytes):
+                kept_bytes += size
+                continue
+            try:
+                path.unlink()
+                removed += 1
             except OSError:
                 pass
     except OSError:
@@ -596,7 +588,7 @@ class PetInstance:
 
         两段原始代码逐行一致（并集 = 该段本身，未发现任一方多设回调），
         后续新增回调只改这一处即可保证两个入口同步。
-        进程级操作（余额/更新/生小肥鱼/系统通知）经 ``self.shell`` 路由，
+        进程级操作（余额/生小肥鱼/系统通知）经 ``self.shell`` 路由，
         其余均为本窗操作。批5.2 用 ``_slot_wrap`` 给每窗回调加日志槽位。
         """
         win.on_switch_character = self._slot_wrap(self.switch_character)
@@ -608,7 +600,6 @@ class PetInstance:
         win.on_show_balance = self._slot_wrap(self.shell.show_balance) if self.enable_chat else None
         # 天气：进程级服务（AppShell.show_weather），与聊天能力无关（独立外部数据源）
         win.on_show_weather = self._slot_wrap(self.shell.show_weather)
-        win.on_check_update = self._slot_wrap(self.shell.check_update)
         win.on_look_synced = self._slot_wrap(self.sync_look_to_chat) if self.enable_chat else None
         win.on_look_screen = win.look_at_screen if self.enable_chat and hasattr(win, "look_at_screen") else None
         # 截图（快速识屏 P0）：状态与短结果上灵动岛——岛归 AppShell 所有，窗口侧
@@ -1311,7 +1302,7 @@ class PetInstance:
 
 
 class AppShell:
-    """进程级外壳 —— 托盘、灵动岛、dock 菜单、更新、余额、系统通知、碰撞会话、broker。
+    """进程级外壳 —— 托盘、灵动岛、dock 菜单、余额、系统通知、碰撞会话、broker。
 
     批5.1（纯重构）拆自原 PetApp 的「进程级」半边，行为逐位不变；批5.2
     spike 扩成多窗集合（``self.instances``），``self.instance`` 仍是主窗
@@ -1690,6 +1681,8 @@ class AppShell:
     def _ensure_todo_service(self):
         """懒创建待办提醒服务（仅在使用待办/打开面板时创建）。"""
         if getattr(self, "todo_service", None) is None:
+            from .todo.reminder import TodoReminderService
+
             self.todo_service = TodoReminderService(self)
         return self.todo_service
 
@@ -1796,6 +1789,8 @@ class AppShell:
     def _ensure_chime_service(self):
         """懒创建语音报时服务（报时 / 手动触发 / 节日语音播报共用）。"""
         if getattr(self, "voice_chime_service", None) is None:
+            from .voice.chime_service import VoiceChimeService
+
             service = VoiceChimeService(self)
             # 让位钩子：报时每次到点前先问节日提醒这一分钟要不要说话。
             # 用钩子而非让节日去"抢"通道，是为了与两个 QTimer 的触发先后解耦。
@@ -4233,33 +4228,6 @@ class AppShell:
         except OSError:
             pass
 
-    # ------------------------------------------------------------ 更新
-    def check_update(self, parent=None) -> None:
-        # 重入防护（审查 GLM-L3）：连点不应起多个检查线程/叠气泡
-        if getattr(self, "_update_checking", False):
-            return
-        self._update_checking = True
-        target = parent or (self.instance.win if self.instance is not None else None)
-        if target is not None:
-            target.show_bubble("正在检查更新…", duration_ms=6000)
-        bridge = _UpdateBridge(target, owner=self)
-        self._update_bridge = bridge
-        # 完成后放行下一次检查（无论成败）
-        bridge.done.connect(lambda *_: setattr(self, "_update_checking", False))
-
-        def worker() -> None:
-            try:
-                release = updater.latest_release()
-            except Exception as exc:
-                # 后台线程异常必须收口回 GUI，否则更新提示永远停在
-                # 「正在检查更新」（审查 P1-01）
-                logging.debug("检查更新失败", exc_info=True)
-                bridge.done.emit(False, str(exc))  # 前缀由 _UpdateBridge._show 统一加
-                return
-            bridge.done.emit(bool(release), release or "无法连接更新服务，请稍后重试。")
-
-        threading.Thread(target=worker, daemon=True, name="pet-update-check").start()
-
     # ------------------------------------------------------------ 生小肥鱼 / 多窗
     def spawn_pet(self) -> None:
         """生小肥鱼：统一走进程内新窗，不再拉起独立桌宠进程。
@@ -4963,6 +4931,8 @@ class AppShell:
 
     def system_notify(self, title: str, message: str, *, on_click=None, duration_ms: int = 5000) -> None:
         """Show a bottom-right desktop notification (self-drawn, tray-independent)."""
+        from .desktop_notify import DesktopNotification, position_stack
+
         self._prune_toasts()
         toast = DesktopNotification(
             str(title),
@@ -4976,6 +4946,8 @@ class AppShell:
         position_stack(self._toast_windows)
 
     def _prune_toasts(self) -> None:
+        from .desktop_notify import position_stack
+
         self._toast_windows = [
             w for w in self._toast_windows
             if not (hasattr(w, "is_closed") and w.is_closed())
@@ -5123,8 +5095,7 @@ class AppShell:
         else:
             # 纯桌宠版本不提供本地 DSH 启动入口，只保留网页版入口
             menu.addAction('打开网页版 DeepSeek', open_deepseek_web)
-        menu.addAction('检查更新', lambda: self.check_update(win))
-
+        add_ai_launcher_actions(menu, win, icons=False)
         # 批5.2a §③.3：多窗时单托盘 + 每窗一个子菜单（显示/隐藏、切换角色、退出这只），
         # 替代 spike 的平铺菜单项；图标仍单托盘，逐窗动作经子菜单路由。
         if len(self.instances) > 1:

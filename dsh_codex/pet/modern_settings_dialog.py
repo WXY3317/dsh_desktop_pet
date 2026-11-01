@@ -2034,6 +2034,7 @@ class ModernSettingsDialog(QDialog):
                             "web_search_fetch_pages",
                         ),
                     ),
+                    ("本机 Agent", claim("chat_host_tools_enabled")),
                     ("系统通知", claim("system_notifications_enabled")),
                     # 回复朗读依赖语音模块（共用其音频通道）：语音未激活时不挂出
                     *([("助手回复朗读", chat_reply_voice_rows)]

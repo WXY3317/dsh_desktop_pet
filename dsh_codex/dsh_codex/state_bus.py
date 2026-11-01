@@ -15,6 +15,9 @@ STALE_POSE_SEC = 180
 SESSION_KEEP_SEC = 10 * 60
 # current-state 代演：只认近几分钟内的活（对齐 CrossPet 读 state 的新鲜度）
 CURRENT_ACTIVE_SEC = 180
+# A healthy command hook is richer than the session-log fallback (model,
+# session, after pose, exact tool). Give it priority while it is still fresh.
+CODEX_HOOK_FRESH_SEC = 3.0
 
 
 @dataclass
@@ -60,6 +63,10 @@ def load_states(dirs: list[Path]) -> dict[str, dict]:
             char = path.name[: -len("-state.json")]
             if char.startswith("."):
                 continue
+            # The WSL bridge uses a separate file so it never races the native
+            # Codex hook writer. Both sources still represent the GPT character.
+            if char == "gpt-wsl":
+                char = "gpt"
             data = _read_json(path)
             if not data:
                 continue
@@ -260,6 +267,11 @@ def refine_pose_fields(chosen: dict) -> tuple[str, str, str, str, float]:
 
 class StateBus:
     def __init__(self) -> None:
+        from .codex_activity import CodexActivity
+        from .wsl_codex_bridge import shared_wsl_codex_bridge
+
+        self._codex_activity = CodexActivity()
+        self._wsl_codex_activity = shared_wsl_codex_bridge()
         self._tails: dict[Path, _Tail] = {}
         self.agent: dict | None = None
 
@@ -329,6 +341,25 @@ class StateBus:
     ) -> Snapshot:
         self.poll_files(agent_dirs)
         states = load_states(state_dirs)
+        activities = [
+            item for item in (
+                self._codex_activity.poll(now),
+                self._wsl_codex_activity.poll(now),
+            ) if item
+        ]
+        activity = max(activities, key=lambda item: float(item.get("ts") or 0), default=None)
+        if activity:
+            activity = dict(activity)
+            activity["pose"] = pose_for_agent_record(activity)
+            existing = states.get("gpt")
+            existing_ts = float(existing.get("ts") or 0) if existing else 0.0
+            hook_fresh = bool(
+                existing
+                and existing.get("_from") != "codex-session"
+                and 0 <= now - existing_ts <= CODEX_HOOK_FRESH_SEC
+            )
+            if not hook_fresh and (existing is None or activity["ts"] > existing_ts):
+                states["gpt"] = activity
         if self.agent and self.agent.get("character") not in ("", "current", None):
             cid = self.agent["character"]
             prev = states.get(cid)

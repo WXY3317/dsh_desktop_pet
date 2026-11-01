@@ -20,13 +20,21 @@ from .. import autostart as autostart_mod
 from .. import catalog
 from .. import feature_activation
 from ..harness_launcher import launch_harness_gui
-from ..updater import QUARK_PAN_URL as QUARK_PAN_URL, REPO_URL as REPO_URL
+from ..updater import REPO_URL as REPO_URL
 from .icons import fitted_pet_pixmap_icon, pet_avatar_menu_icon, vector_menu_icon
 from .menu_styles.common import inherit_menu_style
 
 log = logging.getLogger(__name__)
 
 DEEPSEEK_WEB_URL = "https://chat.deepseek.com/"
+CHATGPT_WEB_URL = "https://chatgpt.com/"
+CODEX_APP_AUMID = "OpenAI.Codex_2p2nqsd0c76g0!App"
+CHATGPT_WEB_LABEL = "打开网页版 ChatGPT"
+CODEX_APP_LABEL = "打开 Codex 应用"
+CODEX_APP_MISSING_REASON = "未检测到 Codex 应用"
+_CODEX_INSTALL_CACHE_SECONDS = 30.0
+_codex_install_cache: tuple[float, bool] | None = None
+_codex_install_cache_lock = threading.Lock()
 
 
 def animation_icon_cache_key(library, name: str) -> tuple[int, str]:
@@ -1619,6 +1627,103 @@ def open_deepseek_web() -> bool:
 
 def add_deepseek_web(menu: QMenu, *, icons: bool = True):
     return add_action(menu, "打开网页版 DeepSeek", "web" if icons else None, open_deepseek_web, close_on_trigger=True)
+
+
+def open_chatgpt_web() -> bool:
+    """Open ChatGPT in the user's default browser."""
+    return bool(QDesktopServices.openUrl(QUrl(CHATGPT_WEB_URL)))
+
+
+def add_chatgpt_web(menu: QMenu, *, icons: bool = True):
+    return add_action(
+        menu, CHATGPT_WEB_LABEL, "web" if icons else None,
+        open_chatgpt_web, close_on_trigger=True,
+    )
+
+
+def codex_app_installed(*, refresh: bool = False) -> bool:
+    """Check the per-user AppModel repository without launching PowerShell."""
+    global _codex_install_cache
+    if sys.platform != "win32":
+        return False
+    now = time.monotonic()
+    with _codex_install_cache_lock:
+        cached = _codex_install_cache
+        if not refresh and cached is not None and now - cached[0] < _CODEX_INSTALL_CACHE_SECONDS:
+            return cached[1]
+    installed = False
+    try:
+        import winreg
+
+        path = (
+            r"Software\Classes\Local Settings\Software\Microsoft\Windows"
+            r"\CurrentVersion\AppModel\Repository\Packages"
+        )
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, path) as key:
+            index = 0
+            while True:
+                try:
+                    name = winreg.EnumKey(key, index)
+                except OSError:
+                    break
+                if name.startswith("OpenAI.Codex_"):
+                    installed = True
+                    break
+                index += 1
+    except OSError:
+        installed = False
+    with _codex_install_cache_lock:
+        _codex_install_cache = (now, installed)
+    return installed
+
+
+def open_codex_app() -> bool:
+    """Launch the installed Windows Codex app through its stable AppUserModelId.
+
+    The WindowsApps installation directory contains the version number and cannot
+    safely be hard-coded.  AppsFolder resolves the current package version for us.
+    """
+    if sys.platform != "win32":
+        return False
+    result = QProcess.startDetached(
+        "explorer.exe", [rf"shell:AppsFolder\{CODEX_APP_AUMID}"]
+    )
+    return bool(result[0] if isinstance(result, tuple) else result)
+
+
+def _notify_launch_failure(pet, message: str) -> None:
+    show = getattr(pet, "show_bubble", None)
+    if callable(show):
+        show(message, duration_ms=6000)
+
+
+def launch_codex_app(pet=None) -> bool:
+    if not codex_app_installed(refresh=True):
+        _notify_launch_failure(pet, CODEX_APP_MISSING_REASON)
+        return False
+    if open_codex_app():
+        return True
+    log.warning("Failed to launch Codex app via %s", CODEX_APP_AUMID)
+    _notify_launch_failure(pet, "Codex 应用启动失败，请尝试从开始菜单打开")
+    return False
+
+
+def add_codex_app(menu: QMenu, pet=None, *, icons: bool = True):
+    return add_action(
+        menu, CODEX_APP_LABEL, "application" if icons else None,
+        lambda: launch_codex_app(pet), close_on_trigger=True,
+    )
+
+
+def add_ai_launcher_actions(menu: QMenu, pet=None, *, icons: bool = True):
+    """Single source of truth for launchers shared by tray and context menus."""
+    chatgpt = add_chatgpt_web(menu, icons=icons)
+    codex = add_codex_app(menu, pet, icons=icons)
+    installed = codex_app_installed()
+    codex.setEnabled(installed)
+    if not installed:
+        codex.setToolTip(CODEX_APP_MISSING_REASON)
+    return chatgpt, codex
 
 
 def add_quit(menu: QMenu, pet, *, icons: bool = True):

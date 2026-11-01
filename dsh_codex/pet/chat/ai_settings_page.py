@@ -123,6 +123,9 @@ class _AiSettingsPage(QWidget):
         self.web_search_results.setValue(int(web.max_results))
         self.web_search_fetch = ToggleSwitch()
         self.web_search_fetch.setChecked(bool(web.fetch_pages))
+        # 本机 Agent 默认关闭：开启后才会向模型暴露文件与 PowerShell 工具。
+        self.host_tools_enabled = ToggleSwitch()
+        self.host_tools_enabled.setChecked(bool(config.get("chat_host_tools_enabled", False)))
         # 助手回复朗读（全局，默认关）：复用语音报时那条音频通道，只念对话不念歌词。
         self.chat_reply_voice = ToggleSwitch()
         self.chat_reply_voice.setChecked(bool(config.get("chat_reply_voice_enabled", False)))
@@ -291,6 +294,14 @@ class _AiSettingsPage(QWidget):
         self.web_search_enabled.toggled.connect(self._update_thinking_web_visibility)
         self.web_search_engine.currentIndexChanged.connect(self._update_thinking_web_visibility)
         self._update_thinking_web_visibility()
+        root.addWidget(SettingsSection("本机 Agent", [
+            SettingRow(
+                "chat_host_tools_enabled", "允许控制主机",
+                "开启后，AI 可以读取允许目录中的文本，并在每次确认后创建文件、文件夹或执行 PowerShell。"
+                "关闭时不会向模型提供任何本机工具。",
+                self.host_tools_enabled,
+            ),
+        ], self))
         root.addWidget(SettingsSection("系统通知", [
             SettingRow(
                 "system_notifications_enabled", "系统通知",
@@ -836,6 +847,7 @@ class _AiSettingsPage(QWidget):
         if self._system_notify_dirty:
             self.config.set("system_notifications_enabled", self.system_notify_check.isChecked())
         self.config.set("chat_reply_voice_enabled", self.chat_reply_voice.isChecked())
+        self.config.set("chat_host_tools_enabled", self.host_tools_enabled.isChecked())
         self.config.set("chat_memory_enabled", self.chat_memory_enabled.isChecked())
         self.config.set("chat_memory_auto_extract", self.chat_memory_auto_extract.isChecked())
         self.config.set("chat_memory_extract_interval", int(self.chat_memory_extract_interval.value()))

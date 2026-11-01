@@ -24,10 +24,11 @@ from .quick_launch import add_quick_launch_menu, configured_quick_apps
 from .shared import (
     MUSIC_ALIGN_DISABLED_REASON,
     NETWORK_INFO_DISABLED_REASON,
-    QUARK_PAN_URL,
     REPO_URL,
     add_action,
     add_agent_link_menu,
+    add_chatgpt_web,
+    add_codex_app,
     add_autostart,
     add_balance,
     add_clear_spawned_pets,
@@ -64,6 +65,8 @@ from .shared import (
     build_character_menu,
     build_size_menu,
     build_speed_menu,
+    codex_app_installed,
+    CODEX_APP_MISSING_REASON,
 )
 
 
@@ -87,8 +90,8 @@ ACTION_LABELS = {
     "quick_launch": "快捷启动", "balance": "DeepSeek 余额",
     "memory_trim": "回收内存",
     "harness": "启动 DeepSeek Harness", "deepseek_web": "打开网页版 DeepSeek",
-    "check_update": "检查更新", "github_project": "GitHub 项目页",
-    "quark_download": "夸克网盘下载", "agent_link": "接入 AI…",
+    "chatgpt_web": "打开网页版 ChatGPT", "codex_app": "打开 Codex 应用",
+    "github_project": "GitHub 项目页", "agent_link": "接入 AI…",
     "proactive_screen": "主动识屏", "todo_panel": "待办提醒",
     "quiet_mode": "免打扰",
     "weather": "查看天气", "weather_cities": "天气城市",
@@ -117,8 +120,8 @@ ACTION_ICONS = {
     "music_open_soda": "play", "music_lyric_align": "play",
     "quick_launch": "application", "balance": "balance", "harness": "harness",
     "memory_trim": "clear",
-    "deepseek_web": "web", "check_update": "update", "github_project": "web",
-    "quark_download": "download", "agent_link": "automation",
+    "deepseek_web": "web", "chatgpt_web": "web", "codex_app": "application",
+    "github_project": "web", "agent_link": "automation",
     "proactive_screen": "screen", "todo_panel": "todo",
     "quiet_mode": "pause",
     "weather": "weather", "weather_cities": "weather",
@@ -263,26 +266,12 @@ def _build_divination_draw(menu, pet):
     return add_action(menu, "抽支签", "todo", pet.on_divination_draw, close_on_trigger=True)
 
 
-def _build_check_update(menu, pet):
-    return add_action(menu, "检查更新", "update", lambda: pet.on_check_update(pet), close_on_trigger=True)
-
-
 def _build_github(menu, _pet):
     return add_action(
         menu,
         "GitHub 项目页",
         "web",
         lambda: QDesktopServices.openUrl(QUrl(REPO_URL)),
-        close_on_trigger=True,
-    )
-
-
-def _build_quark(menu, _pet):
-    return add_action(
-        menu,
-        "夸克网盘下载",
-        "download",
-        lambda: QDesktopServices.openUrl(QUrl(QUARK_PAN_URL)),
         close_on_trigger=True,
     )
 
@@ -365,9 +354,14 @@ class MenuActionRegistry:
                 lambda pet: bool(getattr(pet, "chat_build_capable", True)),
             ),
             "deepseek_web": MenuActionSpec(lambda menu, pet: add_deepseek_web(menu)),
-            "check_update": MenuActionSpec(_build_check_update, _callback_available("on_check_update")),
+            "chatgpt_web": MenuActionSpec(lambda menu, pet: add_chatgpt_web(menu)),
+            "codex_app": MenuActionSpec(
+                lambda menu, pet: add_codex_app(menu, pet),
+                lambda _pet: sys.platform == "win32",
+                enabled=lambda _pet: codex_app_installed(),
+                disabled_reason=CODEX_APP_MISSING_REASON,
+            ),
             "github_project": MenuActionSpec(_build_github),
-            "quark_download": MenuActionSpec(_build_quark, lambda _pet: sys.platform == "win32"),
             "agent_link": MenuActionSpec(add_agent_link_menu),
             "proactive_screen": MenuActionSpec(
                 add_proactive_menu,

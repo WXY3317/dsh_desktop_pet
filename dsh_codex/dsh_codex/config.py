@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import shutil
 from dataclasses import asdict, dataclass
 
 from .paths import config_path
@@ -33,7 +35,11 @@ def load() -> Settings:
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError, UnicodeError):
-        return Settings()
+        backup = path.with_suffix(path.suffix + ".bak")
+        try:
+            raw = json.loads(backup.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError, UnicodeError):
+            return Settings()
     if not isinstance(raw, dict):
         return Settings()
     settings = Settings()
@@ -47,4 +53,17 @@ def save(settings: Settings) -> None:
     settings.clamped()
     path = config_path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(asdict(settings), ensure_ascii=False, indent=2), encoding="utf-8")
+    temp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    backup = path.with_suffix(path.suffix + ".bak")
+    backup_temp = backup.with_name(f"{backup.name}.{os.getpid()}.tmp")
+    try:
+        if path.is_file():
+            shutil.copy2(path, backup_temp)
+            os.replace(backup_temp, backup)
+        temp.write_text(
+            json.dumps(asdict(settings), ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        os.replace(temp, path)
+    finally:
+        temp.unlink(missing_ok=True)
+        backup_temp.unlink(missing_ok=True)

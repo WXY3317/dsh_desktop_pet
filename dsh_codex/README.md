@@ -1,5 +1,13 @@
 # dsh_codex
 
+Codex 联动补充：除 CrossPet 钩子外，桌宠会每秒读取一次本机
+`CODEX_HOME/sessions`（默认 `~/.codex/sessions`）的近期活动元数据。
+钩子未传来事件时，使用会话中的开始、工具调用和结束事件跟随换装；
+不保存提示词、推理正文或工具参数。超过 180 秒的活动不再作为工作状态。
+Windows 下还会在后台发现正在运行的 WSL 发行版，通过
+`\\wsl.localhost\<发行版>\home\<用户>\.codex\sessions` 同步 Codex 活动，
+因此 VS Code Remote WSL 中的 Codex 也能触发换装。
+
 这只桌宠以旁边的 **dsh-pet-indesktop** 为完整本体：空闲会自己动、有物理拖拽、多宠、聊天、设置页等原功能都在。
 
 另外接上了 **CrossPet** 状态桥与「接入 AI」设置页：用旁边 `crosspet/tools/integrate.py` 给各家 AI 装钩子；本机 `*-state.json` 有更新时，她会换装、换姿态、冒气泡。

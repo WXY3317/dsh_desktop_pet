@@ -1309,6 +1309,7 @@ class Config:
             "agent_link": _default_agent_link_data(),
             "file_interpret": _default_file_interpret_data(),
             "chat_ui_style": "modern",  # modern / classic（仅聊天窗口保留双实现）
+            "chat_host_tools_enabled": False,  # 本机 Agent：默认关闭，需用户在 AI 设置中显式开启
             "chat_follow_pet": False,  # 聊天窗口是否跟随桌宠移动
             "system_notifications_enabled": True,  # 对话完成/失败/需要授权时弹桌面系统通知
             "todo_reminder_enabled": True,  # 待办提醒总开关
@@ -1467,7 +1468,22 @@ class Config:
             from . import slot_manager as slot_manager_mod
 
             slot_manager_mod.backup_corrupt_config(self.path)
-            return False
+            backup = self.path.with_suffix(self.path.suffix + ".bak")
+            try:
+                recovered = json.loads(backup.read_text(encoding="utf-8"))
+                if not isinstance(recovered, dict):
+                    return False
+                temp = self.path.with_name(f"{self.path.name}.{os.getpid()}.recover.tmp")
+                temp.write_text(json.dumps(recovered, ensure_ascii=False, indent=2), encoding="utf-8")
+                atomic_replace_with_retry(temp, self.path)
+                raw = recovered
+                generation = self._read_reset_generation()
+                logging.warning("配置损坏，已从最近备份恢复: %s", self.path)
+            except (OSError, ValueError, cwl.ConfigWriteError):
+                return False
+            finally:
+                if 'temp' in locals():
+                    temp.unlink(missing_ok=True)
         if not isinstance(raw, dict):
             from . import slot_manager as slot_manager_mod
 
@@ -1613,6 +1629,7 @@ class Config:
             "modern_chat_card_opacity",
             "chat_bg_crops",
             "chat_ui_style",
+            "chat_host_tools_enabled",
             "chat_follow_pet",
             "system_notifications_enabled",
             "todo_reminder_enabled",
@@ -2019,6 +2036,8 @@ class Config:
         # 连独立设置页都进不去。同族写法一律抄这一行。
         ui_style = str(self.data.get("chat_ui_style") or "")
         self.data["chat_ui_style"] = ui_style if ui_style in {"modern", "classic"} else "modern"
+        self.data["chat_host_tools_enabled"] = _bool_or_default(
+            self.data.get("chat_host_tools_enabled"), False)
         self.data["character_profiles"] = _clean_character_profiles(self.data.get("character_profiles"))
         self.data["chat_always_on_top"] = bool(self.data.get("chat_always_on_top", False))
         self.data["dynamic_island"] = _clean_dynamic_island_data(self.data.get("dynamic_island"))
@@ -2406,12 +2425,21 @@ class Config:
 
     def _write_save_payload(self, path: Path, payload: dict) -> None:
         temp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+        backup = path.with_suffix(path.suffix + ".bak")
+        backup_temp = backup.with_name(f"{backup.name}.{os.getpid()}.tmp")
         try:
+            # Preserve the last successfully parsed configuration before replacing
+            # it. The caller holds the config directory lock, so the backup and
+            # primary file describe consecutive valid generations.
+            if path.is_file():
+                shutil.copy2(path, backup_temp)
+                atomic_replace_with_retry(backup_temp, backup)
             temp.write_text(json.dumps(payload, ensure_ascii=False, indent=2),
                             encoding="utf-8")
             atomic_replace_with_retry(temp, path)
         finally:
             temp.unlink(missing_ok=True)
+            backup_temp.unlink(missing_ok=True)
 
     def save(self) -> bool:
         """目录锁内重读并递归合并真实变更；失败保留草稿与成功基线。

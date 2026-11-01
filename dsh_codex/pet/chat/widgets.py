@@ -24,6 +24,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QListWidget,
     QListWidgetItem,
+    QMessageBox,
     QMenu,
     QPlainTextEdit,
     QPushButton,
@@ -1553,9 +1554,22 @@ class ChatWindow(QDialog):
         self.service.started.connect(self._started)
         self.service.delta.connect(self._delta)
         self.service.activity.connect(self._activity)
+        self.service.host_approval_requested.connect(self._host_tool_approval)
         self.service.finished.connect(self._finished)
         self.service.error.connect(self._error)
         self.service.stopped.connect(self._stopped)
+
+    def _host_tool_approval(self, request: dict) -> None:
+        try:
+            answer = QMessageBox.question(
+                self, request.get('title') or '允许桌宠操作主机？',
+                request.get('detail') or '是否允许执行此操作？',
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            request['approved'] = answer == QMessageBox.StandardButton.Yes
+        finally:
+            request['event'].set()
 
     def toggle_sidebar(self) -> None:
         if self._compact_layout:
@@ -2348,6 +2362,7 @@ class ChatWindow(QDialog):
         # 覆盖窗口是同调用栈内的微秒级，可接受（R3 复审结论：保留）。
         self.store.save(self.session)
         config = self.settings.active_config
+        config.host_tools_enabled = bool(self.config.get("chat_host_tools_enabled", False))
         config.api_key = self.config.resolve_api_key(config)
         messages = self.prompt_builder.build_messages(
             self.settings,

@@ -9,6 +9,7 @@ set "QT_QPA_PLATFORM="
 set "PY=%~dp0.venv\Scripts\python.exe"
 set "REQ=%~dp0requirements.txt"
 set "STAMP=%~dp0.venv\.deps-ok"
+set "HASHFILE=%~dp0.venv\.deps-hash"
 
 if not exist "%PY%" (
   echo First launch: creating .venv ...
@@ -26,7 +27,16 @@ if not exist "%PY%" (
   )
 )
 
-if not exist "%STAMP%" (
+set "REQ_HASH="
+for /f %%H in ('powershell -NoProfile -Command "(Get-FileHash -LiteralPath '%REQ%' -Algorithm SHA256).Hash" 2^>nul') do set "REQ_HASH=%%H"
+set "OLD_HASH="
+if exist "%HASHFILE%" set /p OLD_HASH=<"%HASHFILE%"
+
+if not exist "%STAMP%" goto install_deps
+if not defined REQ_HASH goto deps_ready
+if /I "%REQ_HASH%"=="%OLD_HASH%" goto deps_ready
+
+:install_deps
   echo Installing desktop-pet dependencies. This can take several minutes...
   "%PY%" -m pip install -r "%REQ%"
   if errorlevel 1 (
@@ -35,7 +45,9 @@ if not exist "%STAMP%" (
     exit /b 1
   )
   echo ok>"%STAMP%"
-)
+  if defined REQ_HASH >"%HASHFILE%" echo %REQ_HASH%
+
+:deps_ready
 
 start "" /MIN "%PY%" "%~dp0launch.py"
 exit /b 0

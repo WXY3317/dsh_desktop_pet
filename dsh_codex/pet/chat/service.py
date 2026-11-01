@@ -18,8 +18,10 @@ class _Worker(QThread):
     def cancel_response(self):
         self.cancel.set()
         for resp in list(self._responses):
-            try: resp.close()
-            except Exception: pass
+            try:
+                resp.close()
+            except Exception:
+                log.debug("Failed to close a cancelled chat response", exc_info=True)
     def run(self):
         try:
             stream_kwargs = {}
@@ -44,6 +46,7 @@ class _Worker(QThread):
             self.stopped_by_user.emit() if self.cancel.is_set() else self.failed.emit(str(exc))
 class ChatService(QObject):
     started=Signal(str); delta=Signal(str,str); finished=Signal(str,str); error=Signal(str,str); stopped=Signal(str)
+    host_approval_requested=Signal(object)
     # (request_id, kind, text)：kind='reasoning' 思考过程增量 / 'status' 联网检索进度
     activity=Signal(str,str,str)
     # 进程级「回复完成」订阅（灵动岛事件动效等）：AppShell 注册一次，
@@ -79,8 +82,10 @@ class ChatService(QObject):
         self.stop()
         for worker in list(self._workers):
             if hasattr(worker, "cancel_response") and callable(worker.cancel_response):
-                try: worker.cancel_response()
-                except Exception: pass
+                try:
+                    worker.cancel_response()
+                except Exception:
+                    log.exception("Failed to cancel chat worker during shutdown")
             elif hasattr(worker, "cancel") and worker.cancel is not None:
                 worker.cancel.set()
             if worker.isRunning():
@@ -107,7 +112,7 @@ class ChatService(QObject):
         self._detached = True
         self.stop()
     def send(self,messages:list[dict[str,Any]],config:ProviderConfig,request_id=None):
-        self.stop(); rid=request_id or uuid.uuid4().hex; cancel=threading.Event(); worker=_Worker(self.provider,messages,config,cancel); self._request_id=rid; self._cancel=cancel; self._worker=worker
+        self.stop(); rid=request_id or uuid.uuid4().hex; cancel=threading.Event(); config.host_tool_approval=lambda title,detail:self._request_host_approval(title,detail,cancel); worker=_Worker(self.provider,messages,config,cancel); self._request_id=rid; self._cancel=cancel; self._worker=worker
         # 档 B 提炼上下文：本轮最后一条纯文本用户消息（图片等多模态形态不提炼）
         self._extract_user_text=None; self._extract_config=config
         for m in reversed(messages):
@@ -125,11 +130,19 @@ class ChatService(QObject):
         worker.finished.connect(lambda rid=rid:self._cleanup(rid), Qt.QueuedConnection)
         worker.finished.connect(lambda w=worker: self._workers.discard(w), Qt.QueuedConnection)
         self.started.emit(rid); worker.start(); return rid
+    def _request_host_approval(self,title,detail,cancel):
+        request={'title':str(title),'detail':str(detail),'event':threading.Event(),'approved':False}
+        self.host_approval_requested.emit(request)
+        while not request['event'].wait(0.1):
+            if cancel.is_set(): return False
+        return bool(request['approved'])
     def stop(self):
         if self._worker is not None:
             if hasattr(self._worker, "cancel_response") and callable(self._worker.cancel_response):
-                try: self._worker.cancel_response()
-                except Exception: pass
+                try:
+                    self._worker.cancel_response()
+                except Exception:
+                    log.exception("Failed to cancel active chat worker")
             elif hasattr(self._worker, "cancel") and self._worker.cancel is not None:
                 self._worker.cancel.set()
         elif self._cancel is not None:
@@ -143,8 +156,10 @@ class ChatService(QObject):
         if self._current(rid):
             self.finished.emit(rid,text)
             for cb in list(type(self)._global_finished_listeners):
-                try: cb(text)
-                except Exception: pass
+                try:
+                    cb(text)
+                except Exception:
+                    log.exception("Chat completion listener failed")
             self._maybe_extract_memory(text)
     def _maybe_extract_memory(self,reply_text):
         # 档 B：回复完成后安排静默记忆提炼；hook 异常绝不抛到对话路径
