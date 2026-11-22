@@ -1158,7 +1158,6 @@ class ChatWindow(QDialog):
         # 此处仅作「会话被并发删除后本地兜底」的复活机制（R3 复审：保留）。
         self.store.save(self.session)
         config = self.settings.active_config
-        config.host_tools_enabled = bool(self.config.get("chat_host_tools_enabled", False))
         config.api_key = self.config.resolve_api_key(config)
         messages = self.prompt_builder.build_messages(
             self.settings, self.character_id, self.session.messages[:-1], text,
@@ -1173,6 +1172,7 @@ class ChatWindow(QDialog):
         # send() 内同步发出，晚赋值会让 `_started` 的 id 过滤恒命中）。
         request_id = uuid.uuid4().hex
         self._active_request_id = request_id
+        config.dsh_session_id = getattr(self.session, 'session_id', '') or ''
         self.service.send(messages, config, request_id=request_id)
         self._bottom()
 

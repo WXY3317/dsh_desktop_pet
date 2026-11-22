@@ -9,12 +9,15 @@ from __future__ import annotations
 import threading
 from datetime import datetime
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QPalette
 from PySide6.QtWidgets import (
+    QAbstractItemView,
     QComboBox,
     QDialog,
     QDialogButtonBox,
     QHBoxLayout,
+    QHeaderView,
     QLabel,
     QMessageBox,
     QPlainTextEdit,
@@ -22,6 +25,8 @@ from PySide6.QtWidgets import (
     QSpinBox,
     QScrollArea,
     QSizePolicy,
+    QTableWidget,
+    QTableWidgetItem,
     QVBoxLayout,
     QWidget,
 )
@@ -70,16 +75,35 @@ class _AiSettingsPage(QWidget):
         self.test_done.connect(self._on_test_done)
 
         self.provider_combo = ModernSelect(self, width=230)
-        self.add_provider_btn = QPushButton("添加", self)
-        self.delete_provider_btn = QPushButton("删除", self)
+        self.add_provider_btn = QPushButton("添加新 API", self)
+        self.add_provider_btn.setToolTip("新增一个独立的 API 配置（不覆盖已有的）；添加后在下方表格里能看到两行")
+        self.delete_provider_btn = QPushButton("删除当前", self)
+        self.delete_provider_btn.setToolTip("删除下拉框当前选中的 API；也可在下方表格里直接点对应行的「删除」")
         for pid, provider_item in self.settings.providers.items():
             self.provider_combo.addItem(self._provider_label(provider_item), pid)
         self.provider_combo.setCurrentData(self.settings.active_provider)
 
+        # 后端类型：OpenAI 兼容 API 或本机 DSH Agent
+        from .models import BACKENDS, DSH_PERMISSION_MODES
+        self.backend = ModernSelect(self, width=230)
+        self.backend.addItem("OpenAI 兼容 API", "openai")
+        self.backend.addItem("DSH Agent（本机电脑控制）", "dsh")
+        self.backend.setCurrentData(provider.backend if provider.backend in BACKENDS else "openai")
         self.name = _line_edit(provider.name)
         self.url = _line_edit(provider.base_url)
         self.model = _line_edit(provider.model)
         self.key = _line_edit(password=True)
+        # DSH 专属配置
+        self.dsh_workspace = _line_edit(provider.dsh_workspace)
+        self.dsh_workspace.setPlaceholderText("留空为用户主目录；DSH 仅能在此目录内读写")
+        self.dsh_permission = ModernSelect(self, width=230)
+        for mode, label in zip(DSH_PERMISSION_MODES, ("只读", "工作区可写（推荐）", "完全访问")):
+            self.dsh_permission.addItem(label, mode)
+        self.dsh_permission.setCurrentData(provider.dsh_permission_mode)
+        self.dsh_bin = _line_edit(provider.dsh_bin)
+        self.dsh_bin.setPlaceholderText("可选：dsh 可执行文件路径")
+        self.dsh_sdk_path = _line_edit(provider.dsh_sdk_path)
+        self.dsh_sdk_path.setPlaceholderText("可选：deepseek-harness/python/sdk 目录")
         self.prompt = QPlainTextEdit(self.settings.default_system_prompt)
         self.prompt.setMinimumSize(240, 80)
         self.timeout = BrowserSpinBox()
@@ -123,9 +147,6 @@ class _AiSettingsPage(QWidget):
         self.web_search_results.setValue(int(web.max_results))
         self.web_search_fetch = ToggleSwitch()
         self.web_search_fetch.setChecked(bool(web.fetch_pages))
-        # 本机 Agent 默认关闭：开启后才会向模型暴露文件与 PowerShell 工具。
-        self.host_tools_enabled = ToggleSwitch()
-        self.host_tools_enabled.setChecked(bool(config.get("chat_host_tools_enabled", False)))
         # 助手回复朗读（全局，默认关）：复用语音报时那条音频通道，只念对话不念歌词。
         self.chat_reply_voice = ToggleSwitch()
         self.chat_reply_voice.setChecked(bool(config.get("chat_reply_voice_enabled", False)))
@@ -225,6 +246,11 @@ class _AiSettingsPage(QWidget):
         self.background_fill.currentIndexChanged.connect(self._update_background_visibility)
         self.test_button = QPushButton("测试连接")
         self.test_button.clicked.connect(self._run_test)
+        self.save_api_button = QPushButton("保存 API")
+        self.save_api_button.setObjectName("saveApiButton")
+        self.save_api_button.setAccessibleName("保存当前 API")
+        self.save_api_button.setToolTip("立即把当前填写的 API 保存到配置文件（不关闭设置窗口）")
+        self.save_api_button.clicked.connect(self._save_api_now)
         self.test_result = QLabel("验证当前 Provider、API 地址和凭据是否可用。")
         self.test_result.setWordWrap(True)
 
@@ -235,21 +261,73 @@ class _AiSettingsPage(QWidget):
             self.provider_combo,
             [self.add_provider_btn, self.delete_provider_btn],
         )
+        # API Key 清单：每个 API 一行，Key 只显示后 4 位；行内可直接切换/删除。
+        # 第 6 列放操作按钮，用户不必靠上方下拉框猜当前在编辑哪一个。
+        self.provider_table = QTableWidget(0, 6, self)
+        self.provider_table.setMinimumHeight(150)
+        self.provider_table.setHorizontalHeaderLabels(
+            ["名称", "模型", "后端", "API Key", "状态", "操作"]
+        )
+        self.provider_table.verticalHeader().setVisible(False)
+        self.provider_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        # 当前使用的 API 由行内淡色底 + 强调色标记表示，不借用 Qt 的选中态：
+        # 默认选中色是整行深色块，压在设置窗的浅色卡片上既突兀又盖住文字。
+        self.provider_table.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
+        self.provider_table.setAlternatingRowColors(False)
+        self.provider_table.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
+        hh = self.provider_table.horizontalHeader()
+        hh.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        hh.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        hh.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        hh.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        hh.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
+        hh.setSectionResizeMode(5, QHeaderView.ResizeMode.ResizeToContents)
+        self.provider_table.cellClicked.connect(self._on_provider_table_clicked)
+
         root.addWidget(SettingsSection("API 列表", [
             SettingRow(
                 "provider_list", "API 列表",
                 "选择要编辑/切换的模型服务；保存后当前选中项会作为 active_provider 生效。",
                 provider_row,
             ),
+            SettingRow(
+                "provider_table", "已添加的 API",
+                "每个 API 单独一行，新增不会覆盖已有项；Key 仅显示后 4 位。"
+                "淡色底 +「使用中」标记当前 API，点「切换」换用其它项，「删除」会连同保存的 Key 一起移除。",
+                self.provider_table, stacked=True,
+            ),
         ], self))
+        connection_actions = ResponsiveActionRow(
+            self.test_button,
+            [self.save_api_button],
+        )
         root.addWidget(SettingsSection("模型与连接", [
+            SettingRow(
+                "backend", "对话后端",
+                "OpenAI 兼容 API 直接调用模型；DSH Agent 使用本机 DeepSeek Harness 的工具链，"
+                "可以让 AI 读写文件、执行命令、操作浏览器和电脑。",
+                self.backend,
+            ),
             SettingRow("provider_name", "Provider 名称", "用于区分当前使用的模型服务。", self.name),
-            SettingRow("api_url", "API 地址", "OpenAI Chat Completions 兼容服务地址。", self.url),
+            SettingRow("api_url", "API 地址", "OpenAI Chat Completions 兼容服务地址；DSH 模式下可留默认。", self.url),
             SettingRow("model", "模型", "发送请求时使用的模型标识。", self.model),
-            SettingRow("api_key", "API Key", "凭据优先保存到系统钥匙串。", self.key),
+            SettingRow("api_key", "API Key", "凭据优先保存到系统钥匙串；DSH 模式下为 DSH 侧模型密钥。", self.key),
             SettingRow("system_prompt", "System Prompt", "定义桌宠对话时的身份、语气和行为。", self.prompt, stacked=True),
-            SettingRow("connection_test", "连接测试", self.test_result.text(), self.test_button),
+            SettingRow(
+                "connection_test", "连接测试",
+                "验证当前 API 是否可用；「保存 API」可立即把填写内容落盘，无需退出设置。",
+                connection_actions,
+            ),
         ], self))
+        self._dsh_rows = [
+            SettingRow("dsh_workspace", "工作目录", "DSH 读写的根目录；危险操作仍会弹窗确认。", self.dsh_workspace),
+            SettingRow("dsh_permission", "权限档位", "只读最安全；完全访问开放全部工具，操作前仍会请求确认。", self.dsh_permission),
+            SettingRow("dsh_bin", "dsh 命令路径", "可选：本机 dsh 可执行文件；留空则从 PATH 或 SDK 运行时查找。", self.dsh_bin),
+            SettingRow("dsh_sdk_path", "DSH SDK 目录", "可选：deepseek-harness/python/sdk 源码目录（未 pip 安装 SDK 时填写）。", self.dsh_sdk_path),
+        ]
+        root.addWidget(SettingsSection("DSH Agent 设置", self._dsh_rows, self))
+        self.backend.currentIndexChanged.connect(self._update_backend_visibility)
+        self._update_backend_visibility()
         root.addWidget(SettingsSection("场景扮演", [
             SettingRow(
                 "roleplay_enabled", "场景扮演",
@@ -294,14 +372,6 @@ class _AiSettingsPage(QWidget):
         self.web_search_enabled.toggled.connect(self._update_thinking_web_visibility)
         self.web_search_engine.currentIndexChanged.connect(self._update_thinking_web_visibility)
         self._update_thinking_web_visibility()
-        root.addWidget(SettingsSection("本机 Agent", [
-            SettingRow(
-                "chat_host_tools_enabled", "允许控制主机",
-                "开启后，AI 可以读取允许目录中的文本，并在每次确认后创建文件、文件夹或执行 PowerShell。"
-                "关闭时不会向模型提供任何本机工具。",
-                self.host_tools_enabled,
-            ),
-        ], self))
         root.addWidget(SettingsSection("系统通知", [
             SettingRow(
                 "system_notifications_enabled", "系统通知",
@@ -369,7 +439,9 @@ class _AiSettingsPage(QWidget):
         self.provider_combo.currentIndexChanged.connect(self._on_provider_changed)
         self.add_provider_btn.clicked.connect(self._add_provider)
         self.delete_provider_btn.clicked.connect(self._delete_provider)
+        self.key.textChanged.connect(lambda *_: self._refresh_provider_table())
         self._update_provider_buttons()
+        self._refresh_provider_table()
         root.addStretch(1)
 
     def appearance_rows(self) -> list[SettingRow]:
@@ -463,6 +535,19 @@ class _AiSettingsPage(QWidget):
         self._background_style = str(self.chat_ui_style.currentData() or "modern")
         self._populate_background_options(self._background_style)
 
+    def _update_backend_visibility(self, *_args) -> None:
+        is_dsh = self.backend.currentData() == "dsh"
+        for row in self._dsh_rows:
+            row.setVisible(is_dsh)
+        card = self._dsh_rows[0].parentWidget() if self._dsh_rows else None
+        if isinstance(card, SettingsCard):
+            card.refresh_separators()
+        # DSH 由 Agent 决定工具与联网，这些 OpenAI 侧的开关在 DSH 下不生效。
+        self.test_result.setText(
+            "DSH 模式：连接测试将启动本机 DSH 运行时，请确认已安装 SDK 与运行时。"
+            if is_dsh else "验证当前 Provider、API 地址和凭据是否可用。"
+        )
+
     def _update_thinking_web_visibility(self, *_args) -> None:
         self._reasoning_effort_row.setVisible(self.thinking_mode.currentData() == "enabled")
         web_on = self.web_search_enabled.isChecked()
@@ -549,6 +634,178 @@ class _AiSettingsPage(QWidget):
         model = str(p.model or '').strip()
         return f"{name} · {model}" if model else name
 
+    @staticmethod
+    def _blend(base: QColor, tint: QColor, ratio: float) -> QColor:
+        """把强调色按低比例混进底色，得到随主题自适应的淡色行底。"""
+        return QColor(
+            round(base.red() * (1 - ratio) + tint.red() * ratio),
+            round(base.green() * (1 - ratio) + tint.green() * ratio),
+            round(base.blue() * (1 - ratio) + tint.blue() * ratio),
+        )
+
+    def _active_row_palette(self) -> tuple[QColor, QColor]:
+        """当前行的 (淡色底, 强调色前景)。从控件 palette 取值，深浅主题自动适配。"""
+        pal = self.provider_table.palette()
+        base = pal.color(self.provider_table.backgroundRole())
+        accent = pal.color(QPalette.ColorRole.Highlight)
+        # 强调色在浅底上常偏亮，压暗一档保证文字对比度；深色主题下则提亮
+        if base.lightness() > 128:
+            accent = accent.darker(115)
+        else:
+            accent = accent.lighter(115)
+        return self._blend(base, accent, 0.12), accent
+
+    def _refresh_provider_table(self) -> None:
+        """列出所有已添加的 API（每个一行，互不覆盖），Key 仅显示后 4 位；
+        当前使用的 API 用淡色行底 + 强调色名称 + 状态徽章标识，不使用 Qt 选中态。"""
+        if not hasattr(self, 'provider_table'):
+            return
+        store = self._secret_store_type()
+        table = self.provider_table
+        active = self.settings.active_provider
+        row_bg, accent = self._active_row_palette()
+        # 状态徽章用红色，随底色深浅选对比度足够的红；QSS 的 QTableView{color}
+        # 会盖掉 item 的 setForeground，所以下面用独立控件 + ID 选择器强制着色。
+        status_red = QColor("#c5221f") if row_bg.lightness() > 128 else QColor("#ff8a80")
+        pid_to_row: dict[str, int] = {}
+        table.setRowCount(len(self.settings.providers))
+        for row, (pid, p) in enumerate(self.settings.providers.items()):
+            pid_to_row[pid] = row
+            is_active = pid == active
+            draft = self._provider_drafts.get(pid, {})
+            # Key 读取优先级：当前输入框(正在编辑) -> 草稿 -> keyring -> 明文回退
+            key = ''
+            if is_active and hasattr(self, 'key'):
+                key = self.key.text().strip()
+            if not key:
+                key = str(draft.get('key') or '')
+            if not key:
+                key = store.get(getattr(p, 'api_key_ref', '')) or str(getattr(p, 'api_key', '') or '')
+            masked = ('••••' + key[-4:]) if len(key) >= 4 else ('••••' if key else '—')
+            backend = 'DSH' if getattr(p, 'backend', 'openai') == 'dsh' else 'OpenAI'
+            values = [
+                str(p.name or pid),
+                str(p.model or '—'),
+                backend,
+                masked,
+                '● 使用中' if is_active else '',
+            ]
+            for col, text in enumerate(values):
+                item = QTableWidgetItem(text)
+                item.setToolTip(text)
+                if is_active:
+                    item.setBackground(row_bg)
+                    if col == 0:
+                        item.setForeground(accent)
+                        font = item.font()
+                        font.setBold(True)
+                        item.setFont(font)
+                table.setItem(row, col, item)
+
+            # 状态列：用独立 QLabel 徽章显示红色「使用中」。QSS 里
+            # `QTableView { color: #202020 }` 会盖掉 QTableWidgetItem 的
+            # setForeground，ID 选择器优先级更高，红色才会真正显示。
+            if is_active:
+                badge = QLabel("● 使用中", table)
+                badge.setObjectName("apiStatusBadge")
+                badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                badge.setStyleSheet(
+                    f"QLabel#apiStatusBadge {{ color: {status_red.name()}; "
+                    f"font-weight: 600; background: {row_bg.name()}; "
+                    f"border-radius: 4px; padding: 1px 6px; }}"
+                )
+                table.setCellWidget(row, 4, badge)
+            else:
+                # 切换后旧徽章会残留在 cellWidget 里，非当前行必须清空
+                table.setCellWidget(row, 4, None)
+
+            # 操作列：切换 + 删除，绑定 pid 避免行号变化后错删
+            actions = QWidget(table)
+            lay = QHBoxLayout(actions)
+            lay.setContentsMargins(4, 2, 4, 2)
+            lay.setSpacing(4)
+            switch_btn = QPushButton("使用中" if is_active else "切换", actions)
+            switch_btn.setProperty("variant", "ghost")
+            switch_btn.setToolTip("当前正在使用的 API" if is_active else "设为当前使用的 API")
+            switch_btn.setEnabled(not is_active)
+            switch_btn.clicked.connect(lambda _c=False, x=pid: self._switch_to_provider(x))
+            delete_btn = QPushButton("删除", actions)
+            delete_btn.setProperty("variant", "ghost")
+            delete_btn.setToolTip("删除这个 API 及其保存的 Key")
+            delete_btn.setEnabled(len(self.settings.providers) > 1)
+            delete_btn.clicked.connect(lambda _c=False, x=pid: self._delete_provider_by_id(x))
+            lay.addWidget(switch_btn)
+            lay.addWidget(delete_btn)
+            lay.addStretch(1)
+            if is_active:
+                # 只染容器本身：无选择器的 setStyleSheet 会级联到子按钮，把「使用中/删除」
+                # 也染成同色；用 objectName 限定后按钮保留各自的 ghost 样式。
+                actions.setObjectName("apiActiveRowActions")
+                actions.setStyleSheet(
+                    f"QWidget#apiActiveRowActions {{ background: {row_bg.name()}; }}"
+                )
+            table.setCellWidget(row, 5, actions)
+
+        self._provider_table_row_map = pid_to_row
+
+    def _switch_to_provider(self, provider_id: str) -> None:
+        """切换到指定 API：先保存当前编辑，再加载目标配置并标记 active。"""
+        if provider_id not in self.settings.providers:
+            return
+        self._capture_current_draft()
+        self._loading_provider = True
+        try:
+            self.provider_combo.setCurrentData(provider_id)
+        finally:
+            self._loading_provider = False
+        self._load_provider_ui(provider_id)  # 内部会设 active_provider
+        self._refresh_provider_table()
+
+    def _delete_provider_by_id(self, provider_id: str) -> None:
+        """删除指定 API（带确认），并清理其 keyring 凭据。"""
+        p = self.settings.providers.get(provider_id)
+        if p is None or len(self.settings.providers) <= 1:
+            QMessageBox.information(self, "无法删除", "至少需要保留一个 API 配置。")
+            return
+        label = str(p.name or provider_id)
+        reply = QMessageBox.question(
+            self, "删除 API",
+            f"确定删除「{label}」吗？\n它的 API Key 也会从系统凭据中移除，此操作不可撤销。",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+        # 清理 keyring 里该 provider 的 Key（含视觉 Key）
+        store = self._secret_store_type()
+        for ref in (getattr(p, 'api_key_ref', ''), getattr(p, 'vision_api_key_ref', '')):
+            if ref:
+                store.delete(ref)
+        self.settings.providers.pop(provider_id, None)
+        self._provider_drafts.pop(provider_id, None)
+        self._deleted_provider_ids.add(provider_id)
+        next_pid = next(iter(self.settings.providers))
+        self._loading_provider = True
+        try:
+            self.provider_combo.clear()
+            for item in self.settings.providers.values():
+                self.provider_combo.addItem(self._provider_label(item), item.provider_id)
+            self.provider_combo.setCurrentData(next_pid)
+        finally:
+            self._loading_provider = False
+        self._load_provider_ui(next_pid)
+        self._update_provider_buttons()
+        self._refresh_provider_table()
+
+    def _on_provider_table_clicked(self, row: int, col: int) -> None:
+        # 操作列有独立按钮，点它本身不触发切换
+        if col == 5:
+            return
+        reverse = {v: k for k, v in getattr(self, '_provider_table_row_map', {}).items()}
+        clicked_pid = reverse.get(row)
+        if clicked_pid and clicked_pid != self.provider_combo.currentData():
+            self._switch_to_provider(clicked_pid)
+
     def _capture_current_draft(self) -> None:
         pid = self.settings.active_provider
         if not pid or pid not in self.settings.providers:
@@ -557,6 +814,7 @@ class _AiSettingsPage(QWidget):
         key_text = self.key.text()
         vkey_text = self.vision_key.text()
         self._provider_drafts[pid] = {
+            "backend": str(self.backend.currentData() or "openai"),
             "name": self.name.text().strip(),
             "base_url": self.url.text().strip(),
             "model": self.model.text().strip(),
@@ -573,6 +831,10 @@ class _AiSettingsPage(QWidget):
             "verify_ssl": not self.skip_ssl.isChecked(),
             "thinking": str(self.thinking_mode.currentData() or "auto"),
             "reasoning_effort": str(self.reasoning_effort.currentData() or "high"),
+            "dsh_workspace": self.dsh_workspace.text().strip(),
+            "dsh_permission_mode": str(self.dsh_permission.currentData() or "workspace-write"),
+            "dsh_bin": self.dsh_bin.text().strip(),
+            "dsh_sdk_path": self.dsh_sdk_path.text().strip(),
         }
 
     def _load_provider_ui(self, provider_id: str) -> None:
@@ -581,6 +843,7 @@ class _AiSettingsPage(QWidget):
             return
         draft = self._provider_drafts.get(provider_id, {})
         self.settings.active_provider = provider_id
+        self.backend.setCurrentData(draft.get("backend", p.backend))
         self.name.setText(draft.get("name") if draft.get("name") is not None else p.name)
         self.url.setText(draft.get("base_url") if draft.get("base_url") is not None else p.base_url)
         self.model.setText(draft.get("model") if draft.get("model") is not None else p.model)
@@ -595,6 +858,11 @@ class _AiSettingsPage(QWidget):
         self.skip_ssl.setChecked(not bool(draft.get("verify_ssl", p.verify_ssl)))
         self.thinking_mode.setCurrentData(draft.get("thinking", p.thinking))
         self.reasoning_effort.setCurrentData(draft.get("reasoning_effort", p.reasoning_effort))
+        self.dsh_workspace.setText(draft.get("dsh_workspace", p.dsh_workspace))
+        self.dsh_permission.setCurrentData(draft.get("dsh_permission_mode", p.dsh_permission_mode))
+        self.dsh_bin.setText(draft.get("dsh_bin", p.dsh_bin))
+        self.dsh_sdk_path.setText(draft.get("dsh_sdk_path", p.dsh_sdk_path))
+        self._update_backend_visibility()
         self._update_thinking_web_visibility()
         self._update_provider_buttons()
 
@@ -605,6 +873,7 @@ class _AiSettingsPage(QWidget):
         pid = self.provider_combo.currentData()
         if pid and pid in self.settings.providers:
             self._load_provider_ui(pid)
+        self._refresh_provider_table()
 
     def _new_provider_id(self) -> str:
         # 避免复用已删除的 provider_id：否则保存合并时新建项会被删除集合过滤掉。
@@ -620,7 +889,7 @@ class _AiSettingsPage(QWidget):
         new_id = self._new_provider_id()
         new = self._provider_config_type(
             new_id,
-            name=f"{base.name} 副本",
+            name=f"新 API {len(self.settings.providers) + 1}",
             base_url=base.base_url,
             chat_path=base.chat_path,
             model=base.model,
@@ -635,9 +904,15 @@ class _AiSettingsPage(QWidget):
             verify_ssl=base.verify_ssl,
             thinking=base.thinking,
             reasoning_effort=base.reasoning_effort,
+            backend=base.backend,
+            dsh_workspace=base.dsh_workspace,
+            dsh_permission_mode=base.dsh_permission_mode,
+            dsh_bin=base.dsh_bin,
+            dsh_sdk_path=base.dsh_sdk_path,
         )
         self.settings.providers[new_id] = new
         self._provider_drafts[new_id] = {
+            "backend": new.backend,
             "name": new.name,
             "base_url": new.base_url,
             "model": new.model,
@@ -652,6 +927,10 @@ class _AiSettingsPage(QWidget):
             "verify_ssl": new.verify_ssl,
             "thinking": new.thinking,
             "reasoning_effort": new.reasoning_effort,
+            "dsh_workspace": new.dsh_workspace,
+            "dsh_permission_mode": new.dsh_permission_mode,
+            "dsh_bin": new.dsh_bin,
+            "dsh_sdk_path": new.dsh_sdk_path,
         }
         self._loading_provider = True
         try:
@@ -662,27 +941,12 @@ class _AiSettingsPage(QWidget):
         self.settings.active_provider = new_id
         self._load_provider_ui(new_id)
         self._update_provider_buttons()
+        self._refresh_provider_table()
 
     def _delete_provider(self) -> None:
-        if len(self.settings.providers) <= 1:
-            return
         pid = self.provider_combo.currentData()
-        if not pid or pid not in self.settings.providers:
-            return
-        self.settings.providers.pop(pid, None)
-        self._provider_drafts.pop(pid, None)
-        self._deleted_provider_ids.add(pid)
-        self._loading_provider = True
-        try:
-            self.provider_combo.clear()
-            for p in self.settings.providers.values():
-                self.provider_combo.addItem(self._provider_label(p), p.provider_id)
-            self.settings.active_provider = next(iter(self.settings.providers))
-            self.provider_combo.setCurrentData(self.settings.active_provider)
-        finally:
-            self._loading_provider = False
-        self._load_provider_ui(self.settings.active_provider)
-        self._update_provider_buttons()
+        if pid:
+            self._delete_provider_by_id(pid)
 
     def _update_provider_buttons(self) -> None:
         self.delete_provider_btn.setEnabled(len(self.settings.providers) > 1)
@@ -705,6 +969,11 @@ class _AiSettingsPage(QWidget):
         p.verify_ssl = bool(draft.get("verify_ssl", p.verify_ssl))
         p.thinking = str(draft.get("thinking", p.thinking) or "auto")
         p.reasoning_effort = str(draft.get("reasoning_effort", p.reasoning_effort) or "high")
+        p.backend = str(draft.get("backend", p.backend) or "openai")
+        p.dsh_workspace = str(draft.get("dsh_workspace", p.dsh_workspace) or "")
+        p.dsh_permission_mode = str(draft.get("dsh_permission_mode", p.dsh_permission_mode) or "workspace-write")
+        p.dsh_bin = str(draft.get("dsh_bin", p.dsh_bin) or "")
+        p.dsh_sdk_path = str(draft.get("dsh_sdk_path", p.dsh_sdk_path) or "")
         key = str(draft.get("key") or "")
         if key:
             p.api_key_ref = p.api_key_ref or f"provider/{provider_id}"
@@ -752,6 +1021,11 @@ class _AiSettingsPage(QWidget):
             verify_ssl=not self.skip_ssl.isChecked(),
             thinking=str(self.thinking_mode.currentData() or "auto"),
             reasoning_effort=str(self.reasoning_effort.currentData() or "high"),
+            backend=str(self.backend.currentData() or "openai"),
+            dsh_workspace=self.dsh_workspace.text().strip(),
+            dsh_permission_mode=str(self.dsh_permission.currentData() or "workspace-write"),
+            dsh_bin=self.dsh_bin.text().strip(),
+            dsh_sdk_path=self.dsh_sdk_path.text().strip(),
         )
 
     def _run_test(self) -> None:
@@ -769,7 +1043,11 @@ class _AiSettingsPage(QWidget):
         self._test_thread.start()
 
     def _run_test_worker(self, provider) -> None:
-        result = self._test_connection(provider, timeout=10.0)
+        if getattr(provider, 'backend', 'openai') == 'dsh':
+            from .providers import test_connection_dsh
+            result = test_connection_dsh(provider, timeout=30.0)
+        else:
+            result = self._test_connection(provider, timeout=10.0)
         # 对话框可能在测试在飞时被关闭销毁（WA_DeleteOnClose）：直接
         # self.test_done.emit 会对已删 C++ 对象 RuntimeError。
         _safe_emit(self, "test_done", *result)
@@ -788,6 +1066,57 @@ class _AiSettingsPage(QWidget):
         if accepted == QDialog.DialogCode.Accepted:
             self._roleplay_scene, self._roleplay_cast = dialog.values()
         dialog.deleteLater()
+
+    def _save_api_now(self) -> None:
+        """把当前填写的 API 立即落盘（不关闭设置窗口）。
+
+        只提交 ``chat`` 段：调用全页 ``save()`` 会把设置窗口里其它分页尚未确认的
+        控件值也一起写进去。这里以 config 内存快照为基底合并本页的新增/删除/草稿，
+        再由 ``Config.save()`` 的三路合并写盘——未改动的键不会被旧快照回滚。
+        """
+        pid = self.provider_combo.currentData()
+        if not pid or pid not in self.settings.providers:
+            self._show_api_save_result(False, "当前没有可保存的 API。")
+            return
+        self.settings.active_provider = pid
+        self._capture_current_draft()
+
+        old_settings = self.settings
+        settings = self.config.chat_settings()
+        for provider_id in list(settings.providers):
+            if provider_id in self._deleted_provider_ids:
+                settings.providers.pop(provider_id, None)
+        for provider_id, provider in old_settings.providers.items():
+            if (provider_id not in settings.providers
+                    and provider_id not in self._deleted_provider_ids):
+                settings.providers[provider_id] = provider
+        settings.active_provider = pid if pid in settings.providers else next(iter(settings.providers))
+        settings.default_system_prompt = self.prompt.toPlainText().strip()
+        self.settings = settings
+        for provider_id in list(settings.providers):
+            self._apply_draft_to_provider(provider_id)
+        self.config.set_chat_settings(settings)
+        ok = bool(self.config.save())
+
+        if ok:
+            # Key 已写入钥匙串，清掉输入框与草稿里的明文，避免重复写入/残留
+            self.key.clear()
+            draft = self._provider_drafts.get(pid)
+            if draft:
+                draft["key"] = ""
+            self._refresh_provider_table()
+            self._show_api_save_result(True, f"已保存「{settings.providers[pid].name}」，可继续添加或切换 API。")
+        else:
+            self._show_api_save_result(False, "保存失败：配置文件写入被拒绝，请稍后重试或用「保存并退出」。")
+
+    def _show_api_save_result(self, ok: bool, message: str) -> None:
+        label = getattr(self, "test_result", None)
+        if label is not None:
+            label.setText(message)
+            label.setStyleSheet("color: #16843b;" if ok else "color: #c9362b;")
+        if ok:
+            self.save_api_button.setText("已保存")
+            QTimer.singleShot(2200, lambda: self.save_api_button.setText("保存 API"))
 
     def save(self) -> None:
         # 保存前基于磁盘最新配置重取快照：另一个设置窗口（AI 设置/桌宠设置 AI 页）
@@ -847,7 +1176,6 @@ class _AiSettingsPage(QWidget):
         if self._system_notify_dirty:
             self.config.set("system_notifications_enabled", self.system_notify_check.isChecked())
         self.config.set("chat_reply_voice_enabled", self.chat_reply_voice.isChecked())
-        self.config.set("chat_host_tools_enabled", self.host_tools_enabled.isChecked())
         self.config.set("chat_memory_enabled", self.chat_memory_enabled.isChecked())
         self.config.set("chat_memory_auto_extract", self.chat_memory_auto_extract.isChecked())
         self.config.set("chat_memory_extract_interval", int(self.chat_memory_extract_interval.value()))

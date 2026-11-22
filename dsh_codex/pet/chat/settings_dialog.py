@@ -2,8 +2,9 @@ from __future__ import annotations
 import threading
 from PySide6.QtCore import Signal
 from PySide6.QtWidgets import (
-    QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFileDialog, QFormLayout, QHBoxLayout, QLabel,
-    QLineEdit, QMessageBox, QPlainTextEdit, QPushButton, QSpinBox, QVBoxLayout, QWidget,
+    QAbstractItemView, QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFileDialog, QFormLayout,
+    QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMessageBox, QPlainTextEdit, QPushButton,
+    QSpinBox, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 from .models import ChatSettings, ProviderConfig, SecretStore
 from .providers import test_connection
@@ -133,7 +134,23 @@ class ChatSettingsDialog(QDialog):
         self.system_notify_check = QCheckBox('对话完成 / 生成失败 / 需要授权时，在桌面右下角弹系统通知')
         self.system_notify_check.setChecked(bool(config.get("system_notifications_enabled", True)))
 
+        # 已添加的 API 清单：Key 仅显示后 4 位，方便辨认当前配置了哪些 API。
+        self.provider_table = QTableWidget(0, 4, self)
+        self.provider_table.setHorizontalHeaderLabels(['名称', '模型', '后端', 'API Key'])
+        self.provider_table.verticalHeader().setVisible(False)
+        self.provider_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.provider_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.provider_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.provider_table.setAlternatingRowColors(True)
+        self.provider_table.setMinimumHeight(90)
+        hh = self.provider_table.horizontalHeader()
+        hh.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        for col in (1, 2, 3):
+            hh.setSectionResizeMode(col, QHeaderView.ResizeMode.ResizeToContents)
+        self.provider_table.cellClicked.connect(self._on_provider_table_clicked)
+
         form.insertRow(0, 'API 列表', provider_row)
+        form.insertRow(1, '已添加的 API', self.provider_table)
         for label, w in [('Provider 名称', self.name), ('API 地址', self.url),
                          ('模型', self.model), ('', self.vsame), ('视觉模型', self.vmodel), ('视觉 API 地址', self.vurl), ('视觉 API Key', self.vkey),
                          ('API Key', self.key), ('', self.key_hint),
@@ -162,9 +179,50 @@ class ChatSettingsDialog(QDialog):
         self.provider_combo.currentIndexChanged.connect(self._on_provider_changed)
         self.add_provider_btn.clicked.connect(self._add_provider)
         self.delete_provider_btn.clicked.connect(self._delete_provider)
+        self.key.textChanged.connect(lambda *_: self._refresh_provider_table())
         self._update_provider_buttons()
+        self._refresh_provider_table()
 
     # ---------------------------------------------------------------- provider 列表
+    def _refresh_provider_table(self) -> None:
+        """列出所有 Provider，Key 仅显示后 4 位。"""
+        if not hasattr(self, 'provider_table'):
+            return
+        table = self.provider_table
+        active = self.settings.active_provider
+        table.setRowCount(len(self.settings.providers))
+        row_to_pid = {}
+        for row, (pid, p) in enumerate(self.settings.providers.items()):
+            row_to_pid[row] = pid
+            draft = self._provider_drafts.get(pid, {})
+            key = self.key.text().strip() if pid == active else ''
+            key = key or str(draft.get('key') or '')
+            masked = ('••••' + key[-4:]) if len(key) >= 4 else (self._key_masked(p) or '—')
+            backend = 'DSH' if getattr(p, 'backend', 'openai') == 'dsh' else 'OpenAI'
+            values = [str(p.name or pid), str(p.model or '—'), backend, masked]
+            for col, text in enumerate(values):
+                item = QTableWidgetItem(text)
+                item.setToolTip(text)
+                table.setItem(row, col, item)
+        self._provider_table_row_map = row_to_pid
+        target = next((r for r, x in row_to_pid.items() if x == active), None)
+        if target is not None:
+            table.selectRow(target)
+
+    def _on_provider_table_clicked(self, row: int, _col: int) -> None:
+        pid = getattr(self, '_provider_table_row_map', {}).get(row)
+        if pid and pid != self.provider_combo.currentData():
+            self._loading_provider = True
+            try:
+                idx = self.provider_combo.findData(pid)
+                if idx >= 0:
+                    self.provider_combo.setCurrentIndex(idx)
+            finally:
+                self._loading_provider = False
+            self._capture_current_draft()
+            self._load_provider_ui(pid)
+            self._refresh_provider_table()
+
     @staticmethod
     def _provider_label(p) -> str:
         name = str(p.name or p.provider_id)
@@ -224,6 +282,7 @@ class ChatSettingsDialog(QDialog):
         pid = self.provider_combo.currentData()
         if pid and pid in self.settings.providers:
             self._load_provider_ui(pid)
+        self._refresh_provider_table()
 
     def _new_provider_id(self) -> str:
         # 避免复用已删除的 provider_id：否则保存合并时新建项会被删除集合过滤掉。
@@ -277,6 +336,7 @@ class ChatSettingsDialog(QDialog):
         self.settings.active_provider = new_id
         self._load_provider_ui(new_id)
         self._update_provider_buttons()
+        self._refresh_provider_table()
 
     def _delete_provider(self) -> None:
         if len(self.settings.providers) <= 1:
@@ -299,6 +359,7 @@ class ChatSettingsDialog(QDialog):
             self._loading_provider = False
         self.settings.active_provider = next(iter(self.settings.providers))
         self._load_provider_ui(self.settings.active_provider)
+        self._refresh_provider_table()
 
     def _update_provider_buttons(self) -> None:
         self.delete_provider_btn.setEnabled(len(self.settings.providers) > 1)
@@ -337,11 +398,19 @@ class ChatSettingsDialog(QDialog):
             self.config.save()
 
     @staticmethod
-    def _key_status(p) -> str:
-        """当前是否已保存 API Key（提示用户留空不修改，无需每次重输）。"""
+    def _key_masked(p) -> str:
+        """返回 Key 的密文（仅后 4 位），从未设置返回空串。"""
         saved = p.api_key or SecretStore().get(p.api_key_ref)
-        if saved:
-            return '已保存 API Key（留空保持不变，修改 System Prompt 无需重输）'
+        if not saved:
+            return ''
+        return '••••' + saved[-4:] if len(saved) >= 4 else '••••'
+
+    @classmethod
+    def _key_status(cls, p) -> str:
+        """当前是否已保存 API Key，并显示后 4 位方便辨认。"""
+        masked = cls._key_masked(p)
+        if masked:
+            return f'已保存 API Key {masked}（留空保持不变，修改 System Prompt 无需重输）'
         return '尚未设置 API Key（填入后保存即生效）'
 
     def _provisional_config(self) -> ProviderConfig:

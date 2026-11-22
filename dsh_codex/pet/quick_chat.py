@@ -412,6 +412,7 @@ class QuickChatBubble(QFrame):
             roleplay_cast=str(self.config.get("roleplay_cast", "") or ""),
         )
         self._request_pet_window = self.pet_window
+        config.dsh_session_id = getattr(self.session, 'session_id', '') or ''
         self._active_request_id = self.service.send(messages, config)
 
     def _started(self, request_id: str) -> None:

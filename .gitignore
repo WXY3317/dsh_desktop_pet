@@ -56,3 +56,11 @@ build-onedir/
 dist-packs/
 dist-android/
 packaging/build_variant.py
+
+# 本地调试产物（仓库根下的临时诊断脚本与结果输出）
+*_result.txt
+*_result_remote.txt
+*.zip
+*.exe
+deepseek-harness/
+dsh_local_test/

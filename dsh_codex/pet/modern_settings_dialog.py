@@ -2007,12 +2007,15 @@ class ModernSettingsDialog(QDialog):
             appearance_rows = claim(
                 "chat_ui_style", "chat_background", "chat_background_file", "chat_background_opacity", "chat_background_fill", "chat_bg_crops", "modern_chat_card_opacity"
             )
+            # DSH 后端专属设置：claim 进来保有控件，挂载与否由 backend 可见性控制
+            dsh_rows = claim("dsh_workspace", "dsh_permission", "dsh_bin", "dsh_sdk_path")
             ai_sections = page_content(
                 [
-                    ("API 列表", claim("provider_list")),
+                    ("API 列表", claim("provider_list", "provider_table")),
                     (
                         "模型与连接",
                         claim(
+                            "backend",
                             "provider_name",
                             "api_url",
                             "model",
@@ -2021,6 +2024,7 @@ class ModernSettingsDialog(QDialog):
                             "connection_test",
                         ),
                     ),
+                    ("DSH Agent 设置", dsh_rows),
                     ("场景扮演", claim("roleplay_enabled", "roleplay_scene")),
                     (
                         "深度思考与联网",
@@ -2034,7 +2038,6 @@ class ModernSettingsDialog(QDialog):
                             "web_search_fetch_pages",
                         ),
                     ),
-                    ("本机 Agent", claim("chat_host_tools_enabled")),
                     ("系统通知", claim("system_notifications_enabled")),
                     # 回复朗读依赖语音模块（共用其音频通道）：语音未激活时不挂出
                     *([("助手回复朗读", chat_reply_voice_rows)]

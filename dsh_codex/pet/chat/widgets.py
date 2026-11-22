@@ -2362,7 +2362,6 @@ class ChatWindow(QDialog):
         # 覆盖窗口是同调用栈内的微秒级，可接受（R3 复审结论：保留）。
         self.store.save(self.session)
         config = self.settings.active_config
-        config.host_tools_enabled = bool(self.config.get("chat_host_tools_enabled", False))
         config.api_key = self.config.resolve_api_key(config)
         messages = self.prompt_builder.build_messages(
             self.settings,
@@ -2385,6 +2384,7 @@ class ChatWindow(QDialog):
         # 恒命中 → 不进忙态、按钮不变停止、桌宠不切思考态。
         request_id = uuid.uuid4().hex
         self._active_request_id = request_id
+        config.dsh_session_id = getattr(self.session, 'session_id', '') or ''
         self.service.send(messages, config, request_id=request_id)
         self._bottom()
 

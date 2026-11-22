@@ -1309,7 +1309,6 @@ class Config:
             "agent_link": _default_agent_link_data(),
             "file_interpret": _default_file_interpret_data(),
             "chat_ui_style": "modern",  # modern / classic（仅聊天窗口保留双实现）
-            "chat_host_tools_enabled": False,  # 本机 Agent：默认关闭，需用户在 AI 设置中显式开启
             "chat_follow_pet": False,  # 聊天窗口是否跟随桌宠移动
             "system_notifications_enabled": True,  # 对话完成/失败/需要授权时弹桌面系统通知
             "todo_reminder_enabled": True,  # 待办提醒总开关
@@ -1629,7 +1628,6 @@ class Config:
             "modern_chat_card_opacity",
             "chat_bg_crops",
             "chat_ui_style",
-            "chat_host_tools_enabled",
             "chat_follow_pet",
             "system_notifications_enabled",
             "todo_reminder_enabled",
@@ -2036,8 +2034,6 @@ class Config:
         # 连独立设置页都进不去。同族写法一律抄这一行。
         ui_style = str(self.data.get("chat_ui_style") or "")
         self.data["chat_ui_style"] = ui_style if ui_style in {"modern", "classic"} else "modern"
-        self.data["chat_host_tools_enabled"] = _bool_or_default(
-            self.data.get("chat_host_tools_enabled"), False)
         self.data["character_profiles"] = _clean_character_profiles(self.data.get("character_profiles"))
         self.data["chat_always_on_top"] = bool(self.data.get("chat_always_on_top", False))
         self.data["dynamic_island"] = _clean_dynamic_island_data(self.data.get("dynamic_island"))
@@ -2501,7 +2497,9 @@ class Config:
                 payload["version"] = 4
                 for retired in ("chat_api_key", "chat_enabled", "chat_system_prompt",
                                 "chat_api_url", "chat_model", "click_sound_path",
-                                "decode_broker_enabled"):
+                                "decode_broker_enabled",
+                                # 旧「本机 Agent」开关：已由 DSH Agent 取代，清掉历史档里的残留键
+                                "chat_host_tools_enabled"):
                     payload.pop(retired, None)
                 agent_link = payload.get("agent_link")
                 if isinstance(agent_link, dict):

@@ -30,6 +30,9 @@ def _safe_int(v, default, lo=None, hi=None):
 
 THINKING_MODES=('auto','enabled','disabled')
 REASONING_EFFORTS=('low','high','max')
+BACKENDS=('openai','dsh')
+DSH_PERMISSION_MODES=('read-only','workspace-write','danger-full-access')
+DSH_PROFILES=('sdk-minimal','sdk')
 WEB_SEARCH_ENGINES=('baidu','duckduckgo','bocha','tavily')
 # 需要 API Key 的搜索引擎（其余为免 Key 的网页抓取）
 WEB_SEARCH_KEYED_ENGINES=('bocha','tavily')
@@ -62,18 +65,28 @@ class ProviderConfig:
     thinking: str='auto'; reasoning_effort: str='high'
     # 运行时注入的联网搜索设置（来自 ChatSettings.web_search，不随 provider 落盘）
     web_search: Any=field(default=None, repr=False, compare=False)
-    # 运行时注入的主机工具审批回调；绝不落盘。
+    # DSH（DeepSeek Harness）后端：backend='dsh' 时由 DshProvider 接管对话，
+    # 使用 DSH 自带的工具链（bash/文件/浏览器/Computer Use）。字段留空时走各自的默认值。
+    backend: str='openai'; dsh_home: str=''; dsh_workspace: str=''; dsh_permission_mode: str='workspace-write'; dsh_bin: str=''; dsh_sdk_path: str=''; dsh_provider: str='deepseek-official'; dsh_profile: str='sdk-minimal'
+    # 运行时注入：桌宠会话 ID（映射到 DSH session）、审批回调；绝不落盘。
+    dsh_session_id: Any=field(default='', repr=False, compare=False)
+    # 运行时注入的 DSH 工具审批回调；绝不落盘（DSH 与旧工具链共用此回调）。
     host_tool_approval: Any=field(default=None, repr=False, compare=False)
-    host_tools_enabled: bool=field(default=False, repr=False, compare=False)
     @classmethod
     def from_dict(cls,pid,raw):
         c = cls(str(pid), str(raw.get('name', pid)), str(raw.get('base_url', 'https://api.deepseek.com')), str(raw.get('chat_path', '/v1/chat/completions')), str(raw.get('model', 'deepseek-v4-flash')), str(raw.get('api_key_ref', f'provider/{pid}')), str(raw.get('api_key', '')), _safe_float(raw.get('timeout', 60), 60.0, lo=1.), _safe_float(raw.get('temperature', .7), 0.7, lo=0., hi=2.), _safe_int(raw.get('max_tokens', 2048), 2048, lo=1), verify_ssl=bool(raw.get('verify_ssl', True)))
         c.vision_model=str(raw.get('vision_model','')); c.vision_same_as_chat=bool(raw.get('vision_same_as_chat',True))
         c.vision_base_url=str(raw.get('vision_base_url','')); c.vision_api_key_ref=str(raw.get('vision_api_key_ref','')); c.vision_api_key=str(raw.get('vision_api_key',''))
         c.thinking=_choice(raw.get('thinking','auto'),THINKING_MODES,'auto'); c.reasoning_effort=_choice(raw.get('reasoning_effort','high'),REASONING_EFFORTS,'high')
+        c.backend=_choice(raw.get('backend','openai'),BACKENDS,'openai')
+        c.dsh_home=str(raw.get('dsh_home','') or ''); c.dsh_workspace=str(raw.get('dsh_workspace','') or '')
+        c.dsh_permission_mode=_choice(raw.get('dsh_permission_mode','workspace-write'),DSH_PERMISSION_MODES,'workspace-write')
+        c.dsh_bin=str(raw.get('dsh_bin','') or ''); c.dsh_sdk_path=str(raw.get('dsh_sdk_path','') or '')
+        c.dsh_provider=str(raw.get('dsh_provider','deepseek-official') or 'deepseek-official')
+        c.dsh_profile=_choice(raw.get('dsh_profile','sdk-minimal'),DSH_PROFILES,'sdk-minimal')
         return c
     def to_dict(self,include_secret=True):
-        d=asdict(self); d.pop('provider_id',None); d.pop('web_search',None); d.pop('host_tool_approval',None); d.pop('host_tools_enabled',None)
+        d=asdict(self); d.pop('provider_id',None); d.pop('web_search',None); d.pop('host_tool_approval',None); d.pop('dsh_session_id',None)
         if not include_secret: d.pop('api_key',None); d.pop('vision_api_key',None)
         return d
 
@@ -215,4 +228,16 @@ class SecretStore:
             # 失败不能静默：界面会显示"已保存"，用户下次启动就发现 Key 没了
             logging.getLogger("dsh-pet-standalone").warning(
                 "保存凭据失败（%s）：%s", ref, type(exc).__name__)
+            return False
+
+    def delete(self,ref):
+        """删除已保存的凭据（删除 Provider 时一并清理，避免钥匙串里留孤儿 Key）。"""
+        if not self.available or not ref: return False
+        try:
+            self._keyring.delete_password(self.service_name,ref)
+            return True
+        except Exception as exc:
+            # 凭据本就不存在（如明文回退）时 keyring 抛 PasswordDeleteError，非致命。
+            logging.getLogger("dsh-pet-standalone").debug(
+                "删除凭据失败（%s）：%s", ref, type(exc).__name__)
             return False
