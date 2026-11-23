@@ -83,10 +83,11 @@ class _AiSettingsPage(QWidget):
             self.provider_combo.addItem(self._provider_label(provider_item), pid)
         self.provider_combo.setCurrentData(self.settings.active_provider)
 
-        # 后端类型：DSH Agent（默认）或 OpenAI 兼容 API
+        # 后端类型：DSH Agent（默认）、WorkBuddy 或 OpenAI 兼容 API
         from .models import BACKENDS, DSH_PERMISSION_MODES
         self.backend = ModernSelect(self, width=230)
         self.backend.addItem("DSH Agent", "dsh")
+        self.backend.addItem("WorkBuddy", "workbuddy")
         self.backend.addItem("OpenAI 兼容 API", "openai")
         self.backend.setCurrentData(provider.backend if provider.backend in BACKENDS else "dsh")
         self.name = _line_edit(provider.name)
@@ -104,6 +105,24 @@ class _AiSettingsPage(QWidget):
         self.dsh_bin.setPlaceholderText("可选：dsh 可执行文件路径")
         self.dsh_sdk_path = _line_edit(provider.dsh_sdk_path)
         self.dsh_sdk_path.setPlaceholderText("可选：deepseek-harness/python/sdk 目录")
+        # WorkBuddy 专属配置
+        self.workbuddy_workspace = _line_edit(provider.workbuddy_workspace)
+        self.workbuddy_workspace.setPlaceholderText("留空为用户主目录；WorkBuddy 在此目录运行")
+        self.workbuddy_permission = ModernSelect(self, width=230)
+        for mode, label in zip(DSH_PERMISSION_MODES, ("仅可查看（plan）", "工作区内修改（推荐）", "完全权限")):
+            self.workbuddy_permission.addItem(label, mode)
+        self.workbuddy_permission.setCurrentData(provider.dsh_permission_mode)
+        self.workbuddy_model = _line_edit(provider.workbuddy_model)
+        self.workbuddy_model.setPlaceholderText("留空自动（auto）；可选 glm-5.1 / kimi-k2.5 / minimax-m2.7")
+        self.workbuddy_bin = _line_edit(provider.workbuddy_bin)
+        self.workbuddy_bin.setPlaceholderText("可选：留空自动探测本机 WorkBuddy / CodeBuddy CLI")
+        self.workbuddy_login_btn = QPushButton("CLI 登录…", self)
+        self.workbuddy_login_btn.setProperty("variant", "ghost")
+        self.workbuddy_login_btn.setToolTip("打开终端启动 WorkBuddy CLI，输入 /login 完成一次性账号登录")
+        self.workbuddy_login_btn.clicked.connect(self._open_workbuddy_login)
+        self._syncing_permission = False
+        self.dsh_permission.currentIndexChanged.connect(self._sync_permission_from_dsh)
+        self.workbuddy_permission.currentIndexChanged.connect(self._sync_permission_from_workbuddy)
         self.prompt = QPlainTextEdit(self.settings.default_system_prompt)
         self.prompt.setMinimumSize(240, 80)
         self.timeout = BrowserSpinBox()
@@ -304,14 +323,14 @@ class _AiSettingsPage(QWidget):
         root.addWidget(SettingsSection("模型与连接", [
             SettingRow(
                 "backend", "对话后端",
-                "OpenAI 兼容 API 直接调用模型；DSH Agent 使用本机 DeepSeek Harness 的工具链，"
-                "可以让 AI 读写文件、执行命令、操作浏览器和电脑。",
+                "DSH Agent 使用本机 DeepSeek Harness 工具链；WorkBuddy 接入本机 WorkBuddy / CodeBuddy CLI（含其技能与 MCP）；"
+                "OpenAI 兼容 API 直接调用远端模型接口。",
                 self.backend,
             ),
             SettingRow("provider_name", "Provider 名称", "用于区分当前使用的模型服务。", self.name),
-            SettingRow("api_url", "API 地址", "OpenAI Chat Completions 兼容服务地址；DSH 模式下可留默认。", self.url),
-            SettingRow("model", "模型", "发送请求时使用的模型标识。", self.model),
-            SettingRow("api_key", "API Key", "凭据优先保存到系统钥匙串；DSH 模式下为 DSH 侧模型密钥。", self.key),
+            SettingRow("api_url", "API 地址", "OpenAI Chat Completions 兼容服务地址；DSH / WorkBuddy 模式下可留默认。", self.url),
+            SettingRow("model", "模型", "DSH 与 OpenAI 模式使用的模型标识（WorkBuddy 模型请在下方 WorkBuddy 设置填写）。", self.model),
+            SettingRow("api_key", "API Key", "凭据优先保存到系统钥匙串；WorkBuddy 已 CLI 登录时可留空。", self.key),
             SettingRow("system_prompt", "System Prompt", "定义桌宠对话时的身份、语气和行为。", self.prompt, stacked=True),
             SettingRow(
                 "connection_test", "连接测试",
@@ -326,6 +345,14 @@ class _AiSettingsPage(QWidget):
             SettingRow("dsh_sdk_path", "DSH SDK 目录", "可选：deepseek-harness/python/sdk 源码目录（未 pip 安装 SDK 时填写）。", self.dsh_sdk_path),
         ]
         root.addWidget(SettingsSection("DSH Agent 设置", self._dsh_rows, self))
+        self._workbuddy_rows = [
+            SettingRow("workbuddy_workspace", "工作目录", "WorkBuddy 执行任务时的根目录；留空默认为用户主目录。", self.workbuddy_workspace),
+            SettingRow("workbuddy_permission", "权限档位", "对应 WorkBuddy 的 plan / acceptEdits / bypassPermissions，聊天窗口左下角也能随时切换。", self.workbuddy_permission),
+            SettingRow("workbuddy_model", "WorkBuddy 模型", "留空由 WorkBuddy 自动选择（auto）；可填 glm-5.1、kimi-k2.5、minimax-m2.7、deepseek-v3-2-volc 等。", self.workbuddy_model),
+            SettingRow("workbuddy_bin", "WorkBuddy CLI 路径", "可选：自动探测本机 WorkBuddy 客户端内置 CLI 或 PATH 中的 codebuddy / workbuddy。", self.workbuddy_bin),
+            SettingRow("workbuddy_login", "账号登录", "首次使用 WorkBuddy CLI 需先登录一次：点击打开终端并输入 /login 完成授权。", self.workbuddy_login_btn),
+        ]
+        root.addWidget(SettingsSection("WorkBuddy 设置", self._workbuddy_rows, self))
         self.backend.currentIndexChanged.connect(self._update_backend_visibility)
         self._update_backend_visibility()
         root.addWidget(SettingsSection("场景扮演", [
@@ -535,18 +562,56 @@ class _AiSettingsPage(QWidget):
         self._background_style = str(self.chat_ui_style.currentData() or "modern")
         self._populate_background_options(self._background_style)
 
-    def _update_backend_visibility(self, *_args) -> None:
-        is_dsh = self.backend.currentData() == "dsh"
-        for row in self._dsh_rows:
-            row.setVisible(is_dsh)
-        card = self._dsh_rows[0].parentWidget() if self._dsh_rows else None
+    def _sync_permission_from_dsh(self, *_args) -> None:
+        if self._syncing_permission:
+            return
+        self._syncing_permission = True
+        try:
+            self.workbuddy_permission.setCurrentData(self.dsh_permission.currentData())
+        finally:
+            self._syncing_permission = False
+
+    def _sync_permission_from_workbuddy(self, *_args) -> None:
+        if self._syncing_permission:
+            return
+        self._syncing_permission = True
+        try:
+            self.dsh_permission.setCurrentData(self.workbuddy_permission.currentData())
+        finally:
+            self._syncing_permission = False
+
+    def _open_workbuddy_login(self) -> None:
+        try:
+            from .workbuddy_provider import launch_workbuddy_login_terminal
+            launch_workbuddy_login_terminal(self.workbuddy_bin.text().strip())
+            self.test_result.setText("已打开终端，请在终端里输入 /login 完成 WorkBuddy 账号授权，然后点击「测试连接」。")
+            self.test_result.setStyleSheet("")
+        except Exception as exc:
+            QMessageBox.warning(self, "无法打开 WorkBuddy 登录终端", str(exc))
+
+    @staticmethod
+    def _set_rows_group_visible(rows: list, visible: bool) -> None:
+        for row in rows:
+            row.setVisible(visible)
+        card = rows[0].parentWidget() if rows else None
         if isinstance(card, SettingsCard):
             card.refresh_separators()
-        # DSH 由 Agent 决定工具与联网，这些 OpenAI 侧的开关在 DSH 下不生效。
-        self.test_result.setText(
-            "DSH 模式：连接测试将启动本机 DSH 运行时，请确认已安装 SDK 与运行时。"
-            if is_dsh else "验证当前 Provider、API 地址和凭据是否可用。"
-        )
+            section = card.parentWidget()
+            if isinstance(section, SettingsSection):
+                section.setVisible(visible)
+
+    def _update_backend_visibility(self, *_args) -> None:
+        backend = str(self.backend.currentData() or "dsh")
+        is_dsh = backend == "dsh"
+        is_wb = backend == "workbuddy"
+        self._set_rows_group_visible(self._dsh_rows, is_dsh)
+        self._set_rows_group_visible(self._workbuddy_rows, is_wb)
+        if is_dsh:
+            self.test_result.setText("DSH 模式：连接测试将启动本机 DSH 运行时，请确认已安装 SDK 与运行时。")
+        elif is_wb:
+            self.test_result.setText("WorkBuddy 模式：连接测试将检测本机 WorkBuddy CLI 及账号登录状态。")
+        else:
+            self.test_result.setText("验证当前 Provider、API 地址和凭据是否可用。")
 
     def _update_thinking_web_visibility(self, *_args) -> None:
         self._reasoning_effort_row.setVisible(self.thinking_mode.currentData() == "enabled")
@@ -682,10 +747,16 @@ class _AiSettingsPage(QWidget):
             if not key:
                 key = store.get(getattr(p, 'api_key_ref', '')) or str(getattr(p, 'api_key', '') or '')
             masked = ('••••' + key[-4:]) if len(key) >= 4 else ('••••' if key else '—')
-            backend = 'DSH' if getattr(p, 'backend', 'openai') == 'dsh' else 'OpenAI'
+            backend_id = getattr(p, 'backend', 'openai')
+            backend = {'dsh': 'DSH', 'workbuddy': 'WorkBuddy'}.get(backend_id, 'OpenAI')
+            display_model = (
+                (str(getattr(p, 'workbuddy_model', '') or '').strip() or 'auto')
+                if backend_id == 'workbuddy'
+                else str(p.model or '—')
+            )
             values = [
                 str(p.name or pid),
-                str(p.model or '—'),
+                display_model,
                 backend,
                 masked,
                 '● 使用中' if is_active else '',
@@ -835,6 +906,9 @@ class _AiSettingsPage(QWidget):
             "dsh_permission_mode": str(self.dsh_permission.currentData() or "workspace-write"),
             "dsh_bin": self.dsh_bin.text().strip(),
             "dsh_sdk_path": self.dsh_sdk_path.text().strip(),
+            "workbuddy_workspace": self.workbuddy_workspace.text().strip(),
+            "workbuddy_model": self.workbuddy_model.text().strip(),
+            "workbuddy_bin": self.workbuddy_bin.text().strip(),
         }
 
     def _load_provider_ui(self, provider_id: str) -> None:
@@ -860,8 +934,12 @@ class _AiSettingsPage(QWidget):
         self.reasoning_effort.setCurrentData(draft.get("reasoning_effort", p.reasoning_effort))
         self.dsh_workspace.setText(draft.get("dsh_workspace", p.dsh_workspace))
         self.dsh_permission.setCurrentData(draft.get("dsh_permission_mode", p.dsh_permission_mode))
+        self.workbuddy_permission.setCurrentData(draft.get("dsh_permission_mode", p.dsh_permission_mode))
         self.dsh_bin.setText(draft.get("dsh_bin", p.dsh_bin))
         self.dsh_sdk_path.setText(draft.get("dsh_sdk_path", p.dsh_sdk_path))
+        self.workbuddy_workspace.setText(draft.get("workbuddy_workspace", p.workbuddy_workspace))
+        self.workbuddy_model.setText(draft.get("workbuddy_model", p.workbuddy_model))
+        self.workbuddy_bin.setText(draft.get("workbuddy_bin", p.workbuddy_bin))
         self._update_backend_visibility()
         self._update_thinking_web_visibility()
         self._update_provider_buttons()
@@ -909,6 +987,9 @@ class _AiSettingsPage(QWidget):
             dsh_permission_mode=base.dsh_permission_mode,
             dsh_bin=base.dsh_bin,
             dsh_sdk_path=base.dsh_sdk_path,
+            workbuddy_workspace=base.workbuddy_workspace,
+            workbuddy_model=base.workbuddy_model,
+            workbuddy_bin=base.workbuddy_bin,
         )
         self.settings.providers[new_id] = new
         self._provider_drafts[new_id] = {
@@ -931,6 +1012,9 @@ class _AiSettingsPage(QWidget):
             "dsh_permission_mode": new.dsh_permission_mode,
             "dsh_bin": new.dsh_bin,
             "dsh_sdk_path": new.dsh_sdk_path,
+            "workbuddy_workspace": new.workbuddy_workspace,
+            "workbuddy_model": new.workbuddy_model,
+            "workbuddy_bin": new.workbuddy_bin,
         }
         self._loading_provider = True
         try:
@@ -974,6 +1058,9 @@ class _AiSettingsPage(QWidget):
         p.dsh_permission_mode = str(draft.get("dsh_permission_mode", p.dsh_permission_mode) or "workspace-write")
         p.dsh_bin = str(draft.get("dsh_bin", p.dsh_bin) or "")
         p.dsh_sdk_path = str(draft.get("dsh_sdk_path", p.dsh_sdk_path) or "")
+        p.workbuddy_workspace = str(draft.get("workbuddy_workspace", p.workbuddy_workspace) or "")
+        p.workbuddy_model = str(draft.get("workbuddy_model", p.workbuddy_model) or "")
+        p.workbuddy_bin = str(draft.get("workbuddy_bin", p.workbuddy_bin) or "")
         key = str(draft.get("key") or "")
         if key:
             p.api_key_ref = p.api_key_ref or f"provider/{provider_id}"
@@ -1026,6 +1113,9 @@ class _AiSettingsPage(QWidget):
             dsh_permission_mode=str(self.dsh_permission.currentData() or "workspace-write"),
             dsh_bin=self.dsh_bin.text().strip(),
             dsh_sdk_path=self.dsh_sdk_path.text().strip(),
+            workbuddy_workspace=self.workbuddy_workspace.text().strip(),
+            workbuddy_model=self.workbuddy_model.text().strip(),
+            workbuddy_bin=self.workbuddy_bin.text().strip(),
         )
 
     def _run_test(self) -> None:
@@ -1043,9 +1133,13 @@ class _AiSettingsPage(QWidget):
         self._test_thread.start()
 
     def _run_test_worker(self, provider) -> None:
-        if getattr(provider, 'backend', 'dsh') == 'dsh':
+        backend = getattr(provider, 'backend', 'dsh')
+        if backend == 'dsh':
             from .providers import test_connection_dsh
             result = test_connection_dsh(provider, timeout=30.0)
+        elif backend == 'workbuddy':
+            from .providers import test_connection_workbuddy
+            result = test_connection_workbuddy(provider, timeout=20.0)
         else:
             result = self._test_connection(provider, timeout=10.0)
         # 对话框可能在测试在飞时被关闭销毁（WA_DeleteOnClose）：直接

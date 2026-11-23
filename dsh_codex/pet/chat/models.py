@@ -30,7 +30,7 @@ def _safe_int(v, default, lo=None, hi=None):
 
 THINKING_MODES=('auto','enabled','disabled')
 REASONING_EFFORTS=('low','high','max')
-BACKENDS=('dsh','openai')
+BACKENDS=('dsh','workbuddy','openai')
 DSH_PERMISSION_MODES=('read-only','workspace-write','danger-full-access')
 DSH_PROFILES=('sdk-minimal','sdk')
 WEB_SEARCH_ENGINES=('baidu','duckduckgo','bocha','tavily')
@@ -65,9 +65,10 @@ class ProviderConfig:
     thinking: str='auto'; reasoning_effort: str='high'
     # 运行时注入的联网搜索设置（来自 ChatSettings.web_search，不随 provider 落盘）
     web_search: Any=field(default=None, repr=False, compare=False)
-    # DSH（DeepSeek Harness）后端：默认 backend='dsh'，由 DshProvider 接管对话，
-    # 使用 DSH 自带的工具链（bash/文件/浏览器/Computer Use）。字段留空时走各自的默认值。
+    # DSH（DeepSeek Harness）/ WorkBuddy 后端：默认 backend='dsh'，也可切到 'workbuddy' 或 'openai'。
     backend: str='dsh'; dsh_home: str=''; dsh_workspace: str=''; dsh_permission_mode: str='workspace-write'; dsh_bin: str=''; dsh_sdk_path: str=''; dsh_provider: str='deepseek-official'; dsh_profile: str='sdk-minimal'
+    # WorkBuddy 专属配置（与 DSH 共用 dsh_permission_mode 权限档位，切后端不覆盖 DeepSeek 模型/地址）
+    workbuddy_bin: str=''; workbuddy_workspace: str=''; workbuddy_model: str=''
     # 运行时注入：桌宠会话 ID（映射到 DSH session）、审批回调；绝不落盘。
     dsh_session_id: Any=field(default='', repr=False, compare=False)
     # 运行时注入的 DSH 工具审批回调；绝不落盘（DSH 与旧工具链共用此回调）。
@@ -84,6 +85,9 @@ class ProviderConfig:
         c.dsh_bin=str(raw.get('dsh_bin','') or ''); c.dsh_sdk_path=str(raw.get('dsh_sdk_path','') or '')
         c.dsh_provider=str(raw.get('dsh_provider','deepseek-official') or 'deepseek-official')
         c.dsh_profile=_choice(raw.get('dsh_profile','sdk-minimal'),DSH_PROFILES,'sdk-minimal')
+        c.workbuddy_bin=str(raw.get('workbuddy_bin','') or '')
+        c.workbuddy_workspace=str(raw.get('workbuddy_workspace','') or '')
+        c.workbuddy_model=str(raw.get('workbuddy_model','') or '')
         return c
     def to_dict(self,include_secret=True):
         d=asdict(self); d.pop('provider_id',None); d.pop('web_search',None); d.pop('host_tool_approval',None); d.pop('dsh_session_id',None)

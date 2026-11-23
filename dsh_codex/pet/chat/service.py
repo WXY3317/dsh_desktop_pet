@@ -6,6 +6,7 @@ from PySide6.QtWidgets import QApplication
 from .models import ProviderConfig
 from .providers import OpenAICompatibleProvider, StreamEvent
 from .dsh_provider import DshProvider
+from .workbuddy_provider import WorkBuddyProvider
 
 log = logging.getLogger(__name__)
 class _Worker(QThread):
@@ -66,7 +67,7 @@ class ChatService(QObject):
 
     def __init__(self,provider=None,parent=None):
         super().__init__(parent); self.provider=provider or OpenAICompatibleProvider(); self._request_id=None; self._cancel=None; self._worker=None; self._workers=set()
-        self._dsh_provider=None; self._detached=False
+        self._dsh_provider=None; self._workbuddy_provider=None; self._detached=False
         # 档 B 记忆提炼（pet/chat/memory_extract）：前端在构造后挂 hook
         # （(user_text, reply_text, provider, provider_config) -> None），
         # finished 路径在发完信号后同步调一次——hook 内部只做护栏检查并起后台线程。
@@ -82,6 +83,11 @@ class ChatService(QObject):
                 self._dsh_provider.shutdown()
             except Exception:
                 log.exception('Failed to shut down DSH provider')
+        if self._workbuddy_provider is not None:
+            try:
+                self._workbuddy_provider.shutdown()
+            except Exception:
+                log.exception('Failed to shut down WorkBuddy provider')
         # QThread 并非 daemon 线程，若在运行中被 Python GC 丢弃会触发 'QThread: Destroyed while running' 崩溃。
         # 因此取消并有界等待后，超时未退出的 worker 仍保留在 self._workers 集合中（不强行 clear/置空），
         # 等其 run() 结束后由 finished 信号自行 discard 回收引用。
@@ -119,10 +125,16 @@ class ChatService(QObject):
         self.stop()
     def send(self,messages:list[dict[str,Any]],config:ProviderConfig,request_id=None):
         self.stop(); rid=request_id or uuid.uuid4().hex; cancel=threading.Event(); config.host_tool_approval=lambda title,detail:self._request_host_approval(title,detail,cancel)
-        use_dsh=getattr(config,'backend','dsh')=='dsh'
-        if use_dsh and self._dsh_provider is None: self._dsh_provider=DshProvider()
-        provider=self._dsh_provider if use_dsh else self.provider
-        if not use_dsh: config.dsh_session_id=''
+        backend=getattr(config,'backend','dsh')
+        if backend=='dsh':
+            if self._dsh_provider is None: self._dsh_provider=DshProvider()
+            provider=self._dsh_provider
+        elif backend=='workbuddy':
+            if self._workbuddy_provider is None: self._workbuddy_provider=WorkBuddyProvider()
+            provider=self._workbuddy_provider
+        else:
+            provider=self.provider
+            config.dsh_session_id=''
         worker=_Worker(provider,messages,config,cancel); self._request_id=rid; self._cancel=cancel; self._worker=worker
         # 档 B 提炼上下文：本轮最后一条纯文本用户消息（图片等多模态形态不提炼）
         self._extract_user_text=None; self._extract_config=config

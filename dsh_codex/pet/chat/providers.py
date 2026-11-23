@@ -104,6 +104,15 @@ def test_connection_dsh(config, timeout: float = 30.0):
         return False, f'DSH 连接失败：{exc}'
 
 
+def test_connection_workbuddy(config, timeout: float = 20.0):
+    """检查本机 WorkBuddy CLI 是否可用及登录态是否就绪。返回 (ok, message)。"""
+    try:
+        from .workbuddy_provider import probe_workbuddy
+        return probe_workbuddy(config, timeout=timeout)
+    except Exception as exc:
+        return False, f'WorkBuddy 连接失败：{exc}'
+
+
 def normalize_chat_endpoint(base_url,chat_path='/v1/chat/completions'):
     base=str(base_url or '').strip().rstrip('/'); path=str(chat_path or '/v1/chat/completions').strip(); path=path if path.startswith('/') else '/'+path
     if base.endswith('/chat/completions'): return base

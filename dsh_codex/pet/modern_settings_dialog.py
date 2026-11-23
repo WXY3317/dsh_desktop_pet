@@ -2002,8 +2002,15 @@ class ModernSettingsDialog(QDialog):
             appearance_rows = claim(
                 "chat_ui_style", "chat_background", "chat_background_file", "chat_background_opacity", "chat_background_fill", "chat_bg_crops", "modern_chat_card_opacity"
             )
-            # DSH 后端专属设置：claim 进来保有控件，挂载与否由 backend 可见性控制
+            # DSH / WorkBuddy 后端专属设置：claim 进来保有控件，挂载与否由 backend 可见性控制
             dsh_rows = claim("dsh_workspace", "dsh_permission", "dsh_bin", "dsh_sdk_path")
+            workbuddy_rows = claim(
+                "workbuddy_workspace",
+                "workbuddy_permission",
+                "workbuddy_model",
+                "workbuddy_bin",
+                "workbuddy_login",
+            )
             ai_sections = page_content(
                 [
                     ("API 列表", claim("provider_list", "provider_table")),
@@ -2020,6 +2027,7 @@ class ModernSettingsDialog(QDialog):
                         ),
                     ),
                     ("DSH Agent 设置", dsh_rows),
+                    ("WorkBuddy 设置", workbuddy_rows),
                     ("场景扮演", claim("roleplay_enabled", "roleplay_scene")),
                     (
                         "深度思考与联网",
@@ -2060,6 +2068,9 @@ class ModernSettingsDialog(QDialog):
                 ]
             )
             ai_sections.setObjectName("settingsDomain_ai")
+            # Rows were reparented into page_content's SettingsCard/SettingsSection;
+            # re-apply backend visibility so the inactive backend section hides cleanly.
+            self.ai_page._update_backend_visibility()
             # Keep the control owner alive for save/dependency behavior, but
             # visible rows now belong directly to the shared domain layout.
             self.ai_page.setParent(self)
