@@ -1,4 +1,4 @@
-# ============================================================
+﻿# ============================================================
 # dsh_codex 桌宠 onedir 打包脚本（含 DSH Agent 后端）
 # 用法（项目根目录）：
 #   powershell -ExecutionPolicy Bypass -File .\build_exe.ps1
@@ -17,7 +17,7 @@ $py = 'python'
 & $py -m pip show pyinstaller deepseek-harness-sdk 2>$null | Out-Null
 if ($LASTEXITCODE -ne 0) {
     Write-Host "Installing PyInstaller and DSH SDK ..." -ForegroundColor Yellow
-    & $py -m pip install pyinstaller deepseek-harness-sdk
+    & $py -m pip install pyinstaller "deepseek-harness-sdk>=0.2.0rc1"
     if ($LASTEXITCODE -ne 0) { throw "pip install failed" }
 }
 

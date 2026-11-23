@@ -50,8 +50,8 @@ Write-Host "`n[3/4] Installing Python dependencies (5-10 min first time) ..." -F
 & $venvPython -m pip install -r requirements.txt
 if ($LASTEXITCODE -ne 0) { Write-Host "  Dependency install failed" -ForegroundColor Red; exit 1 }
 
-Write-Host "  Installing DeepSeek Harness SDK (with bundled runtime) ..." -ForegroundColor Yellow
-& $venvPython -m pip install deepseek-harness-sdk
+Write-Host "  Ensuring DeepSeek Harness SDK (with bundled runtime) ..." -ForegroundColor Yellow
+& $venvPython -m pip install "deepseek-harness-sdk>=0.2.0rc1"
 if ($LASTEXITCODE -ne 0) {
     Write-Host "  SDK install failed. You can set SDK source dir in pet settings later." -ForegroundColor Yellow
 } else {

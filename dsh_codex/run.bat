@@ -14,12 +14,17 @@ set "HASHFILE=%~dp0.venv\.deps-hash"
 if not exist "%PY%" (
   echo First launch: creating .venv ...
   where python >nul 2>nul
-  if errorlevel 1 (
-    echo Python was not found on PATH.
-    pause
-    exit /b 1
+  if not errorlevel 1 (
+    python -m venv .venv
+  ) else (
+    where py >nul 2>nul
+    if errorlevel 1 (
+      echo Python 3.10+ was not found on PATH.
+      pause
+      exit /b 1
+    )
+    py -3 -m venv .venv
   )
-  python -m venv .venv
   if errorlevel 1 (
     echo Failed to create .venv
     pause
@@ -33,11 +38,12 @@ set "OLD_HASH="
 if exist "%HASHFILE%" set /p OLD_HASH=<"%HASHFILE%"
 
 if not exist "%STAMP%" goto install_deps
+if not exist "%~dp0.venv\Lib\site-packages\deepseek_harness" goto install_deps
 if not defined REQ_HASH goto deps_ready
 if /I "%REQ_HASH%"=="%OLD_HASH%" goto deps_ready
 
 :install_deps
-  echo Installing desktop-pet dependencies. This can take several minutes...
+  echo Installing desktop-pet and DSH Agent dependencies. This can take several minutes...
   "%PY%" -m pip install -r "%REQ%"
   if errorlevel 1 (
     echo Failed to install requirements

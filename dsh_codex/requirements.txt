@@ -92,13 +92,12 @@ numpy>=1.26
 omegaconf>=2.3
 opencv-python-headless>=4.5.1.48
 
-# —— 可选：DSH Agent 对话后端 ——
-# 在 AI 设置里把某个 Provider 的「对话后端」切到 DSH Agent 时才需要。
-# 未安装不影响其它功能；缺依赖时 DshProvider 会给出明确提示。
-# 安装方式见 deepseek-harness 仓库的 docs/user/guide/python-sdk.md：
-#   python -m pip install deepseek-harness-sdk
-# 也可以不 pip 安装，在设置里填 DSH SDK 源码目录（deepseek-harness/python/sdk）。
-# deepseek-harness-sdk>=0.1  # 按需取消注释；官方 dev 版可能只在仓库内提供
+# —— DSH Agent 对话后端（随 run.bat 默认安装，开箱可用）——
+# deepseek-harness-sdk 会自动拉取对应平台的 deepseek-harness-runtime-bin
+# （内置原生 dsh 可执行运行时，无需额外安装 Node.js）。
+# 使用 >=0.2.0rc1（PEP 440 预发布下界）以便在 PyPI 仅发 rc 版时自动命中最新 rc，
+# 正式版发布后亦会自动升级，且不影响其他依赖仅取稳定版。
+deepseek-harness-sdk>=0.2.0rc1
 
 # —— 开发依赖（测试 + 静态检查）——
 # pytest：测试套件入口（README「测试与验证」与本仓库 CI 都依赖它）。
