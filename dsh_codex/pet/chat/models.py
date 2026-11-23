@@ -30,7 +30,7 @@ def _safe_int(v, default, lo=None, hi=None):
 
 THINKING_MODES=('auto','enabled','disabled')
 REASONING_EFFORTS=('low','high','max')
-BACKENDS=('openai','dsh')
+BACKENDS=('dsh','openai')
 DSH_PERMISSION_MODES=('read-only','workspace-write','danger-full-access')
 DSH_PROFILES=('sdk-minimal','sdk')
 WEB_SEARCH_ENGINES=('baidu','duckduckgo','bocha','tavily')
@@ -65,9 +65,9 @@ class ProviderConfig:
     thinking: str='auto'; reasoning_effort: str='high'
     # 运行时注入的联网搜索设置（来自 ChatSettings.web_search，不随 provider 落盘）
     web_search: Any=field(default=None, repr=False, compare=False)
-    # DSH（DeepSeek Harness）后端：backend='dsh' 时由 DshProvider 接管对话，
+    # DSH（DeepSeek Harness）后端：默认 backend='dsh'，由 DshProvider 接管对话，
     # 使用 DSH 自带的工具链（bash/文件/浏览器/Computer Use）。字段留空时走各自的默认值。
-    backend: str='openai'; dsh_home: str=''; dsh_workspace: str=''; dsh_permission_mode: str='workspace-write'; dsh_bin: str=''; dsh_sdk_path: str=''; dsh_provider: str='deepseek-official'; dsh_profile: str='sdk-minimal'
+    backend: str='dsh'; dsh_home: str=''; dsh_workspace: str=''; dsh_permission_mode: str='workspace-write'; dsh_bin: str=''; dsh_sdk_path: str=''; dsh_provider: str='deepseek-official'; dsh_profile: str='sdk-minimal'
     # 运行时注入：桌宠会话 ID（映射到 DSH session）、审批回调；绝不落盘。
     dsh_session_id: Any=field(default='', repr=False, compare=False)
     # 运行时注入的 DSH 工具审批回调；绝不落盘（DSH 与旧工具链共用此回调）。
@@ -78,7 +78,7 @@ class ProviderConfig:
         c.vision_model=str(raw.get('vision_model','')); c.vision_same_as_chat=bool(raw.get('vision_same_as_chat',True))
         c.vision_base_url=str(raw.get('vision_base_url','')); c.vision_api_key_ref=str(raw.get('vision_api_key_ref','')); c.vision_api_key=str(raw.get('vision_api_key',''))
         c.thinking=_choice(raw.get('thinking','auto'),THINKING_MODES,'auto'); c.reasoning_effort=_choice(raw.get('reasoning_effort','high'),REASONING_EFFORTS,'high')
-        c.backend=_choice(raw.get('backend','openai'),BACKENDS,'openai')
+        c.backend=_choice(raw.get('backend','dsh'),BACKENDS,'dsh')
         c.dsh_home=str(raw.get('dsh_home','') or ''); c.dsh_workspace=str(raw.get('dsh_workspace','') or '')
         c.dsh_permission_mode=_choice(raw.get('dsh_permission_mode','workspace-write'),DSH_PERMISSION_MODES,'workspace-write')
         c.dsh_bin=str(raw.get('dsh_bin','') or ''); c.dsh_sdk_path=str(raw.get('dsh_sdk_path','') or '')
