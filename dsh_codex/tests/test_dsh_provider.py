@@ -229,3 +229,49 @@ def test_dsh_provider_recovers_from_session_conflict(monkeypatch):
     assert list(provider.stream([{'role': 'user', 'content': 'hi'}], cfg, threading.Event())) == ['recovered']
     assert len(seen_ids) == 1 and seen_ids[0].startswith('pet-abc-')
     provider.shutdown()
+
+
+def test_dsh_provider_passes_multimodal_images(monkeypatch):
+    from pet.chat import dsh_provider
+
+    captured: list[object] = []
+
+    class ImageHarness:
+        def __init__(self, **kwargs):
+            self.client = MagicMock()
+            self.client.next_request.side_effect = RuntimeError('no requests')
+
+        def start(self):
+            pass
+
+        def resume_session(self, sid):
+            raise RuntimeError('not found')
+
+        def start_session(self, sid):
+            def run(inp, on_notification=None):
+                captured.append(inp)
+                return types.SimpleNamespace(final_response='看到了图片')
+            return types.SimpleNamespace(run=run)
+
+        def close(self):
+            pass
+
+    sdk = types.ModuleType('deepseek_harness')
+    sdk.DeepSeekHarness = ImageHarness
+    monkeypatch.setattr(dsh_provider, '_load_sdk', lambda path='': sdk)
+
+    provider = dsh_provider.DshProvider()
+    cfg = ProviderConfig.from_dict('dsh-1', {'backend': 'dsh'})
+    cfg.dsh_session_id = 'img-1'
+    msg = {
+        'role': 'user',
+        'content': [
+            {'type': 'text', 'text': '这是什么'},
+            {'type': 'image_url', 'image_url': {'url': 'data:image/png;base64,AAAA'}},
+        ],
+    }
+    assert list(provider.stream([msg], cfg, threading.Event())) == ['看到了图片']
+    assert isinstance(captured[0], list)
+    assert captured[0][0] == {'type': 'text', 'text': '这是什么'}
+    assert captured[0][1] == {'type': 'image', 'data': 'AAAA', 'mimeType': 'image/png'}
+    provider.shutdown()

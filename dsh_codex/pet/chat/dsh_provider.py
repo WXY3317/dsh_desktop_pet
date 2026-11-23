@@ -68,6 +68,40 @@ def _last_user_text(messages: list[dict[str, Any]]) -> str:
     return ''
 
 
+def _last_user_images(messages: list[dict[str, Any]]) -> list[dict[str, str]]:
+    """提取最后一条用户消息里的图片块，转成 DSH SDK contentBlocks 格式。"""
+    for message in reversed(messages):
+        if not isinstance(message, dict) or message.get('role') != 'user':
+            continue
+        content = message.get('content')
+        if not isinstance(content, list):
+            return []
+        images: list[dict[str, str]] = []
+        for block in content:
+            if not isinstance(block, dict):
+                continue
+            btype = block.get('type')
+            if btype == 'image' and block.get('data'):
+                images.append({
+                    'type': 'image',
+                    'data': str(block['data']),
+                    'mimeType': str(block.get('mimeType') or 'image/png'),
+                })
+                continue
+            if btype != 'image_url':
+                continue
+            img = block.get('image_url')
+            url = str(img.get('url') if isinstance(img, dict) else (img or '')).strip()
+            if not url.startswith('data:') or ';base64,' not in url:
+                continue
+            header, encoded = url.split(';base64,', 1)
+            mime = header[5:].strip() or 'image/png'
+            if encoded:
+                images.append({'type': 'image', 'data': encoded, 'mimeType': mime})
+        return images
+    return []
+
+
 def _first_system_text(messages: list[dict[str, Any]]) -> str:
     for message in messages:
         if isinstance(message, dict) and message.get('role') == 'system':
@@ -259,7 +293,8 @@ class DshProvider:
     ) -> Iterator[str | StreamEvent]:
         sdk = self._sdk_for(config)
         prompt = _last_user_text(messages)
-        if not prompt:
+        images = _last_user_images(messages)
+        if not prompt and not images:
             raise ProviderError('DSH 后端需要一条非空的用户消息。')
 
         harness, key = self._harness_for(config, sdk)
@@ -272,7 +307,8 @@ class DshProvider:
         # 作为指令前缀随本轮 prompt 一起送，避免为了注入人设而多跑一次模型请求。
         system_prompt = _first_system_text(messages)
         if system_prompt:
-            prompt = f'{system_prompt}\n\n---\n\n用户消息：{prompt}'
+            prompt = f'{system_prompt}\n\n---\n\n用户消息：{prompt or "请查看图片。"}'
+        run_input: Any = [{'type': 'text', 'text': prompt}, *images] if images else prompt
         events: queue.Queue = queue.Queue()
         result: dict[str, Any] = {}
 
@@ -336,7 +372,7 @@ class DshProvider:
                     active_id = self._session_aliases.get(session_id, session_id)
                 session, active_id = _open_session(active_id)
                 try:
-                    result['value'] = session.run(prompt, on_notification=on_notification)
+                    result['value'] = session.run(run_input, on_notification=on_notification)
                 except Exception as exc:
                     if not _is_session_conflict(exc):
                         raise
@@ -346,7 +382,7 @@ class DshProvider:
                         self._session_aliases[session_id] = fresh_id
                         self._loaded_sessions.setdefault(key, set()).add(fresh_id)
                     session = harness.start_session(fresh_id)
-                    result['value'] = session.run(prompt, on_notification=on_notification)
+                    result['value'] = session.run(run_input, on_notification=on_notification)
             except BaseException as exc:  # 取消时 SDK 可能抛 SystemExit 等
                 result['error'] = exc
             finally:

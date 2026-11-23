@@ -812,6 +812,94 @@ class AttachmentTextEdit(QPlainTextEdit):
         super().dropEvent(event)
 
 
+class _ImagePreviewDialog(QDialog):
+    """附件大图预览窗：支持自适应缩放、滚轮放大缩小、双击还原与 Esc 关闭。"""
+
+    def __init__(self, path: Path, parent=None):
+        super().__init__(parent)
+        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
+        self.setWindowTitle(f"图片预览 - {path.name}")
+        self.setWindowIcon(load_application_icon())
+        self.setMinimumSize(420, 320)
+        self.setStyleSheet("QDialog { background: #14171d; }")
+
+        reader = QImageReader(str(path))
+        reader.setAutoTransform(True)
+        img = reader.read()
+        self._pixmap = QPixmap.fromImage(img) if not img.isNull() else QPixmap()
+        self._zoom = 1.0
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(10, 10, 10, 10)
+        layout.setSpacing(6)
+
+        self._scroll = QScrollArea(self)
+        self._scroll.setWidgetResizable(True)
+        self._scroll.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self._scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+
+        self._image_label = QLabel(self._scroll)
+        self._image_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._image_label.setStyleSheet("QLabel { background: transparent; color: #d0d5dd; }")
+        self._scroll.setWidget(self._image_label)
+        layout.addWidget(self._scroll, 1)
+
+        self._hint = QLabel("滚轮缩放 · 双击还原 · Esc 关闭", self)
+        self._hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._hint.setStyleSheet("QLabel { color: #98a2b3; font-size: 11px; background: transparent; }")
+        layout.addWidget(self._hint)
+
+        screen = QGuiApplication.primaryScreen()
+        avail = screen.availableGeometry() if screen is not None else QRect(0, 0, 1280, 800)
+        max_w = int(avail.width() * 0.82)
+        max_h = int(avail.height() * 0.82)
+        if not self._pixmap.isNull():
+            target = self._pixmap.size().scaled(max_w - 40, max_h - 60, Qt.AspectRatioMode.KeepAspectRatio)
+            fit_w = max(480, min(max_w, target.width() + 36))
+            fit_h = max(360, min(max_h, target.height() + 56))
+            self.resize(fit_w, fit_h)
+            if self._pixmap.width() > 0:
+                self._zoom = min(1.0, target.width() / float(self._pixmap.width()))
+        else:
+            self.resize(480, 320)
+            self._image_label.setText("无法加载图片")
+        self._render_pixmap()
+
+    def _render_pixmap(self) -> None:
+        if self._pixmap.isNull():
+            return
+        w = max(1, int(round(self._pixmap.width() * self._zoom)))
+        h = max(1, int(round(self._pixmap.height() * self._zoom)))
+        scaled = self._pixmap.scaled(w, h, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
+        self._image_label.setPixmap(scaled)
+        self._image_label.resize(scaled.size())
+        pct = int(round(self._zoom * 100))
+        self._hint.setText(f"{self._pixmap.width()}×{self._pixmap.height()} · {pct}% · 滚轮缩放 · 双击还原 · Esc 关闭")
+
+    def wheelEvent(self, event) -> None:  # noqa: N802
+        if self._pixmap.isNull():
+            return
+        delta = event.angleDelta().y()
+        if delta > 0:
+            self._zoom = min(5.0, self._zoom * 1.15)
+        elif delta < 0:
+            self._zoom = max(0.15, self._zoom / 1.15)
+        self._render_pixmap()
+        event.accept()
+
+    def mouseDoubleClickEvent(self, event) -> None:  # noqa: N802
+        if not self._pixmap.isNull():
+            vp = self._scroll.viewport().size()
+            fit = self._pixmap.size().scaled(max(1, vp.width() - 8), max(1, vp.height() - 8), Qt.AspectRatioMode.KeepAspectRatio)
+            fit_zoom = min(1.0, fit.width() / float(max(1, self._pixmap.width())))
+            self._zoom = 1.0 if abs(self._zoom - fit_zoom) < 0.05 else fit_zoom
+            self._render_pixmap()
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
+
+
 class AttachmentChip(QFrame):
     remove_requested = Signal(str)
 
@@ -819,7 +907,7 @@ class AttachmentChip(QFrame):
         super().__init__(parent)
         self.path = Path(path).resolve()
         self.setObjectName("attachment-chip")
-        self.setToolTip(str(self.path))
+        self._is_image = False
         layout = QHBoxLayout(self)
         layout.setContentsMargins(6, 4, 5, 4)
         layout.setSpacing(6)
@@ -835,6 +923,9 @@ class AttachmentChip(QFrame):
         reader.setScaledSize(self.preview.size())
         image = reader.read()
         if not image.isNull():
+            self._is_image = True
+            self.setCursor(Qt.CursorShape.PointingHandCursor)
+            self.setToolTip(f"{self.path}\n双击查看大图")
             self.preview.setPixmap(
                 QPixmap.fromImage(image).scaled(
                     self.preview.size(),
@@ -843,6 +934,7 @@ class AttachmentChip(QFrame):
                 )
             )
         else:
+            self.setToolTip(str(self.path))
             self.preview.setPixmap(vector_widget_icon(self.preview, "attach", 18).pixmap(22, 22))
         layout.addWidget(self.preview)
 
@@ -868,6 +960,21 @@ class AttachmentChip(QFrame):
         self.remove_button.clicked.connect(lambda: self.remove_requested.emit(str(self.path)))
         self.remove_button.hide()
         layout.addWidget(self.remove_button, 0, Qt.AlignmentFlag.AlignTop)
+
+    def open_preview(self) -> None:
+        if not self._is_image or not self.path.is_file():
+            return
+        dlg = _ImagePreviewDialog(self.path, self.window())
+        dlg.show()
+        dlg.raise_()
+        dlg.activateWindow()
+
+    def mouseDoubleClickEvent(self, event) -> None:  # noqa: N802
+        if event is not None and event.button() == Qt.MouseButton.LeftButton and self._is_image:
+            self.open_preview()
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
 
     def enterEvent(self, event) -> None:  # noqa: N802
         self.remove_button.show()
@@ -1533,10 +1640,11 @@ class ChatWindow(QDialog):
         self.status = QLabel("就绪", self.header_status)
         self.status.setObjectName("status-label")
         header_status_layout.addWidget(self.status)
-        self.provider_label = QLabel(self.settings.active_config.model, self.header_status)
+        header_text = self._provider_header_label(self.settings.active_config)
+        self.provider_label = QLabel(header_text, self.header_status)
         self.provider_label.setObjectName("provider-label")
         self.provider_label.setMaximumWidth(150)
-        self.provider_label.setToolTip(self.settings.active_config.model)
+        self.provider_label.setToolTip(header_text)
         header_status_layout.addWidget(self.provider_label)
         header_status_layout.addStretch(1)
         title_text.addWidget(self.header_status)
@@ -2316,9 +2424,9 @@ class ChatWindow(QDialog):
 
     def _sync_composer_permission(self) -> None:
         active = self.settings.active_config
-        is_dsh = getattr(active, "backend", "dsh") == "dsh"
+        show_perm = getattr(active, "backend", "dsh") in ("dsh", "workbuddy")
         mode = getattr(active, "dsh_permission_mode", "workspace-write")
-        self.composer.set_dsh_permission(mode, visible=is_dsh)
+        self.composer.set_dsh_permission(mode, visible=show_perm)
 
     def _on_dsh_permission_changed(self, mode: str) -> None:
         if mode not in DSH_PERMISSION_MODES:
@@ -2333,10 +2441,18 @@ class ChatWindow(QDialog):
         self.config.save()
         self._sync_composer_permission()
 
+    @staticmethod
+    def _provider_header_label(active) -> str:
+        if getattr(active, "backend", "dsh") == "workbuddy":
+            wb_model = str(getattr(active, "workbuddy_model", "") or "").strip()
+            return f"WorkBuddy · {wb_model}" if wb_model else "WorkBuddy"
+        return str(getattr(active, "model", "") or "")
+
     def refresh_settings(self) -> None:
         self.settings = self.config.chat_settings()
-        self.provider_label.setText(self.settings.active_config.model)
-        self.provider_label.setToolTip(self.settings.active_config.model)
+        header_text = self._provider_header_label(self.settings.active_config)
+        self.provider_label.setText(header_text)
+        self.provider_label.setToolTip(header_text)
         self._sync_composer_permission()
         self._apply_character_theme()
         self._style()

@@ -198,7 +198,7 @@ class ChatSettingsDialog(QDialog):
             key = self.key.text().strip() if pid == active else ''
             key = key or str(draft.get('key') or '')
             masked = ('••••' + key[-4:]) if len(key) >= 4 else (self._key_masked(p) or '—')
-            backend = 'DSH' if getattr(p, 'backend', 'openai') == 'dsh' else 'OpenAI'
+            backend = {'dsh': 'DSH', 'workbuddy': 'WorkBuddy'}.get(getattr(p, 'backend', 'openai'), 'OpenAI')
             values = [str(p.name or pid), str(p.model or '—'), backend, masked]
             for col, text in enumerate(values):
                 item = QTableWidgetItem(text)
