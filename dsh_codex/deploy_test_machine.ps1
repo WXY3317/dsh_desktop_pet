@@ -4,6 +4,8 @@
 # NOTE: ASCII-only to avoid PowerShell 5.1 GBK encoding issues.
 # ============================================================
 $ErrorActionPreference = 'Stop'
+$env:PYTHONUTF8 = '1'
+$env:PYTHONIOENCODING = 'utf-8'
 $ProjectDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 Set-Location $ProjectDir
 
