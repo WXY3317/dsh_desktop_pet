@@ -27,6 +27,22 @@ log = logging.getLogger(__name__)
 _SENTINEL = object()
 _PERMISSION_MODES = ('read-only', 'workspace-write', 'danger-full-access')
 _DEFAULT_HOME = str(Path.home() / '.dsh-pet' / 'harness-home')
+# DSH runtime 的多模态能力表认官方规范名 deepseek-flash / deepseek-v4-pro；
+# 旧别名 deepseek-v4-flash 会被 DSH 判成纯文本模型并把图片替换成 SHA-256 占位。
+_DEEPSEEK_OFFICIAL_MODEL_ALIASES = {
+    'deepseek-v4-flash': 'deepseek-flash',
+    'deepseek-v4-flash-vision-exp': 'deepseek-flash',
+}
+
+
+def _normalize_dsh_model(provider: str, model: str, base_url: str = '') -> str:
+    cleaned = str(model or '').strip() or 'deepseek-flash'
+    is_official = (provider or '').strip().lower() == 'deepseek-official' and (
+        not base_url or 'deepseek.com' in base_url.lower()
+    )
+    if is_official:
+        return _DEEPSEEK_OFFICIAL_MODEL_ALIASES.get(cleaned.lower(), cleaned)
+    return cleaned
 
 
 def _load_sdk(sdk_path: str = ''):
@@ -193,7 +209,8 @@ class DshProvider:
         home = self._config_value(config, 'dsh_home', _DEFAULT_HOME)
         workspace = self._config_value(config, 'dsh_workspace') or str(Path.home())
         provider = self._config_value(config, 'dsh_provider', 'deepseek-official')
-        model = self._config_value(config, 'model', 'deepseek-v4-flash')
+        base_url = self._config_value(config, 'base_url')
+        model = _normalize_dsh_model(provider, self._config_value(config, 'model', 'deepseek-flash'), base_url)
         bin_path = self._config_value(config, 'dsh_bin')
         mode = self._config_value(config, 'dsh_permission_mode', 'workspace-write')
         if mode not in _PERMISSION_MODES:
@@ -202,7 +219,6 @@ class DshProvider:
         if profile not in ('sdk', 'sdk-minimal'):
             profile = 'sdk-minimal'
         api_key = self._config_value(config, 'api_key')
-        base_url = self._config_value(config, 'base_url')
 
         key = '\x00'.join((home, workspace, provider, model, bin_path, mode, profile, api_key, base_url))
         with self._lock:

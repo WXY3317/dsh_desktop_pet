@@ -235,9 +235,11 @@ def test_dsh_provider_passes_multimodal_images(monkeypatch):
     from pet.chat import dsh_provider
 
     captured: list[object] = []
+    harness_models: list[str] = []
 
     class ImageHarness:
         def __init__(self, **kwargs):
+            harness_models.append(kwargs.get('model', ''))
             self.client = MagicMock()
             self.client.next_request.side_effect = RuntimeError('no requests')
 
@@ -261,7 +263,7 @@ def test_dsh_provider_passes_multimodal_images(monkeypatch):
     monkeypatch.setattr(dsh_provider, '_load_sdk', lambda path='': sdk)
 
     provider = dsh_provider.DshProvider()
-    cfg = ProviderConfig.from_dict('dsh-1', {'backend': 'dsh'})
+    cfg = ProviderConfig.from_dict('dsh-1', {'backend': 'dsh', 'model': 'deepseek-v4-flash'})
     cfg.dsh_session_id = 'img-1'
     msg = {
         'role': 'user',
@@ -271,6 +273,7 @@ def test_dsh_provider_passes_multimodal_images(monkeypatch):
         ],
     }
     assert list(provider.stream([msg], cfg, threading.Event())) == ['看到了图片']
+    assert harness_models == ['deepseek-flash']
     assert isinstance(captured[0], list)
     assert captured[0][0] == {'type': 'text', 'text': '这是什么'}
     assert captured[0][1] == {'type': 'image', 'data': 'AAAA', 'mimeType': 'image/png'}
