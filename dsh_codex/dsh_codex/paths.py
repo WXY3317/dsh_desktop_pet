@@ -1,4 +1,4 @@
-"""数据目录和素材位置。立绘、肥鱼动画都在本项目目录里，旁边的原仓库只作找不到时的后备。"""
+"""数据目录和素材位置。立绘、肥鱼动画和接入工具均位于本项目目录内。"""
 
 from __future__ import annotations
 
@@ -77,7 +77,6 @@ def sibling_character_roots() -> list[Path]:
     if override:
         roots.append(Path(override))
     roots.append(PROJECT_ROOT / "characters")
-    roots.append(WORKSPACE / "crosspet" / "characters")
     return roots
 
 

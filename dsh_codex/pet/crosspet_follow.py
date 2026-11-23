@@ -66,11 +66,7 @@ def _project_root() -> Path:
 
 def _character_roots() -> list[Path]:
     root = _project_root()
-    workspace = root.parent
-    return [
-        root / "characters",
-        workspace / "crosspet" / "characters",
-    ]
+    return [root / "characters"]
 
 
 def _import_follow_stack():

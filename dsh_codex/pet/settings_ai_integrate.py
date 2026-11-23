@@ -2,7 +2,7 @@
 """设置页「接入 AI」：CrossPet 风格的钩子接入 / 换装跟随。
 
 对话框只做三处接线：控件创建、域导航挂页、保存委托（与文件识别同规）。
-接入动作直接调 ``crosspet_integrate`` → ``crosspet/tools/integrate.py``。
+接入动作直接调 ``crosspet_integrate`` → ``tools/integrate.py``。
 """
 from __future__ import annotations
 
@@ -316,14 +316,14 @@ class AiIntegratePage(QWidget):
             statuses = integrate.list_integration_status()
         except Exception:
             log.exception("读取接入状态失败")
-            err = QLabel("读取接入状态失败。请确认旁边有 crosspet 仓库。", self.list_host)
+            err = QLabel("读取接入状态失败。请确认内置 tools/integrate.py 存在。", self.list_host)
             err.setObjectName("settingHint")
             err.setWordWrap(True)
             self.list_layout.addWidget(err)
             return
         if integrate.crosspet_root() is None:
             warn = QLabel(
-                "未找到 crosspet/tools/integrate.py。请把 crosspet 放在工作区旁，"
+                "未找到 tools/integrate.py。请检查项目目录完整性，"
                 "或设置 CROSSPET_ROOT。",
                 self.list_host,
             )

@@ -71,7 +71,9 @@ Write-Host "Running PyInstaller (this takes a while) ..." -ForegroundColor Yello
     --add-data "resources\presentmon;resources\presentmon" `
     --add-data "resources\rapidocr_models;resources\rapidocr_models" `
     --add-data "integrations;integrations" `
+    --add-data "tools;tools" `
     --add-data "LICENSE-dsh-pet.txt;." `
+    --add-data "LICENSE-crosspet.txt;." `
     --add-data "THIRD_PARTY_NOTICES.md;." `
     --add-data "README.md;." `
     @rapidocrData `

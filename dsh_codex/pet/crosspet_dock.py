@@ -49,7 +49,7 @@ def _project_root() -> Path:
 
 def _character_roots() -> list[Path]:
     root = _project_root()
-    return [root / "characters", root.parent / "crosspet" / "characters"]
+    return [root / "characters"]
 
 
 def _load_edge_image(character: str, pose: str) -> tuple[QImage | None, bool]:

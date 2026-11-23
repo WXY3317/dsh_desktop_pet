@@ -10,7 +10,7 @@ Windows 下还会在后台发现正在运行的 WSL 发行版，通过
 
 这只桌宠以旁边的 **dsh-pet-indesktop** 为完整本体：空闲会自己动、有物理拖拽、多宠、聊天、设置页等原功能都在。
 
-另外接上了 **CrossPet** 状态桥与「接入 AI」设置页：用旁边 `crosspet/tools/integrate.py` 给各家 AI 装钩子；本机 `*-state.json` 有更新时，她会换装、换姿态、冒气泡。
+另外接上了 **CrossPet** 状态桥与「接入 AI」设置页：使用内置 `tools/integrate.py` 与 `integrations/` 模板给各家 AI 装钩子；本机 `*-state.json` 有更新时，她会换装、换姿态、冒气泡。
 
 ## 目录
 
@@ -19,7 +19,8 @@ Windows 下还会在后台发现正在运行的 WSL 发行版，通过
 | `pet/` | dsh-pet-indesktop 的完整桌宠代码 |
 | `assets/` | 肥鱼动画、音效等 |
 | `characters/` | CrossPet 立绘（桥接 / 自定义用，授权 CC BY-NC-SA 4.0） |
-| `integrations/` | DSH / Hermes 桥接插件 |
+| `tools/` | AI 钩子接入脚本（`integrate.py`） |
+| `integrations/` | 各家 AI 钩子模板 + DSH / Hermes 桥接插件 |
 | `resources/` | OCR 等资源 |
 | `dsh_codex/` | 早期薄壳与钩子工具，保留作桥接辅助 |
 | `launch.py` / `run.bat` | 启动入口（避开 Anaconda Qt 冲突） |

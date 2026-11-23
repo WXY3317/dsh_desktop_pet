@@ -1,14 +1,15 @@
 # -*- coding: utf-8 -*-
-"""调用 CrossPet ``tools/integrate.py``：接入 / 更新 / 撤销 / 状态。
+"""调用内置 ``tools/integrate.py``：接入 / 更新 / 撤销 / 状态。
 
-不重写钩子脚本——直接复用旁边 ``crosspet/`` 仓库里的 integrate 工具与
-``integrations/`` 模板。设置页「接入 AI」只做 UI 与结果展示。
+直接复用已合并进本项目的 ``tools/integrate.py`` 与 ``integrations/`` 模板。
+设置页「接入 AI」只做 UI 与结果展示。
 """
 from __future__ import annotations
 
 import json
 import logging
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -81,14 +82,19 @@ def project_root() -> Path:
 
 
 def crosspet_root() -> Path | None:
-    """旁边的 crosspet 仓库，或环境变量 CROSSPET_ROOT。"""
+    """接入工具根目录：优先环境变量 CROSSPET_ROOT，其次本项目内置目录。"""
     env = os.environ.get("CROSSPET_ROOT")
     if env:
         path = Path(env)
         if (path / "tools" / "integrate.py").is_file():
             return path
-    workspace = project_root().parent
-    for candidate in (workspace / "crosspet", project_root() / "crosspet"):
+    candidates: list[Path] = [project_root()]
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        candidates.append(Path(meipass))
+    candidates.append(project_root() / "crosspet")
+    candidates.append(project_root().parent / "crosspet")
+    for candidate in candidates:
         if (candidate / "tools" / "integrate.py").is_file():
             return candidate
     return None
@@ -140,8 +146,18 @@ def _env_for_integrate() -> dict[str, str]:
     return env
 
 
+def _python_for_integrate() -> str | None:
+    if not getattr(sys, "frozen", False):
+        return sys.executable
+    for name in ("python", "python3", "py"):
+        found = shutil.which(name)
+        if found:
+            return found
+    return None
+
+
 def run_integrate(*args: str, timeout: float = 45.0) -> IntegrateResult:
-    """跑 ``python tools/integrate.py …``；找不到仓库时返回失败结果。"""
+    """跑 ``python tools/integrate.py …``；找不到工具时返回失败结果。"""
     root = crosspet_root()
     action = args[0] if args else ""
     target = args[1] if len(args) > 1 else ""
@@ -149,13 +165,22 @@ def run_integrate(*args: str, timeout: float = 45.0) -> IntegrateResult:
         return IntegrateResult(
             False,
             1,
-            "找不到旁边的 crosspet 仓库（需要 crosspet/tools/integrate.py）。"
-            "可设置环境变量 CROSSPET_ROOT。",
+            "找不到接入工具 tools/integrate.py。请检查项目文件完整性，"
+            "或设置环境变量 CROSSPET_ROOT。",
+            action,
+            target,
+        )
+    python_exe = _python_for_integrate()
+    if not python_exe:
+        return IntegrateResult(
+            False,
+            1,
+            "未找到可用的 Python 解释器，无法运行 tools/integrate.py。",
             action,
             target,
         )
     script = root / "tools" / "integrate.py"
-    cmd = [sys.executable, str(script), *args]
+    cmd = [python_exe, str(script), *args]
     try:
         proc = subprocess.run(
             cmd,
