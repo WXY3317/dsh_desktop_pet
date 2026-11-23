@@ -5235,8 +5235,12 @@ def main(argv: list[str] | None = None, enable_chat: bool = True) -> int:
             logging.error("缺少 --slot 参数值")
             return 1
 
+    from .application_icon import apply_windows_app_id, load_application_icon
+
+    apply_windows_app_id()
     app = QApplication(argv)
     app.setApplicationName(APP_DIR_NAME)
+    app.setWindowIcon(load_application_icon())
     app.setQuitOnLastWindowClosed(False)
     # 图片解码上限（像素级别的一处设定）：Qt 默认 256 MB/张（本机 Qt 6.11.2 实测），
     # 用户给的超大图会**直接读不出来**而不是慢一点——聊天附件预览、设置页头像、

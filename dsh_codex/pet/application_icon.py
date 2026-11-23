@@ -33,15 +33,32 @@ from pathlib import Path
 from PySide6.QtGui import QGuiApplication, QIcon
 
 __all__ = [
+    "APP_USER_MODEL_ID",
     "APPLICATION_ICON_RELATIVE_PATH",
     "application_icon_candidates",
+    "apply_windows_app_id",
     "load_application_icon",
 ]
+
+#: Windows 任务栏独立分组 ID：脱离 python.exe 默认归属（否则 Anaconda 环境会显示成 Jupyter 图标）。
+APP_USER_MODEL_ID = "dsh_codex.desktop_pet"
 
 #: 图标在源码树 / 冻结包里的相对路径（冻结包按 ``sys._MEIPASS`` 为根，与
 #: ``pet/game_fps.py`` 的 ``BACKEND_RELATIVE_DIR`` 同一约定）。三端构建脚本里的
 #: ``--add-data`` 目标必须与它一致。
 APPLICATION_ICON_RELATIVE_PATH = ("assets", "icon.ico")
+
+
+def apply_windows_app_id(app_id: str = APP_USER_MODEL_ID) -> None:
+    """在创建 QApplication 之前设置 Windows AppUserModelID，避免任务栏显示成 Python/Jupyter 图标。"""
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(str(app_id))
+    except Exception:
+        pass
 
 #: 缓存内容：``(所属应用实例, QIcon)``。用应用实例做键：QIcon 不能早于应用构造，
 #: 也不该跨应用实例复用（测试会重建 QApplication）。

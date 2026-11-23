@@ -16,6 +16,7 @@ import logging
 import queue
 import sys
 import threading
+import uuid
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -135,6 +136,8 @@ class DshProvider:
     def __init__(self) -> None:
         self._lock = threading.RLock()
         self._harnesses: dict[str, Any] = {}
+        self._loaded_sessions: dict[str, set[str]] = {}
+        self._session_aliases: dict[str, str] = {}
         self._sdk = None
         self._sdk_path = ''
 
@@ -172,6 +175,10 @@ class DshProvider:
             harness = self._harnesses.get(key)
             if harness is not None:
                 return harness, key
+            # 切换权限档位 / 模型 / 工作目录时，必须先关闭旧 harness 释放对 dsh_home
+            # 会话的写锁（active write handle），否则新 harness resume_session 会撞锁。
+            for old_key in list(self._harnesses):
+                self._dispose(old_key)
             env = {'DSH_PERMISSION_MODE': mode}
             kwargs: dict[str, Any] = {
                 'cwd': workspace,
@@ -195,11 +202,13 @@ class DshProvider:
             except Exception as exc:
                 raise ProviderError(f'启动 DSH 运行时失败：{exc}') from exc
             self._harnesses[key] = harness
+            self._loaded_sessions[key] = set()
             return harness, key
 
     def _dispose(self, key: str) -> None:
         with self._lock:
             harness = self._harnesses.pop(key, None)
+            self._loaded_sessions.pop(key, None)
         if harness is None:
             return
         try:
@@ -288,15 +297,56 @@ class DshProvider:
                 if tools:
                     log.debug('DSH tool call: %s', ', '.join(tools))
 
+        def _is_session_conflict(exc: BaseException) -> bool:
+            msg = str(exc).lower()
+            return (
+                'already exists' in msg
+                or 'active write handle' in msg
+                or 'already owned' in msg
+                or 'occupied' in msg
+            )
+
+        def _open_session(target_id: str):
+            with self._lock:
+                loaded = self._loaded_sessions.setdefault(key, set())
+                already_loaded = target_id in loaded
+            if already_loaded:
+                return harness.start_session(target_id), target_id
+            try:
+                sess = harness.resume_session(target_id)
+                with self._lock:
+                    self._loaded_sessions.setdefault(key, set()).add(target_id)
+                return sess, target_id
+            except Exception as exc:
+                if _is_session_conflict(exc):
+                    # 外部或残留进程仍占着写锁：切一个新子会话 ID 继续，避免死锁报错。
+                    fresh_id = f'{session_id}-{uuid.uuid4().hex[:8]}'
+                    log.info('DSH 会话 %s 正被占用，改用新会话 %s', target_id, fresh_id)
+                    with self._lock:
+                        self._session_aliases[session_id] = fresh_id
+                        self._loaded_sessions.setdefault(key, set()).add(fresh_id)
+                    return harness.start_session(fresh_id), fresh_id
+                with self._lock:
+                    self._loaded_sessions.setdefault(key, set()).add(target_id)
+                return harness.start_session(target_id), target_id
+
         def runner() -> None:
             try:
-                # 先尝试续接持久化会话；不存在则新开。桌宠自己保存聊天历史，
-                # 这里只让 DSH 维护它自己的工具执行轨迹。
+                with self._lock:
+                    active_id = self._session_aliases.get(session_id, session_id)
+                session, active_id = _open_session(active_id)
                 try:
-                    session = harness.resume_session(session_id)
-                except Exception:
-                    session = harness.start_session(session_id)
-                result['value'] = session.run(prompt, on_notification=on_notification)
+                    result['value'] = session.run(prompt, on_notification=on_notification)
+                except Exception as exc:
+                    if not _is_session_conflict(exc):
+                        raise
+                    fresh_id = f'{session_id}-{uuid.uuid4().hex[:8]}'
+                    log.info('DSH 运行期会话冲突 %s，自动重试新会话 %s', active_id, fresh_id)
+                    with self._lock:
+                        self._session_aliases[session_id] = fresh_id
+                        self._loaded_sessions.setdefault(key, set()).add(fresh_id)
+                    session = harness.start_session(fresh_id)
+                    result['value'] = session.run(prompt, on_notification=on_notification)
             except BaseException as exc:  # 取消时 SDK 可能抛 SystemExit 等
                 result['error'] = exc
             finally:
