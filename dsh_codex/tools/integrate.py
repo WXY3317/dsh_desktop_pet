@@ -13,6 +13,7 @@
 import json
 import re
 import os
+import shlex
 import shutil
 import sys
 import time
@@ -20,7 +21,22 @@ from pathlib import Path
 
 HOME = Path.home()
 REPO = Path(__file__).resolve().parent.parent
-SUPPORT = Path(os.environ.get("CROSSPET_DATA_DIR") or (str(Path(os.environ.get("LOCALAPPDATA", str(HOME / "AppData/Local"))) / "CrossPet") if os.name == "nt" else str(HOME / "Library/Application Support/CrossPet")))
+
+
+def _default_support_dir() -> Path:
+    env = os.environ.get("CROSSPET_DATA_DIR")
+    if env:
+        return Path(env)
+    if os.name == "nt":
+        return Path(os.environ.get("LOCALAPPDATA", str(HOME / "AppData/Local"))) / "CrossPet"
+    if sys.platform == "darwin":
+        return HOME / "Library/Application Support/CrossPet"
+    xdg = os.environ.get("XDG_DATA_HOME")
+    base = Path(xdg) if xdg else HOME / ".local/share"
+    return base / "CrossPet"
+
+
+SUPPORT = _default_support_dir()
 MARK = "crosspet-hook.py"
 
 
@@ -86,20 +102,34 @@ def win_arg(path: Path) -> str:
     return f'"{text}"' if " " in text else text
 
 
+def _copy_hook_script(src_rel: str, dst_name: str) -> Path:
+    SUPPORT.mkdir(parents=True, exist_ok=True)
+    dst = SUPPORT / dst_name
+    shutil.copy2(REPO / src_rel, dst)
+    if os.name != "nt":
+        try:
+            dst.chmod(0o755)
+        except OSError:
+            pass
+    return dst
+
+
 def load_template(template: Path, via_cmd: bool = False) -> dict:
-    """读接入模板；在 Windows 上把 macOS 的 python3 + $HOME 路径换成随包 Python 和本机钩子脚本的绝对路径。
+    """读接入模板；在 Windows / Linux 上把 macOS 的 python3 + $HOME 路径换成当前平台的绝对路径。
     via_cmd：这个 AI 用 cmd /c 跑钩子（Antigravity），命令以引号开头时要再包一层引号，抵消 cmd 剥引号。"""
     data = load_json(template)
-    if os.name != "nt":
+    if sys.platform == "darwin":
         return data
-    SUPPORT.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(REPO / "integrations/crosspet-hook.py", SUPPORT / "crosspet-hook.py")
-    prefix = f"{win_arg(Path(sys.executable))} {win_arg(SUPPORT / MARK)}"
+    hook_dst = _copy_hook_script("integrations/crosspet-hook.py", MARK)
+    if os.name == "nt":
+        prefix = f"{win_arg(Path(sys.executable))} {win_arg(hook_dst)}"
+    else:
+        prefix = f"python3 {shlex.quote(str(hook_dst))}"
     original = 'python3 "$HOME/Library/Application Support/CrossPet/crosspet-hook.py"'
 
     def command(value: str) -> str:
         cmd = prefix + value[len(original):]
-        return f'"{cmd}"' if via_cmd and cmd.startswith('"') else cmd
+        return f'"{cmd}"' if os.name == "nt" and via_cmd and cmd.startswith('"') else cmd
 
     def adapt(obj):
         if isinstance(obj, dict):
@@ -633,12 +663,8 @@ def zcode(install: bool) -> None:
         else:
             del events[ev]
     if install:
-        if os.name == "nt":
-            SUPPORT.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(REPO / "integrations/crosspet-hook.py", SUPPORT / MARK)
-            command = sys.executable
-        else:
-            command = "python3"
+        _copy_hook_script("integrations/crosspet-hook.py", MARK)
+        command = sys.executable if os.name == "nt" else "python3"
         hook = {"type": "process", "command": command, "args": [str(SUPPORT / MARK), "zcode"]}
         for ev in ZCODE_EVENTS:
             events.setdefault(ev, []).append({"hooks": [dict(hook)]})
@@ -829,9 +855,7 @@ def hermes(install: bool) -> None:
         return
     cli = hermes_cli()
     if install:
-        if os.name == "nt":
-            SUPPORT.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(REPO / "integrations/crosspet-hook.py", SUPPORT / MARK)
+        _copy_hook_script("integrations/crosspet-hook.py", MARK)
         if HERMES_PLUGIN.exists():
             shutil.rmtree(HERMES_PLUGIN)
         shutil.copytree(REPO / "integrations/hermes/crosspet", HERMES_PLUGIN, ignore=shutil.ignore_patterns("__pycache__"))
@@ -869,11 +893,13 @@ CURSOR_HOOKS = HOME / ".cursor" / "hooks.json"
 
 def load_cursor_template() -> dict:
     data = load_json(REPO / "integrations/cursor/hooks.json")
-    SUPPORT.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(REPO / "integrations/cursor/crosspet-cursor-bridge.py", SUPPORT / "crosspet-cursor-bridge.py")
-    if os.name != "nt":
+    bridge_dst = _copy_hook_script("integrations/cursor/crosspet-cursor-bridge.py", "crosspet-cursor-bridge.py")
+    if sys.platform == "darwin":
         return data
-    prefix = f"{win_arg(Path(sys.executable))} {win_arg(SUPPORT / 'crosspet-cursor-bridge.py')}"
+    if os.name == "nt":
+        prefix = f"{win_arg(Path(sys.executable))} {win_arg(bridge_dst)}"
+    else:
+        prefix = f"python3 {shlex.quote(str(bridge_dst))}"
     original = 'python3 "$HOME/Library/Application Support/CrossPet/crosspet-cursor-bridge.py"'
 
     def command(value: str) -> str:

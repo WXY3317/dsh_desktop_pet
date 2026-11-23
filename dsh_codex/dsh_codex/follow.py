@@ -14,15 +14,23 @@ APP_MAP = {
     "cursor": "cursor",
     # DeepSeek 桌面版实际进程名是 "DeepSeek Harness.exe"（对齐 CrossPet windows-apps.json）
     "deepseek harness.exe": "deepseek",
+    "deepseek harness": "deepseek",
+    "deepseek-harness": "deepseek",
     "deepseek.exe": "deepseek",
     "deepseek": "deepseek",
     "gemini.exe": "gemini",
+    "gemini": "gemini",
     "antigravity.exe": "gemini",
+    "antigravity": "gemini",
     "zcode.exe": "zcode",
+    "zcode": "zcode",
     "workbuddy ai.exe": "workbuddy",
     "workbuddy.exe": "workbuddy",
+    "workbuddy": "workbuddy",
     "qwen.exe": "qwen",
+    "qwen": "qwen",
     "grok.exe": "grok",
+    "grok": "grok",
 }
 
 HOST_DEFAULTS = {"zcode": "glm", "qwen": "qwen"}

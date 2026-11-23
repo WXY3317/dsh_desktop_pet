@@ -90,6 +90,8 @@ def crosspet_state_dirs() -> list[Path]:
         found.append(_local_app() / "dsh_codex" / "state")
     else:
         found.append(Path("/tmp/crosspet"))
+        cfg = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+        found.append(cfg / "dsh_codex" / "state")
     return found
 
 

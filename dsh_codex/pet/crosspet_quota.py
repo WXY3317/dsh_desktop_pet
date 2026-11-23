@@ -14,6 +14,7 @@ import logging
 import os
 import shutil
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -182,10 +183,17 @@ def _codex_bin_from_running() -> str | None:
 
 
 def _codex_bin_from_crosspet_settings() -> str | None:
-    base = os.environ.get("LOCALAPPDATA")
-    if not base:
-        return None
-    path = Path(base) / "CrossPet" / "settings.json"
+    if os.name == "nt":
+        base = os.environ.get("LOCALAPPDATA")
+        if not base:
+            return None
+        path = Path(base) / "CrossPet" / "settings.json"
+    elif sys.platform == "darwin":
+        path = Path.home() / "Library" / "Application Support" / "CrossPet" / "settings.json"
+    else:
+        xdg = os.environ.get("XDG_DATA_HOME")
+        base_dir = Path(xdg) if xdg else Path.home() / ".local" / "share"
+        path = base_dir / "CrossPet" / "settings.json"
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError, UnicodeError):

@@ -18,12 +18,15 @@ else:
 # 认不出的模型（Cursor 自家的 Composer、Auto……）用接入时指定的角色（命令末尾的参数），没指定就由当前角色来演
 FALLBACK = sys.argv[1] if len(sys.argv) > 1 else None
 
-# Same folders as crosspet-hook.py and the shells: the macOS pet reads /tmp/crosspet.
+# Same folders as crosspet-hook.py and the shells: POSIX pets read /tmp/crosspet.
 if os.name == 'nt':
     ROOT = Path(os.environ.get('CROSSPET_DATA_DIR') or Path(os.environ['LOCALAPPDATA']) / 'CrossPet')
     STATE = Path(os.environ.get('CROSSPET_STATE_DIR') or ROOT / 'state')
-else:
+elif sys.platform == 'darwin':
     ROOT = Path(os.environ.get('CROSSPET_DATA_DIR') or Path.home() / 'Library/Application Support/CrossPet')
+    STATE = Path(os.environ.get('CROSSPET_STATE_DIR') or '/tmp/crosspet')
+else:
+    ROOT = Path(os.environ.get('CROSSPET_DATA_DIR') or Path(os.environ.get('XDG_DATA_HOME') or Path.home() / '.local/share') / 'CrossPet')
     STATE = Path(os.environ.get('CROSSPET_STATE_DIR') or '/tmp/crosspet')
 BIG_JOB_TOOLS = 8  # Same as crosspet-hook.py: a turn with this many tools ends 'proud'.
 # Poses that mean a conversation is not working right now.

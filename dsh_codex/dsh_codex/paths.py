@@ -96,12 +96,11 @@ def shenshen_root() -> Path | None:
 def dsh_agent_event_dirs() -> list[Path]:
     """原 dsh 桌宠写事件的目录，外加本项目自己的。"""
     found = [agent_events_dir()]
-    if os.name == "nt":
-        roaming = _roaming()
-        if roaming.is_dir():
-            for child in roaming.iterdir():
-                if child.name.startswith("dsh-pet-standalone"):
-                    events = child / "agent-events"
-                    if events.is_dir():
-                        found.append(events)
+    base = _roaming()
+    if base.is_dir():
+        for child in base.iterdir():
+            if child.name.startswith("dsh-pet-standalone"):
+                events = child / "agent-events"
+                if events.is_dir() and events not in found:
+                    found.append(events)
     return found

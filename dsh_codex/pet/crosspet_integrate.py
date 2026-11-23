@@ -104,10 +104,14 @@ def crosspet_data_dir() -> Path:
     override = os.environ.get("CROSSPET_DATA_DIR")
     if override:
         return Path(override)
-    if os.name == "nt":
+    if sys.platform == "win32":
         base = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
         return Path(base) / "CrossPet"
-    return Path.home() / "Library" / "Application Support" / "CrossPet"
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Application Support" / "CrossPet"
+    xdg = os.environ.get("XDG_DATA_HOME")
+    base = Path(xdg) if xdg else Path.home() / ".local" / "share"
+    return base / "CrossPet"
 
 
 def crosspet_state_dir() -> Path:

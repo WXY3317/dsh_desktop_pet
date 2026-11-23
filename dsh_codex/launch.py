@@ -1,4 +1,4 @@
-"""Hidden launcher: start the full dsh-pet desktop pet with Anaconda-safe Qt boot."""
+"""Cross-platform launcher: start the full dsh-pet desktop pet (Windows & Ubuntu/Linux)."""
 
 from __future__ import annotations
 
@@ -19,25 +19,65 @@ def hide_console() -> None:
         ctypes.windll.user32.ShowWindow(hwnd, 0)
 
 
+def _linux_lock_path() -> Path:
+    runtime = os.environ.get("XDG_RUNTIME_DIR")
+    if runtime and Path(runtime).is_dir():
+        return Path(runtime) / "dsh_codex_pet_singleton.lock"
+    uid = os.getuid() if hasattr(os, "getuid") else 0
+    return Path(f"/tmp/dsh_codex_pet_singleton-{uid}.lock")
+
+
 def acquire_mutex() -> bool:
-    """单例：已有实例则退出。先清 LastError，避免 ctypes 中间调用冲掉 ALREADY_EXISTS。"""
-    if os.name != "nt":
+    """单例：已有实例则退出。Windows 用命名互斥量，Linux/POSIX 用 fcntl 文件锁。"""
+    if os.name == "nt":
+        kernel32 = ctypes.windll.kernel32
+        ERROR_ALREADY_EXISTS = 183
+        kernel32.SetLastError(0)
+        handle = kernel32.CreateMutexW(None, False, MUTEX_NAME)
+        err = int(kernel32.GetLastError() or 0)
+        if not handle:
+            return True
+        if err == ERROR_ALREADY_EXISTS:
+            kernel32.CloseHandle(handle)
+            return False
+        globals()["_mutex_handle"] = handle
         return True
-    kernel32 = ctypes.windll.kernel32
-    ERROR_ALREADY_EXISTS = 183
-    kernel32.SetLastError(0)
-    handle = kernel32.CreateMutexW(None, False, MUTEX_NAME)
-    err = int(kernel32.GetLastError() or 0)
-    if not handle:
+    try:
+        import fcntl
+    except ImportError:
         return True
-    if err == ERROR_ALREADY_EXISTS:
-        kernel32.CloseHandle(handle)
+    lock_path = _linux_lock_path()
+    try:
+        fh = lock_path.open("a+", encoding="utf-8")
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
         return False
-    globals()["_mutex_handle"] = handle
+    try:
+        fh.seek(0)
+        fh.truncate()
+        fh.write(f"{os.getpid()}\n")
+        fh.flush()
+    except OSError:
+        pass
+    globals()["_mutex_handle"] = fh
     return True
 
 
+def configure_linux_qt_platform() -> None:
+    """Ubuntu 22 GNOME 默认 Wayland：若有 XWayland（DISPLAY 存在），优先走 xcb
+    以支持透明悬浮窗定位、全局光标读取与 XFixes 逐像素鼠标穿透。用户显式设置
+    QT_QPA_PLATFORM 时一律尊重。"""
+    if not sys.platform.startswith("linux"):
+        return
+    if os.environ.get("QT_QPA_PLATFORM"):
+        return
+    if os.environ.get("WAYLAND_DISPLAY") and os.environ.get("DISPLAY"):
+        os.environ["QT_QPA_PLATFORM"] = "xcb"
+
+
 def prefer_bundled_qt() -> None:
+    if os.name != "nt":
+        return
     for key in ("QT_PLUGIN_PATH", "QT_QPA_PLATFORM_PLUGIN_PATH"):
         os.environ.pop(key, None)
     folder = Path(sys.prefix) / "Lib" / "site-packages" / "PySide6"
@@ -45,11 +85,10 @@ def prefer_bundled_qt() -> None:
     if not folder.is_dir():
         return
     flags = 0x00000100 | 0x00000800
-    if os.name == "nt":
-        for name in ("Qt6Core.dll", "Qt6Gui.dll", "Qt6Network.dll", "Qt6Svg.dll", "Qt6Widgets.dll"):
-            path = folder / name
-            if path.is_file():
-                ctypes.WinDLL(str(path), winmode=flags)
+    for name in ("Qt6Core.dll", "Qt6Gui.dll", "Qt6Network.dll", "Qt6Svg.dll", "Qt6Widgets.dll"):
+        path = folder / name
+        if path.is_file():
+            ctypes.WinDLL(str(path), winmode=flags)
     if hasattr(os, "add_dll_directory"):
         os.add_dll_directory(str(folder))
         if shiboken.is_dir():
@@ -60,7 +99,10 @@ def prefer_bundled_qt() -> None:
 
 def main() -> int:
     os.chdir(ROOT)
-    os.environ.pop("QT_QPA_PLATFORM", None)
+    if os.name == "nt":
+        os.environ.pop("QT_QPA_PLATFORM", None)
+    else:
+        configure_linux_qt_platform()
     hide_console()
     if not acquire_mutex():
         return 0

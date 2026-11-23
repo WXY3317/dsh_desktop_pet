@@ -25,8 +25,14 @@ BIG_JOB_TOOLS = 8  # 一轮里用了这么多次工具，结束时「得意」�
 
 character = sys.argv[1] if len(sys.argv) > 1 else "claude"
 default_data = Path(os.environ.get("CROSSPET_DATA_DIR") or str(Path(os.environ.get("LOCALAPPDATA", str(Path.home() / "AppData/Local"))) / "CrossPet"))
-# 桌宠的数据目录（角色、退出记号）：设了 CROSSPET_DATA_DIR 就用它（测试也靠它），没设时 Windows 在 %LOCALAPPDATA%\CrossPet，macOS 在 Application Support
-app_data = default_data if (os.name == "nt" or os.environ.get("CROSSPET_DATA_DIR")) else Path.home() / "Library/Application Support/CrossPet"
+# 桌宠的数据目录（角色、退出记号）：设了 CROSSPET_DATA_DIR 就用它（测试也靠它），
+# 没设时 Windows 在 %LOCALAPPDATA%\CrossPet，macOS 在 Application Support，Linux 在 ~/.local/share/CrossPet
+if os.environ.get("CROSSPET_DATA_DIR") or os.name == "nt":
+    app_data = default_data
+elif sys.platform == "darwin":
+    app_data = Path.home() / "Library/Application Support/CrossPet"
+else:
+    app_data = Path(os.environ.get("XDG_DATA_HOME") or str(Path.home() / ".local/share")) / "CrossPet"
 state_dir = Path(os.environ.get("CROSSPET_STATE_DIR") or (str(default_data / "state") if os.name == "nt" else "/tmp/crosspet"))
 
 # ---- 事件记录（反馈「AI 干活时她没反应」用）：数据目录 events/<接入名>.jsonl，每条事件一行，记处理结果 ----
@@ -229,9 +235,11 @@ def ensure_pet() -> str:
             return "已经在跑"
         except Exception:
             pass
-        # -g：在后台打开，不抢你正在用的窗口的焦点
-        subprocess.Popen(["/usr/bin/open", "-g", "-b", "io.github.crosspet"], start_new_session=True, **quiet)
-        return fresh_note + "已打开"
+        if sys.platform == "darwin":
+            # -g：在后台打开，不抢你正在用的窗口的焦点
+            subprocess.Popen(["/usr/bin/open", "-g", "-b", "io.github.crosspet"], start_new_session=True, **quiet)
+            return fresh_note + "已打开"
+        return "不打开：Linux 端请通过 ./run.sh 启动桌宠"
 
 
 def ensure_pet_logged(source: str) -> None:

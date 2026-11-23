@@ -27,9 +27,23 @@ Windows 下还会在后台发现正在运行的 WSL 发行版，通过
 
 ## 启动
 
+### Windows
+
 双击 `run.bat`（需要本机已安装 Python 3.10+）。第一次会自动创建 `.venv` 并安装全部依赖（含 `deepseek-harness-sdk` 与内置 DSH 运行时，无需额外安装 Node.js），可能要几分钟。装完后桌宠出现在主屏幕；托盘有图标。
 
 不要用 Anaconda 的 `python -m pet` 直接开（会撞 Qt）。一定走 `run.bat`。
+
+### Ubuntu 22.04 / Linux
+
+```bash
+cd dsh_codex
+./setup_ubuntu22.sh          # 首次安装 Qt6 xcb / OpenGL / python3-venv 等系统库（可加 --desktop 生成桌面应用图标）
+./run.sh                     # 自动建 .venv、装全部依赖（含 DSH SDK Linux 运行时）并启动
+./run.sh --bg                # 后台静默启动（日志在 ~/.cache/dsh_codex/pet.log）
+```
+
+> 说明：Ubuntu 22.04 GNOME 默认 Wayland 会话下，`run.sh` / `launch.py` 在检测到 XWayland（`DISPLAY` 存在）时会自动启用 `QT_QPA_PLATFORM=xcb`，以保证透明悬浮窗定位、全局光标检测与逐像素点击穿透正常；如需原生 Wayland 可显式设置 `QT_QPA_PLATFORM=wayland`。
+> Linux 下 CrossPet 钩子脚本与数据默认位于 `~/.local/share/CrossPet`（可通过 `CROSSPET_DATA_DIR` 覆盖），状态文件位于 `/tmp/crosspet` 与 `~/.config/dsh_codex/state`。
 
 ### 开启 DSH 对话
 

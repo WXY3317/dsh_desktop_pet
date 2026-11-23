@@ -46,7 +46,10 @@ def sanitize_plugin_path() -> tuple[str, ...]:
     removed = tuple(name for name in _PLUGIN_PATH_VARS if name in os.environ)
     for name in removed:
         os.environ.pop(name, None)
-    os.environ.pop("QT_QPA_PLATFORM", None)
+    # Windows 下清掉外部 QT_QPA_PLATFORM（如 offscreen/残留）；Linux 下保留
+    # 以便 Ubuntu 22 Wayland 会话通过 QT_QPA_PLATFORM=xcb 走 XWayland 穿透。
+    if os.name == "nt":
+        os.environ.pop("QT_QPA_PLATFORM", None)
     if removed:
         log.debug("已清除外部 Qt 插件路径变量（防 ABI 污染）: %s", ",".join(removed))
     prefer_bundled_qt()
