@@ -2822,6 +2822,7 @@ class AppShell:
             if vision_active or action not in _VISION_HOTKEY_ACTIONS
         }
         callbacks = {
+            "open_settings": self._hotkey_open_settings,
             "open_chat": self._hotkey_open_chat,
             "look_screen": self._hotkey_look_screen,
             "screen_capture": self._hotkey_screen_capture,
@@ -2839,6 +2840,18 @@ class AppShell:
 
     def _hotkey_overlay(self):
         return getattr(self, "_overlay_shell", None)
+
+    def _hotkey_open_settings(self) -> None:
+        """打开设置：与右键/托盘「桌宠设置」同一条入口。"""
+        inst = getattr(self, "instance", None)
+        opener = getattr(inst, "open_modern_settings", None) if inst is not None else None
+        if callable(opener):
+            opener()
+            return
+        overlay = self._hotkey_overlay()
+        overlay_opener = getattr(overlay, "open_settings_for", None) if overlay is not None else None
+        if callable(overlay_opener):
+            overlay_opener()
 
     def _hotkey_open_chat(self) -> None:
         """AI 对话：与右键「AI 对话」同一条入口（内部已处理 overlay 拓扑的回退）。"""

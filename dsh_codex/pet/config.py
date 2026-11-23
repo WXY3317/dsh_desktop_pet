@@ -1385,6 +1385,7 @@ class Config:
             # 全局快捷键（进程级，不随每宠不同）：空串 = 未绑定。
             # 三个动作见 pet/hotkeys.py 的 ACTIONS；写进来时按 hotkey_spec 收成
             # 规范形式，不认识的一律清空（配置里不存脏值）。
+            "hotkey_open_settings": "",
             "hotkey_open_chat": "",
             "hotkey_look_screen": "",
             "hotkey_screen_capture": "",
@@ -1701,6 +1702,7 @@ class Config:
             "ffmpeg_recycle_minutes",
             "experimental_shared_decode",
             "settings_process_isolation",
+            "hotkey_open_settings",
             "hotkey_open_chat",
             "hotkey_look_screen",
             "hotkey_screen_capture",
@@ -2026,8 +2028,8 @@ class Config:
         # 全局快捷键：收成规范形式（顺序/大小写统一），不认识/残缺 → 空串。
         # 归一化放在这里而不是只靠设置页，是因为配置文件可能被手改。
         from . import hotkey_spec as _hotkey_spec
-        for _hotkey_key in ("hotkey_open_chat", "hotkey_look_screen",
-                            "hotkey_screen_capture"):
+        for _hotkey_key in ("hotkey_open_settings", "hotkey_open_chat",
+                            "hotkey_look_screen", "hotkey_screen_capture"):
             self.data[_hotkey_key] = _hotkey_spec.normalize(self.data.get(_hotkey_key))
         # 枚举键必须先 str() 再判成员：直接 `x not in {...}` 遇到 list/dict 抛
         # TypeError: unhashable type（json 合法脏值），Config() 构造失败 → 启动崩、

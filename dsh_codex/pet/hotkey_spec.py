@@ -73,6 +73,12 @@ _NAMED_KEYS = {
     "scrolllock": 0x91,
     "num0": 0x60, "num1": 0x61, "num2": 0x62, "num3": 0x63, "num4": 0x64,
     "num5": 0x65, "num6": 0x66, "num7": 0x67, "num8": 0x68, "num9": 0x69,
+    # 常用标点键（如 Ctrl+Alt+, 打开设置）
+    ",": 0xBC, "comma": 0xBC,
+    ".": 0xBE, "period": 0xBE,
+    "/": 0xBF, "slash": 0xBF,
+    "-": 0xBD, "minus": 0xBD,
+    "`": 0xC0, "backquote": 0xC0,
     # 小键盘运算符：**不用 "+" 做名字**（本模块用 "+" 分隔组合键，"num+" 会被切坏），
     # 统一写成 numplus。这些键与数字键一样，Qt 侧靠 KeypadModifier 表达。
     "num*": 0x6A, "numplus": 0x6B, "num-": 0x6D, "num.": 0x6E, "num/": 0x6F,
@@ -118,7 +124,7 @@ def _key_code(token: str) -> int | None:
         upper = token.upper()
         if upper in _ASCII_LETTERS or upper in _ASCII_DIGITS:
             return ord(upper)  # 字母/数字的 vk 就是大写 ASCII
-        return None
+        return _NAMED_KEYS.get(low)
     # 判**原始 token**（不是小写化结果）：Kelvin 符号 K 的 ``lower()`` 就是 "k"，
     # 所以 "CapsLocK" 这种小写化后全 ASCII、会命中 CapsLock —— 必须看原串。
     if not token.isascii():
