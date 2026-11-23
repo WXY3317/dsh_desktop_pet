@@ -119,7 +119,7 @@ class ChatService(QObject):
         self.stop()
     def send(self,messages:list[dict[str,Any]],config:ProviderConfig,request_id=None):
         self.stop(); rid=request_id or uuid.uuid4().hex; cancel=threading.Event(); config.host_tool_approval=lambda title,detail:self._request_host_approval(title,detail,cancel)
-        use_dsh=getattr(config,'backend','openai')=='dsh'
+        use_dsh=getattr(config,'backend','dsh')=='dsh'
         if use_dsh and self._dsh_provider is None: self._dsh_provider=DshProvider()
         provider=self._dsh_provider if use_dsh else self.provider
         if not use_dsh: config.dsh_session_id=''

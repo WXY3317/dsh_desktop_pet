@@ -83,12 +83,12 @@ class _AiSettingsPage(QWidget):
             self.provider_combo.addItem(self._provider_label(provider_item), pid)
         self.provider_combo.setCurrentData(self.settings.active_provider)
 
-        # 后端类型：OpenAI 兼容 API 或本机 DSH Agent
+        # 后端类型：DSH Agent（默认）或 OpenAI 兼容 API
         from .models import BACKENDS, DSH_PERMISSION_MODES
         self.backend = ModernSelect(self, width=230)
+        self.backend.addItem("DSH Agent", "dsh")
         self.backend.addItem("OpenAI 兼容 API", "openai")
-        self.backend.addItem("DSH Agent（本机电脑控制）", "dsh")
-        self.backend.setCurrentData(provider.backend if provider.backend in BACKENDS else "openai")
+        self.backend.setCurrentData(provider.backend if provider.backend in BACKENDS else "dsh")
         self.name = _line_edit(provider.name)
         self.url = _line_edit(provider.base_url)
         self.model = _line_edit(provider.model)
@@ -814,7 +814,7 @@ class _AiSettingsPage(QWidget):
         key_text = self.key.text()
         vkey_text = self.vision_key.text()
         self._provider_drafts[pid] = {
-            "backend": str(self.backend.currentData() or "openai"),
+            "backend": str(self.backend.currentData() or "dsh"),
             "name": self.name.text().strip(),
             "base_url": self.url.text().strip(),
             "model": self.model.text().strip(),
@@ -969,7 +969,7 @@ class _AiSettingsPage(QWidget):
         p.verify_ssl = bool(draft.get("verify_ssl", p.verify_ssl))
         p.thinking = str(draft.get("thinking", p.thinking) or "auto")
         p.reasoning_effort = str(draft.get("reasoning_effort", p.reasoning_effort) or "high")
-        p.backend = str(draft.get("backend", p.backend) or "openai")
+        p.backend = str(draft.get("backend", p.backend) or "dsh")
         p.dsh_workspace = str(draft.get("dsh_workspace", p.dsh_workspace) or "")
         p.dsh_permission_mode = str(draft.get("dsh_permission_mode", p.dsh_permission_mode) or "workspace-write")
         p.dsh_bin = str(draft.get("dsh_bin", p.dsh_bin) or "")
@@ -1021,7 +1021,7 @@ class _AiSettingsPage(QWidget):
             verify_ssl=not self.skip_ssl.isChecked(),
             thinking=str(self.thinking_mode.currentData() or "auto"),
             reasoning_effort=str(self.reasoning_effort.currentData() or "high"),
-            backend=str(self.backend.currentData() or "openai"),
+            backend=str(self.backend.currentData() or "dsh"),
             dsh_workspace=self.dsh_workspace.text().strip(),
             dsh_permission_mode=str(self.dsh_permission.currentData() or "workspace-write"),
             dsh_bin=self.dsh_bin.text().strip(),
@@ -1043,7 +1043,7 @@ class _AiSettingsPage(QWidget):
         self._test_thread.start()
 
     def _run_test_worker(self, provider) -> None:
-        if getattr(provider, 'backend', 'openai') == 'dsh':
+        if getattr(provider, 'backend', 'dsh') == 'dsh':
             from .providers import test_connection_dsh
             result = test_connection_dsh(provider, timeout=30.0)
         else:

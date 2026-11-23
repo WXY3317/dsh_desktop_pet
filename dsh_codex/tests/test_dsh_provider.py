@@ -38,10 +38,12 @@ def test_dsh_config_roundtrip():
     assert 'dsh_session_id' not in dumped['providers']['dsh-1']
 
 
-def test_dsh_config_defaults_are_openai():
+def test_dsh_config_defaults_are_dsh():
     p = ProviderConfig.from_dict('x', {'name': 'x'})
-    assert p.backend == 'openai'
+    assert p.backend == 'dsh'
     assert p.dsh_permission_mode == 'workspace-write'
+    p_openai = ProviderConfig.from_dict('y', {'name': 'y', 'backend': 'openai'})
+    assert p_openai.backend == 'openai'
 
 
 def test_dsh_config_invalid_permission_falls_back():
