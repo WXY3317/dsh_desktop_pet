@@ -128,7 +128,7 @@ def test_dsh_provider_stream(monkeypatch):
     ))
     kinds = [(e.kind, e.text) for e in events if isinstance(e, dsh_provider.StreamEvent)]
     texts = [e for e in events if isinstance(e, str)]
-    assert any('bash' in t for _, t in kinds)
+    assert kinds == []
     assert texts == ['已完成']
     provider.shutdown()
 

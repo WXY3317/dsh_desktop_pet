@@ -270,24 +270,23 @@ class DshProvider:
         def on_notification(notification) -> None:
             if cancel_event.is_set():
                 return
-            if getattr(notification, 'method', '') == 'session.status':
+            method = getattr(notification, 'method', '')
+            if method == 'session.status':
                 status = str((notification.payload or {}).get('status') or '')
-                if status == 'working':
-                    events.put(StreamEvent('status', 'DSH 正在处理…'))
+                if status:
+                    log.debug('DSH session status: %s', status)
                 return
-            if getattr(notification, 'method', '') != 'session.event':
+            if method != 'session.event':
                 return
             payload = notification.payload or {}
             event = payload.get('event')
             if not isinstance(event, dict):
                 return
             kind = str(event.get('type') or '')
-            if kind == 'assistant/message':
-                for tool in _tool_names(event):
-                    events.put(StreamEvent('status', f'🛠 DSH 正在调用工具：{tool}'))
-            elif kind == 'tool/call':
-                for tool in _tool_names(event):
-                    events.put(StreamEvent('status', f'🛠 DSH 正在调用工具：{tool}'))
+            if kind in ('assistant/message', 'tool/call'):
+                tools = _tool_names(event)
+                if tools:
+                    log.debug('DSH tool call: %s', ', '.join(tools))
 
         def runner() -> None:
             try:
