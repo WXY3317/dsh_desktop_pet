@@ -102,7 +102,6 @@ from . import settings_close_flow
 from .application_icon import load_application_icon
 from .settings_slot_config import route_settings_config
 from .speech_bubble import BUBBLE_STYLE_PRESETS
-from .update_settings import UpdatePage
 
 
 def _chat_feature_available() -> bool:
@@ -1029,11 +1028,6 @@ class ModernSettingsDialog(QDialog):
 
             self.festival_page = FestivalSettingsPage(self.config, self)
 
-        # 更新页是命令/状态面板，不写入 Config；它与常规域同级，便于从菜单
-        # 和设置窗口进入同一套检查、下载、校验、安装流程。
-        self.update_page = UpdatePage(
-            self.config, include_chat=self.chat_build_capable, parent=self
-        )
         self._rebuild_domain_navigation()
         self.sidebar.currentRowChanged.connect(self.pages.setCurrentIndex)
         self.sidebar.setCurrentRow(0)
@@ -1869,6 +1863,7 @@ class ModernSettingsDialog(QDialog):
                 # 「光标隐藏时自动穿透」回主组：它也是窗口旗标类偏好（与置顶/全屏隐藏同族），
                 # 用户找它会先看这一组；原先跟「直播捕获」一起塞进"Windows 兼容"是埋掉了它。
                 ("窗口与系统", claim("dock_icon", "on_top", "auto_hide_fullscreen", "cursor_hidden_passthrough", "cross_screen")),
+                ("全局快捷键", settings_hotkeys.build_hotkey_rows(self)),
                 # 「直播捕获兼容」单独进一层折叠：行说明有四段（重启级切换、OBS 捕获方式、
                 # 平台限制、作用域），平铺在首屏就是逼用户读完。组描述只写一句"这一项做什么"，
                 # 重启/平台限制/作用域全部留在行内（展开即见全文），搜索照旧可达。
@@ -2211,7 +2206,6 @@ class ModernSettingsDialog(QDialog):
             "自动化与联动": automation,
             "语音": voice,
             "文件识别": file_interpret,
-            "更新": self.update_page,
         }
         for label, icon in SETTINGS_DOMAIN_NAV:
             content = domain_content.get(label)
@@ -2223,11 +2217,9 @@ class ModernSettingsDialog(QDialog):
         # 搜索索引随重建刷新：初装时收集的行可能已随旧页销毁（外部改配置触发
         # 刷新后，旧索引里的死行会让搜索/清匹配直接 RuntimeError——astra P1-1）；
         # 只收仍挂在某个域页上的行（未激活模块未挂载的行不入索引）。
-        from .settings_about import AuthorRow
-
         live_pages = [self.pages.widget(i) for i in range(self.pages.count())]
         self._search_rows = [
-            row for row in self.findChildren(SettingRow) + self.findChildren(AuthorRow)
+            row for row in self.findChildren(SettingRow)
             if any(page.isAncestorOf(row) for page in live_pages)
         ]
         # 未挂载的散落控件全部隐藏：模块停用时没进任何域页布局的控件会以

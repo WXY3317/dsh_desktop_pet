@@ -29,6 +29,7 @@ from .settings_widgets import SettingRow
 
 #: 动作 → 给用户的一句说明（行 hint）
 _ACTION_HINTS = {
+    "open_settings": "在任意程序前台时按这个组合键，直接打开桌宠设置窗口。",
     "open_chat": "在任意程序前台时按这个组合键，直接打开 AI 对话窗口。",
     "look_screen": "按一下就让它看一眼当前屏幕并说说看到了什么。",
     "screen_capture": "按一下进入截图提问（框选区域后发给模型）。",
@@ -72,6 +73,11 @@ _QT_KEYS = {
     Qt.Key.Key_CapsLock: 0x14,
     Qt.Key.Key_NumLock: 0x90,
     Qt.Key.Key_ScrollLock: 0x91,
+    Qt.Key.Key_Comma: 0xBC,
+    Qt.Key.Key_Period: 0xBE,
+    Qt.Key.Key_Slash: 0xBF,
+    Qt.Key.Key_Minus: 0xBD,
+    Qt.Key.Key_QuoteLeft: 0xC0,
 }
 
 
@@ -218,6 +224,15 @@ def _row_control(dialog, action: str) -> QWidget:
             edit.setToolTip("需要至少一个修饰键（Ctrl/Alt/Shift/Win）+ 一个常见按键")
         else:
             edit.setToolTip("")
+            if text:
+                for other_action, other_val in list(dialog._hotkey_values.items()):
+                    if other_action != action and other_val == text:
+                        dialog._hotkey_values[other_action] = ""
+                        other_edit = dialog._hotkey_edits.get(other_action)
+                        if other_edit is not None:
+                            other_edit.blockSignals(True)
+                            other_edit.setKeySequence(QKeySequence())
+                            other_edit.blockSignals(False)
         dialog._hotkey_values[action] = text
 
     def _clear() -> None:

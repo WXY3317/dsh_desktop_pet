@@ -40,6 +40,7 @@ WM_HOTKEY = 0x0312
 
 #: 动作 → 配置键。键名与设置行的 ``key`` 同名（「已修改」标记与单项重置才会自动可比）。
 ACTIONS: dict[str, str] = {
+    "open_settings": "hotkey_open_settings",
     "open_chat": "hotkey_open_chat",
     "look_screen": "hotkey_look_screen",
     "screen_capture": "hotkey_screen_capture",
@@ -47,6 +48,7 @@ ACTIONS: dict[str, str] = {
 
 #: 动作的中文名（日志/提示用）
 ACTION_LABELS: dict[str, str] = {
+    "open_settings": "打开设置",
     "open_chat": "AI 对话",
     "look_screen": "看看屏幕",
     "screen_capture": "截图提问",
