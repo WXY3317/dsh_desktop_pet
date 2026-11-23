@@ -298,6 +298,8 @@ class ChatWindow(QDialog):
         self._auth_callback = auth_callback
         self.setObjectName("chat-window")
         self.setWindowTitle("AI 对话")
+        from ..application_icon import load_application_icon
+        self.setWindowIcon(load_application_icon())
         # 窗口级图标主题：浅色表面用深灰轮廓图标（rename 按钮等），
         # 避免深色系统 palette 白前景造成白底白图
         self.setProperty("menuStyle", "modern")

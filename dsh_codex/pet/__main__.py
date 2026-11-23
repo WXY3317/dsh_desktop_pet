@@ -99,8 +99,11 @@ def _run_settings(config=None) -> int:
     载入素材库/ffmpeg/托盘/灵动岛，独立进程省内存的前提（也省启动时间）就没了。
     """
     from PySide6.QtWidgets import QApplication
+    from .application_icon import apply_windows_app_id, load_application_icon
 
+    apply_windows_app_id()
     app = QApplication.instance() or QApplication(sys.argv)
+    app.setWindowIcon(load_application_icon())
     from .platform_mac import _mac_set_dock_icon_visible
 
     # The main pet owns the Dock item; its settings helper remains a GUI accessory.

@@ -51,6 +51,7 @@ from . import themes as chat_themes
 from .service import ChatService
 from .session_store import SessionStore
 from .utils import _short_title
+from ..application_icon import load_application_icon
 from ..context_menus.icons import vector_widget_icon
 
 
@@ -1190,6 +1191,7 @@ class ChatWindow(QDialog):
         self._auth_callback = auth_callback
         self.setObjectName("chat-window")
         self.setWindowTitle("AI 对话")
+        self.setWindowIcon(load_application_icon())
         # 窗口级图标主题：QSS 表面为浅色，深色系统 palette 前景是白色，
         # 会让关闭/最小化/新建/删除等图标白底白图不可见（见 icons._icon_theme）
         self.setProperty("menuStyle", "modern")

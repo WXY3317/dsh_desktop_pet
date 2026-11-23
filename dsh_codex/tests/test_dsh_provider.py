@@ -141,3 +141,91 @@ def test_dsh_provider_no_user_message(monkeypatch):
     config = ProviderConfig.from_dict('dsh-1', {'backend': 'dsh'})
     with pytest.raises(ProviderError):
         list(provider.stream([{'role': 'system', 'content': 'x'}], config, threading.Event()))
+
+
+def test_dsh_provider_closes_old_harness_on_permission_switch(monkeypatch):
+    from pet.chat import dsh_provider
+
+    created: list[object] = []
+
+    class TrackingHarness:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+            self.closed = False
+            self.resume_calls = 0
+            self.client = MagicMock()
+            self.client.next_request.side_effect = RuntimeError('no requests')
+            created.append(self)
+
+        def start(self):
+            pass
+
+        def resume_session(self, sid):
+            self.resume_calls += 1
+            if self.resume_calls == 1 and len(created) == 1:
+                raise RuntimeError(f'session "{sid}" not found')
+            # Second harness can only resume if the first harness was closed first.
+            if len(created) > 1 and not created[0].closed:
+                raise RuntimeError(f'session "{sid}" is already owned by an active write handle')
+            return types.SimpleNamespace(run=lambda _p, on_notification=None: types.SimpleNamespace(final_response='ok'))
+
+        def start_session(self, sid):
+            return types.SimpleNamespace(run=lambda _p, on_notification=None: types.SimpleNamespace(final_response='ok'))
+
+        def close(self):
+            self.closed = True
+
+    sdk = types.ModuleType('deepseek_harness')
+    sdk.DeepSeekHarness = TrackingHarness
+    monkeypatch.setattr(dsh_provider, '_load_sdk', lambda path='': sdk)
+
+    provider = dsh_provider.DshProvider()
+    cfg1 = ProviderConfig.from_dict('dsh-1', {'backend': 'dsh', 'dsh_permission_mode': 'workspace-write'})
+    cfg1.dsh_session_id = 's1'
+    assert list(provider.stream([{'role': 'user', 'content': 'hi'}], cfg1, threading.Event())) == ['ok']
+    # Same harness second turn should NOT redundantly call resume_session.
+    assert list(provider.stream([{'role': 'user', 'content': 'hi2'}], cfg1, threading.Event())) == ['ok']
+    assert created[0].resume_calls == 1
+
+    # Switch permission mode: old harness must be closed before new one starts.
+    cfg2 = ProviderConfig.from_dict('dsh-1', {'backend': 'dsh', 'dsh_permission_mode': 'danger-full-access'})
+    cfg2.dsh_session_id = 's1'
+    assert list(provider.stream([{'role': 'user', 'content': 'hi3'}], cfg2, threading.Event())) == ['ok']
+    assert created[0].closed is True
+    assert len(created) == 2
+    provider.shutdown()
+
+
+def test_dsh_provider_recovers_from_session_conflict(monkeypatch):
+    from pet.chat import dsh_provider
+
+    seen_ids: list[str] = []
+
+    class ConflictHarness:
+        def __init__(self, **kwargs):
+            self.client = MagicMock()
+            self.client.next_request.side_effect = RuntimeError('no requests')
+
+        def start(self):
+            pass
+
+        def resume_session(self, sid):
+            raise RuntimeError(f'session "{sid}" is already owned by an active write handle')
+
+        def start_session(self, sid):
+            seen_ids.append(sid)
+            return types.SimpleNamespace(run=lambda _p, on_notification=None: types.SimpleNamespace(final_response='recovered'))
+
+        def close(self):
+            pass
+
+    sdk = types.ModuleType('deepseek_harness')
+    sdk.DeepSeekHarness = ConflictHarness
+    monkeypatch.setattr(dsh_provider, '_load_sdk', lambda path='': sdk)
+
+    provider = dsh_provider.DshProvider()
+    cfg = ProviderConfig.from_dict('dsh-1', {'backend': 'dsh', 'dsh_permission_mode': 'danger-full-access'})
+    cfg.dsh_session_id = 'abc'
+    assert list(provider.stream([{'role': 'user', 'content': 'hi'}], cfg, threading.Event())) == ['recovered']
+    assert len(seen_ids) == 1 and seen_ids[0].startswith('pet-abc-')
+    provider.shutdown()
