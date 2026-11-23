@@ -201,7 +201,7 @@ class MessageBubble(QFrame):
         self.state = state
         self.setProperty("state", state)
         if state == "streaming":
-            self.status_label.setText("正在生成…")
+            self.status_label.setText("我正在思考中")
             self.status_label.show()
             self.retry_button.hide()
         elif state == "error":
@@ -234,7 +234,7 @@ class ChatComposer(QFrame):
 
         self.input = QPlainTextEdit()
         self.input.setObjectName("chat-input")
-        self.input.setPlaceholderText("和桌宠说点什么…  Enter 发送，Shift+Enter 换行")
+        self.input.setPlaceholderText("和我一起聊天+工作吧")
         self.input.setMinimumHeight(82)
         self.input.setMaximumHeight(150)
         self.input.installEventFilter(self)
@@ -242,7 +242,7 @@ class ChatComposer(QFrame):
 
         footer = QHBoxLayout()
         footer.setContentsMargins(0, 0, 0, 0)
-        self.hint = QLabel("内容会保存到当前角色的本地会话")
+        self.hint = QLabel("")
         self.hint.setObjectName("composer-hint")
         footer.addWidget(self.hint)
         footer.addStretch(1)
@@ -278,7 +278,7 @@ class ChatComposer(QFrame):
     def _flash_hint(self, message: str) -> None:
         """短提示（钉为记忆反馈等）：与 modern 窗 composer._flash_notice 同一形态。"""
         self.hint.setText(message)
-        QTimer.singleShot(5000, self.hint, lambda: self.hint.setText("内容会保存到当前角色的本地会话"))
+        QTimer.singleShot(5000, self.hint, lambda: self.hint.setText(""))
 
     def set_busy(self, busy: bool) -> None:
         self._busy = bool(busy)

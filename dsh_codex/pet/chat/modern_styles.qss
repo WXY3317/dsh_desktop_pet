@@ -127,6 +127,12 @@ QToolButton#composer-attach-button {
     color: #252a32;
 }
 QToolButton#composer-attach-button:hover { background: #f0f2f5; }
+QToolButton#composer-permission-button {
+    height: 28px; padding: 0 9px 0 7px; border: none; border-radius: 10px;
+    background: transparent; color: #525965; font-size: 12px;
+}
+QToolButton#composer-permission-button:hover { background: #f0f2f5; color: #252a32; }
+QToolButton#composer-permission-button:disabled { color: #a7aeb8; }
 QToolButton#send-button {
     width: 34px; height: 34px; border: none; border-radius: 17px;
     color: #ffffff; background: @ACCENT@;

@@ -97,7 +97,7 @@ class _AiSettingsPage(QWidget):
         self.dsh_workspace = _line_edit(provider.dsh_workspace)
         self.dsh_workspace.setPlaceholderText("留空为用户主目录；DSH 仅能在此目录内读写")
         self.dsh_permission = ModernSelect(self, width=230)
-        for mode, label in zip(DSH_PERMISSION_MODES, ("只读", "工作区可写（推荐）", "完全访问")):
+        for mode, label in zip(DSH_PERMISSION_MODES, ("仅可查看", "工作区内修改（推荐）", "完全权限")):
             self.dsh_permission.addItem(label, mode)
         self.dsh_permission.setCurrentData(provider.dsh_permission_mode)
         self.dsh_bin = _line_edit(provider.dsh_bin)

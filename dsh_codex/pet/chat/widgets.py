@@ -11,8 +11,8 @@ import uuid
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, QPoint, QRect, QRectF, QSize, Qt, Signal, QTimer
-from PySide6.QtGui import QColor, QGuiApplication, QImage, QImageReader, QMouseEvent, QPainter, QPainterPath, QPalette, QPixmap
+from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, QRectF, QSize, Qt, Signal, QTimer
+from PySide6.QtGui import QColor, QGuiApplication, QIcon, QImage, QImageReader, QMouseEvent, QPainter, QPainterPath, QPalette, QPen, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
     QDialog,
@@ -44,7 +44,7 @@ from .lifecycle import release_window_when_idle
 from .markdown_view import markdown_to_html
 from .memory import ChatMemory, MemoryPayload, memory_payload, parse_remember_command
 from .memory_extract import schedule_extraction
-from .models import ChatMessage
+from .models import ChatMessage, DSH_PERMISSION_MODES
 from .pet_link import PetChatLink
 from .prompt import PromptBuilder, load_character_manifest
 from . import themes as chat_themes
@@ -596,7 +596,12 @@ class MessageBubble(QFrame):
     def _thinking_summary(self) -> str:
         searched = any(line.startswith(("🔍", "📄")) for line in self._activity_lines)
         if not self._thinking_done:
-            label = "💭 深度思考中…" if self._reasoning_text else "🌐 联网检索中…"
+            if self._reasoning_text:
+                label = "💭 深度思考中…"
+            elif searched:
+                label = "🔍 联网检索中…"
+            else:
+                label = "我正在思考中"
         elif self._reasoning_text and searched:
             label = "💭 已联网搜索并深度思考"
         elif self._reasoning_text:
@@ -604,7 +609,7 @@ class MessageBubble(QFrame):
         elif searched:
             label = "🔍 已联网搜索"
         else:
-            label = "🌐 联网检索过程"
+            label = "思考过程"
         arrow = "▾" if self.thinking_toggle.isChecked() else "▸"
         return f"{arrow} {label}（{len(self._reasoning_text)} 字）" if self._reasoning_text else f"{arrow} {label}"
 
@@ -642,7 +647,7 @@ class MessageBubble(QFrame):
         # the ordinary copy toolbar would otherwise float below the card.
         self.tools.setVisible(state not in {"error", "streaming"})
         if state == "streaming":
-            self.status_label.setText("正在生成…")
+            self.status_label.setText("我正在思考中")
             self.error_actions.show()
             self.retry_button.setVisible(False)
         elif state == "error":
@@ -874,9 +879,64 @@ class AttachmentChip(QFrame):
             super().leaveEvent(event)
 
 
+_DSH_PERMISSION_ITEMS: tuple[tuple[str, str, str], ...] = (
+    ("read-only", "仅可查看", "只读模式：可读取文件与信息，不允许修改文件或执行写操作"),
+    ("workspace-write", "工作区内修改", "默认推荐：可在工作目录内修改，越权操作前弹窗确认"),
+    ("danger-full-access", "完全权限", "开放全部文件与命令权限，操作不再弹窗确认"),
+)
+_DSH_PERMISSION_META: dict[str, tuple[str, str]] = {
+    mode: (label, tip) for mode, label, tip in _DSH_PERMISSION_ITEMS
+}
+
+
+def _dsh_permission_icon(mode: str, size: int = 16, color: str = "#4b5563") -> QIcon:
+    """绘制与 DeepSeek Harness 风格一致的盾牌权限矢量图标。"""
+    scale = 2
+    px = size * scale
+    pm = QPixmap(px, px)
+    pm.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pm)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    painter.scale(scale, scale)
+    pen = QPen(QColor(color), 1.35, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+    painter.setPen(pen)
+    painter.setBrush(Qt.BrushStyle.NoBrush)
+
+    cx = size / 2.0
+    # 盾牌外框
+    shield = QPainterPath()
+    shield.moveTo(cx, 1.8)
+    shield.lineTo(size - 2.4, 3.8)
+    shield.lineTo(size - 2.4, size * 0.54)
+    shield.cubicTo(size - 2.4, size * 0.78, cx + 2.4, size - 2.2, cx, size - 1.5)
+    shield.cubicTo(cx - 2.4, size - 2.2, 2.4, size * 0.78, 2.4, size * 0.54)
+    shield.lineTo(2.4, 3.8)
+    shield.closeSubpath()
+    painter.drawPath(shield)
+
+    if mode == "read-only":
+        # 盾牌内对勾
+        painter.drawLine(QPointF(cx - 2.6, cx + 0.3), QPointF(cx - 0.6, cx + 2.3))
+        painter.drawLine(QPointF(cx - 0.6, cx + 2.3), QPointF(cx + 3.0, cx - 1.7))
+    elif mode == "danger-full-access":
+        # 盾牌内感叹号
+        painter.drawLine(QPointF(cx, 5.2), QPointF(cx, 9.2))
+        painter.drawPoint(QPointF(cx, 11.4))
+    else:
+        # workspace-write：盾牌内编辑横线
+        painter.drawLine(QPointF(cx - 2.4, 6.4), QPointF(cx + 2.4, 6.4))
+        painter.drawLine(QPointF(cx - 2.4, 8.8), QPointF(cx + 1.4, 8.8))
+        painter.drawLine(QPointF(cx - 2.4, 11.2), QPointF(cx + 0.4, 11.2))
+
+    painter.end()
+    pm.setDevicePixelRatio(scale)
+    return QIcon(pm)
+
+
 class ChatComposer(QFrame):
     send_requested = Signal()
     notice = Signal(str)  # 附件超限等需要明确提示用户的事件
+    permission_changed = Signal(str)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -884,6 +944,7 @@ class ChatComposer(QFrame):
         self.setAcceptDrops(True)
         self._busy = False
         self._ime_composing = False  # 输入法组合中（防止回车误发送）
+        self._dsh_permission_mode = "workspace-write"
         self.attachment_paths: list[Path] = []
         root = QVBoxLayout(self)
         root.setContentsMargins(12, 7, 9, 7)
@@ -899,7 +960,7 @@ class ChatComposer(QFrame):
 
         self.input = AttachmentTextEdit(self)
         self.input.setObjectName("chat-input")
-        self.input.setPlaceholderText("和桌宠说点什么…  Enter 发送，Shift+Enter 换行")
+        self.input.setPlaceholderText("和我一起聊天+工作吧")
         self.input.setMinimumHeight(38)
         self.input.setMaximumHeight(68)
         self.input.installEventFilter(self)
@@ -915,7 +976,15 @@ class ChatComposer(QFrame):
         self.attach_button.clicked.connect(self.choose_attachments)
         self.mode_button = None
         footer.addWidget(self.attach_button)
-        self.hint = QLabel("内容会保存到当前角色的本地会话")
+        self.permission_button = QToolButton(self.toolbar)
+        self.permission_button.setObjectName("composer-permission-button")
+        self.permission_button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.permission_button.setIconSize(QSize(15, 15))
+        self.permission_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.permission_button.clicked.connect(self._show_permission_menu)
+        footer.addWidget(self.permission_button)
+        self.set_dsh_permission(self._dsh_permission_mode, visible=True)
+        self.hint = QLabel("")
         self.hint.setObjectName("composer-hint")
         footer.addWidget(self.hint)
         footer.addStretch(1)
@@ -930,6 +999,46 @@ class ChatComposer(QFrame):
         root.addWidget(self.toolbar)
         self.input.textChanged.connect(self._update_enabled)
         self._update_enabled()
+
+    def set_dsh_permission(self, mode: str, *, visible: bool = True) -> None:
+        normalized = mode if mode in _DSH_PERMISSION_META else "workspace-write"
+        self._dsh_permission_mode = normalized
+        label, tip = _DSH_PERMISSION_META[normalized]
+        self.permission_button.setIcon(_dsh_permission_icon(normalized, 15))
+        self.permission_button.setText(f" {label} ⌄")
+        self.permission_button.setToolTip(f"DSH 权限：{label}\n{tip}")
+        self.permission_button.setAccessibleName(f"DSH 权限：{label}")
+        self.permission_button.setVisible(bool(visible))
+
+    def _show_permission_menu(self) -> None:
+        menu = QMenu(self)
+        menu.setObjectName("dsh-permission-menu")
+        menu.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
+        menu.setMinimumWidth(176)
+        menu.setStyleSheet(
+            "QMenu{background:#ffffff;color:#252a32;border:1px solid #e3e7ee;border-radius:12px;padding:6px;}"
+            "QMenu::item{min-height:30px;padding:4px 14px 4px 10px;border-radius:8px;color:#252a32;font-size:13px;}"
+            "QMenu::item:selected{background:#f2f4f8;color:#111827;}"
+        )
+        for mode, label, tip in _DSH_PERMISSION_ITEMS:
+            text = f"{label}\t✓" if mode == self._dsh_permission_mode else label
+            action = menu.addAction(_dsh_permission_icon(mode, 16, "#252a32"), text)
+            action.setToolTip(tip)
+            action.triggered.connect(lambda _checked=False, m=mode: self._select_permission(m))
+        cur_label, _ = _DSH_PERMISSION_META[self._dsh_permission_mode]
+        self.permission_button.setText(f" {cur_label} ⌃")
+        menu.aboutToHide.connect(
+            lambda: self.permission_button.setText(f" {_DSH_PERMISSION_META[self._dsh_permission_mode][0]} ⌄")
+        )
+        menu_size = menu.sizeHint()
+        popup_pos = self.permission_button.mapToGlobal(QPoint(0, -menu_size.height() - 6))
+        menu.popup(popup_pos)
+
+    def _select_permission(self, mode: str) -> None:
+        if mode not in _DSH_PERMISSION_META:
+            return
+        self.set_dsh_permission(mode, visible=self.permission_button.isVisible())
+        self.permission_changed.emit(mode)
 
     def choose_attachments(self) -> None:
         paths, _selected = QFileDialog.getOpenFileNames(
@@ -958,7 +1067,7 @@ class ChatComposer(QFrame):
             self.hint.setText(message)
             # 带上下文对象：hint 销毁（聊天窗关闭即销毁）时定时器自动取消，
             # 不再回调到已删控件（关闭即销毁前窗口永不销毁，此隐患是潜伏态）
-            QTimer.singleShot(5000, self.hint, lambda: self.hint.setText("内容会保存到当前角色的本地会话"))
+            QTimer.singleShot(5000, self.hint, lambda: self.hint.setText(""))
 
     def _refresh_attachments(self) -> None:
         while self.attachment_layout.count():
@@ -1055,6 +1164,7 @@ class ChatComposer(QFrame):
 
     def set_busy(self, busy: bool) -> None:
         self._busy = bool(busy)
+        self.permission_button.setEnabled(not self._busy)
         self.send.setIcon(vector_widget_icon(self.send, "stop" if self._busy else "send", 17))
         self.send.setToolTip("停止" if self._busy else "发送")
         self.send.setProperty("busy", self._busy)
@@ -1551,6 +1661,8 @@ class ChatWindow(QDialog):
         self.batch_pin_button.clicked.connect(self.pin_selected_sessions)
         self.batch_delete_button.clicked.connect(self.delete_selected_sessions)
         self.composer.send_requested.connect(self.send_message)
+        self.composer.permission_changed.connect(self._on_dsh_permission_changed)
+        self._sync_composer_permission()
         self.service.started.connect(self._started)
         self.service.delta.connect(self._delta)
         self.service.activity.connect(self._activity)
@@ -2200,10 +2312,30 @@ class ChatWindow(QDialog):
             self._refresh_sessions()
             self._bottom()
 
+    def _sync_composer_permission(self) -> None:
+        active = self.settings.active_config
+        is_dsh = getattr(active, "backend", "dsh") == "dsh"
+        mode = getattr(active, "dsh_permission_mode", "workspace-write")
+        self.composer.set_dsh_permission(mode, visible=is_dsh)
+
+    def _on_dsh_permission_changed(self, mode: str) -> None:
+        if mode not in DSH_PERMISSION_MODES:
+            return
+        self.settings = self.config.chat_settings()
+        active = self.settings.active_config
+        if getattr(active, "dsh_permission_mode", "") == mode:
+            self._sync_composer_permission()
+            return
+        active.dsh_permission_mode = mode
+        self.config.set_chat_settings(self.settings)
+        self.config.save()
+        self._sync_composer_permission()
+
     def refresh_settings(self) -> None:
         self.settings = self.config.chat_settings()
         self.provider_label.setText(self.settings.active_config.model)
         self.provider_label.setToolTip(self.settings.active_config.model)
+        self._sync_composer_permission()
         self._apply_character_theme()
         self._style()
         self._refresh_sessions()
