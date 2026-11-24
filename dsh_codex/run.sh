@@ -37,10 +37,11 @@ REQ="$ROOT/requirements.txt"
 STAMP="$VENV/.deps-ok"
 HASHFILE="$VENV/.deps-hash"
 
-# Warn early if Ubuntu 22.04 is missing libxcb-cursor0 (required by Qt6 xcb).
+# Warn early if Ubuntu is missing libxcb-cursor0 (required by Qt6 xcb).
+# Note: avoid `grep -q` under `set -o pipefail` because early close sends SIGPIPE to ldconfig.
 if command -v ldconfig >/dev/null 2>&1; then
-  if ! ldconfig -p 2>/dev/null | grep -q 'libxcb-cursor\.so\.0'; then
-    echo "[WARN] libxcb-cursor0 not found; Qt xcb plugin may fail on Ubuntu 22.04." >&2
+  if ! ldconfig -p 2>/dev/null | grep 'libxcb-cursor\.so\.0' >/dev/null; then
+    echo "[WARN] libxcb-cursor0 not found; Qt xcb plugin may fail on Ubuntu." >&2
     echo "       Run ./setup_ubuntu22.sh first to install required system libraries." >&2
   fi
 fi
@@ -86,11 +87,17 @@ if [ "$NEED_INSTALL" -eq 1 ]; then
   fi
 fi
 
-# On Ubuntu 22.04 GNOME Wayland, prefer XWayland (xcb) when DISPLAY is present so
+# On Ubuntu 22.04/24.04 GNOME Wayland or WSLg, prefer XWayland (xcb) when DISPLAY is present so
 # frameless transparent overlay positioning, cursor polling, and click-through work.
 if [ -z "${QT_QPA_PLATFORM:-}" ] && [ -n "${WAYLAND_DISPLAY:-}" ] && [ -n "${DISPLAY:-}" ]; then
   export QT_QPA_PLATFORM=xcb
 fi
+
+# Silence harmless PipeWire client.conf probe warnings on WSLg / PulseAudio-only environments.
+if [ ! -f /usr/share/pipewire/client.conf ]; then
+  export PIPEWIRE_DEBUG="${PIPEWIRE_DEBUG:-0}"
+fi
+export QT_LOGGING_RULES="${QT_LOGGING_RULES:-qt.multimedia.ffmpeg=false}"
 
 if [ "$BACKGROUND" -eq 1 ]; then
   LOG_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/dsh_codex"
