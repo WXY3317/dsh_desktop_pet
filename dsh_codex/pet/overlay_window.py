@@ -52,7 +52,7 @@ from .platform_mac import (
     _mac_set_hides_on_deactivate,
     _mac_set_window_all_spaces,
 )
-from .platform_passthrough import QtPerPixelInputController
+from .platform_passthrough import create_non_win_input_controller
 from .sprite_menu import build_sprite_menu
 from .sprite_slingshot import SlingshotController
 from .tick_driver import TickDriver
@@ -289,7 +289,7 @@ class OverlayWindow(QWidget):
             # 这里此前没有任何穿透落点，整屏 overlay 就是一个整屏输入区——
             # 桌面点击被整块吞掉（发布阻断项）。
             if self._input_controller is None:
-                self._input_controller = QtPerPixelInputController(self)
+                self._input_controller = create_non_win_input_controller(self)
             # 首次创建与隐藏后恢复统一走 resume：同步收敛一次穿透态（首拍定时器
             # 之前不留「整屏吞点击」窗口）+ 重开轮询表 + 排一次延迟对账（平台显示
             # 阶段可能又重建了原生窗口，见 platform_passthrough._reconcile_after_show）。

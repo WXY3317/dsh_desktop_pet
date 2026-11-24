@@ -53,12 +53,13 @@ Qt 是否处理该标志未验证。见交付报告「未实测项」。
 
 from __future__ import annotations
 
+import ctypes
 import logging
 import sys
 from typing import TYPE_CHECKING
 
 from PySide6.QtCore import QPoint, QRect, QTimer, Qt
-from PySide6.QtGui import QCursor
+from PySide6.QtGui import QCursor, QGuiApplication
 
 if TYPE_CHECKING:
     from .overlay_window import OverlayWindow
@@ -310,3 +311,234 @@ class QtPerPixelInputController:
                 self._apply_through(False)
             except (AttributeError, OSError, RuntimeError):
                 pass
+
+
+# ---------------------------------------------------------------- Linux X11 / XWayland ShapeInput 控制器
+# 背景（Linux Wayland / XWayland / WSLg 实机根因）：
+# 上面的 ``QtPerPixelInputController`` 靠 ``QCursor.pos()`` 轮询决定何时切回
+# ``WindowTransparentForInput=False``。但 XWayland（Ubuntu 22/24 GNOME Wayland 与
+# Windows WSLg 均走 XWayland）出于安全隔离，光标不在任何可收输入的 X11 窗上时
+# 不会向 XQueryPointer 推送真实坐标——一旦全屏 overlay 在首拍被设成整窗穿透，
+# 光标永远进不来、``QCursor.pos()`` 永远冻结，桌宠彻底点不动也拖不动。
+#
+# 解法：在 X11/xcb 后端直接用 XShape 扩展的 ``ShapeInput``（只裁输入区，不动
+# ``ShapeBounding``，透明抗锯齿边缘完全保留），把可点击输入区精确设成各可见
+# sprite 的身体矩形并集；其余桌面区域由 X11/XWayland 原生穿透给下层应用，
+# 不依赖全局光标轮询；拖拽/瞄准期间临时放开为整窗，保证快速拖拽不脱手。
+
+_X11_SHAPE_SET = 0
+_X11_SHAPE_INPUT = 2
+_X11_UNSORTED = 0
+
+
+class _XRectangle(ctypes.Structure):
+    _fields_ = [
+        ("x", ctypes.c_short),
+        ("y", ctypes.c_short),
+        ("width", ctypes.c_ushort),
+        ("height", ctypes.c_ushort),
+    ]
+
+
+_X11_SHAPE_API: tuple | None | bool = False
+
+
+def _load_x11_shape_api():
+    """惰性加载 libX11 + libXext 的 XShapeCombineRectangles（失败缓存 None）。"""
+    global _X11_SHAPE_API
+    if _X11_SHAPE_API is not False:
+        return _X11_SHAPE_API
+    if not sys.platform.startswith("linux"):
+        _X11_SHAPE_API = None
+        return None
+    try:
+        libx11 = ctypes.CDLL("libX11.so.6")
+        libxext = ctypes.CDLL("libXext.so.6")
+        libx11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+        libx11.XOpenDisplay.restype = ctypes.c_void_p
+        libx11.XCloseDisplay.argtypes = [ctypes.c_void_p]
+        libx11.XFlush.argtypes = [ctypes.c_void_p]
+        libxext.XShapeCombineRectangles.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_ulong,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.POINTER(_XRectangle),
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+        ]
+        _X11_SHAPE_API = (libx11, libxext)
+    except Exception:
+        logging.debug("加载 X11 XShape API 失败，回退 Qt 轮询穿透", exc_info=True)
+        _X11_SHAPE_API = None
+    return _X11_SHAPE_API
+
+
+def _x11_shape_input_available() -> bool:
+    if not sys.platform.startswith("linux"):
+        return False
+    try:
+        platform = str(QGuiApplication.platformName() or "").lower()
+    except Exception:
+        platform = ""
+    if platform != "xcb":
+        return False
+    return _load_x11_shape_api() is not None
+
+
+class X11ShapeInputController:
+    """Linux X11 / XWayland 专用输入形状控制器：用 XShape ShapeInput 代替光标轮询。"""
+
+    POLL_INTERVAL_MS = 33
+    RECONCILE_DELAY_MS = 120
+    _HIT_PAD_PX = 4
+
+    def __init__(self, window: "OverlayWindow") -> None:
+        self._window = window
+        self._display = None
+        self._applied_key: tuple | None = None
+        self._timer = QTimer(window)
+        self._timer.setInterval(self.POLL_INTERVAL_MS)
+        self._timer.timeout.connect(self.refresh)
+
+    def _ensure_display(self):
+        api = _load_x11_shape_api()
+        if api is None:
+            return None, None, None
+        libx11, libxext = api
+        if not self._display:
+            self._display = libx11.XOpenDisplay(None)
+        if not self._display:
+            return None, None, None
+        return libx11, libxext, self._display
+
+    def _close_display(self) -> None:
+        if not self._display:
+            return
+        api = _load_x11_shape_api()
+        try:
+            if api is not None:
+                api[0].XCloseDisplay(self._display)
+        except Exception:
+            pass
+        self._display = None
+
+    def _compute_input_rects(self) -> tuple[tuple[int, int, int, int], ...]:
+        win = self._window
+        if not bool(win.isVisible()) or bool(getattr(win, "mouse_through", False)):
+            return ()
+        dpr = max(1.0, float(getattr(win, "devicePixelRatioF", lambda: 1.0)() or 1.0))
+        lw = max(1, int(win.width()))
+        lh = max(1, int(win.height()))
+        pw = max(1, int(round(lw * dpr)))
+        ph = max(1, int(round(lh * dpr)))
+
+        press_active = getattr(win, "_press_global", None) is not None
+        aiming = bool(getattr(getattr(win, "slingshot", None), "aiming", False))
+        if press_active or aiming:
+            return ((0, 0, pw, ph),)
+
+        bounds = QRect(0, 0, lw, lh)
+        pad = self._HIT_PAD_PX
+        rects: list[tuple[int, int, int, int]] = []
+        for sprite in getattr(win, "sprites", ()):
+            if not getattr(sprite, "visible", True):
+                continue
+            rotated = bool(getattr(sprite, "probe_active", False)) or (
+                abs(float(getattr(sprite, "throw_rotation", 0.0) or 0.0)) >= 1e-6
+            )
+            if rotated and callable(getattr(sprite, "paint_bounds", None)):
+                r = QRect(sprite.paint_bounds())
+            elif callable(getattr(sprite, "body_rect", None)):
+                r = QRect(sprite.body_rect())
+            else:
+                r = QRect(sprite.rect())
+            r = r.adjusted(-pad, -pad, pad, pad).intersected(bounds)
+            if r.isEmpty() or r.width() <= 0 or r.height() <= 0:
+                continue
+            x = max(0, int(round(r.x() * dpr)))
+            y = max(0, int(round(r.y() * dpr)))
+            w = max(1, min(pw - x, int(round(r.width() * dpr))))
+            h = max(1, min(ph - y, int(round(r.height() * dpr))))
+            if w > 0 and h > 0:
+                rects.append((x, y, w, h))
+        return tuple(rects)
+
+    def _clear_qt_transparent_flags(self) -> None:
+        win = self._window
+        try:
+            if win.testAttribute(_TRANSPARENT_ATTR):
+                win.setAttribute(_TRANSPARENT_ATTR, False)
+            handle = win.windowHandle()
+            if handle is not None and bool(handle.flags() & _TRANSPARENT_FLAG):
+                handle.setFlag(_TRANSPARENT_FLAG, False)
+        except Exception:
+            pass
+
+    def refresh(self, *, force: bool = False) -> None:
+        try:
+            win = self._window
+            if not getattr(win, "_alive", lambda: True)():
+                return
+            check = getattr(win, "_check_stale_press", None)
+            if callable(check):
+                check()
+            self._clear_qt_transparent_flags()
+            handle = win.windowHandle()
+            win_id = QtPerPixelInputController._handle_win_id(win, handle)
+            rects = self._compute_input_rects()
+            key = (win_id, rects)
+            if not force and key == self._applied_key:
+                return
+            libx11, libxext, dpy = self._ensure_display()
+            if dpy is None:
+                return
+            if rects:
+                arr = (_XRectangle * len(rects))(*(_XRectangle(x, y, w, h) for x, y, w, h in rects))
+                libxext.XShapeCombineRectangles(
+                    dpy, win_id, _X11_SHAPE_INPUT, 0, 0, arr, len(rects),
+                    _X11_SHAPE_SET, _X11_UNSORTED,
+                )
+            else:
+                libxext.XShapeCombineRectangles(
+                    dpy, win_id, _X11_SHAPE_INPUT, 0, 0, None, 0,
+                    _X11_SHAPE_SET, _X11_UNSORTED,
+                )
+            libx11.XFlush(dpy)
+            self._applied_key = key
+        except (AttributeError, OSError, RuntimeError):
+            logging.debug("更新 X11 ShapeInput 穿透区域失败", exc_info=True)
+
+    def resume(self) -> None:
+        self._applied_key = None
+        self._clear_qt_transparent_flags()
+        self.refresh(force=True)
+        self._timer.start()
+        QTimer.singleShot(0, self._window, self._reconcile_after_show)
+        QTimer.singleShot(self.RECONCILE_DELAY_MS, self._window, self._reconcile_after_show)
+
+    def _reconcile_after_show(self) -> None:
+        try:
+            if not self._timer.isActive():
+                return
+            self.refresh(force=True)
+        except (AttributeError, OSError, RuntimeError):
+            logging.debug("显示后对账 X11 ShapeInput 失败", exc_info=True)
+
+    def set_drag_active(self, active: bool) -> None:
+        # 按下立刻放开整窗输入，松手立刻收紧回桌宠身体矩形
+        self.refresh(force=True)
+
+    def stop(self) -> None:
+        self._timer.stop()
+        self._applied_key = None
+        self._close_display()
+
+
+def create_non_win_input_controller(window: "OverlayWindow"):
+    """按运行平台选择非 Windows 输入穿透控制器（Linux xcb 优先 XShape ShapeInput）。"""
+    if _x11_shape_input_available():
+        return X11ShapeInputController(window)
+    return QtPerPixelInputController(window)
