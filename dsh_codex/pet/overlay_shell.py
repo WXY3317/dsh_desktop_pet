@@ -4392,8 +4392,20 @@ class OverlayShell(QObject):
                 logging.debug("overlay: 读取 slot0 降级诊断失败", exc_info=True)
         return ""
 
+    def _recover_or_show_pet(self) -> None:
+        """恢复窗主按钮：已有桌宠但被隐藏时直接恢复显示，否则重新生成。"""
+        if self._all_sprites() and not self._any_host_visible():
+            self.set_pet_visible(True)
+            return
+        self.spawn_pet()
+
     def _ensure_recovery_entry(self, force=False):
         if not force and QSystemTrayIcon.isSystemTrayAvailable():
+            return
+        # 无系统托盘（如 WSLg / 精简窗口管理器）时：只要主桌宠正常在场且无异常诊断，
+        # 用户可直接右键桌宠打开设置/退出，不在启动时自动弹兜底恢复白窗；
+        # 仅在显式 force、无桌宠、桌宠被隐藏或有 slot0 异常诊断时显示。
+        if not force and not self.slot0_profile_diagnosis() and self._all_sprites():
             return
         from PySide6.QtWidgets import QLabel, QWidget, QVBoxLayout, QPushButton
 
@@ -4411,7 +4423,7 @@ class OverlayShell(QObject):
             note.setVisible(bool(note.text()))
             layout.addWidget(note)
             self._recovery_diagnosis_label = note
-            for label, callback in (("生成 / 恢复桌宠", self.spawn_pet),
+            for label, callback in (("生成 / 恢复桌宠", self._recover_or_show_pet),
                                     ("打开配置目录", self.open_config_dir),
                                     ("slot0 设置", self.open_settings_for),
                                     ("退出应用", self.app.quit)):
@@ -6649,6 +6661,12 @@ class OverlayShell(QObject):
             self._set_all_clips_paused(False)
             self._resume_warm_all()
             self._note_sprite_visibility_changed()
+            recovery = getattr(self, "_recovery_window", None)
+            if recovery is not None and not self.slot0_profile_diagnosis():
+                try:
+                    recovery.hide()
+                except RuntimeError:
+                    pass
         else:
             timer = getattr(self, "_self_talk_timer", None)
             if timer is not None:
@@ -6665,6 +6683,8 @@ class OverlayShell(QObject):
             self._pause_warm_all()
             # A5：用户主动隐藏 → 托盘提示怎么恢复（旧机 app 注入 on_hidden 的等价物）
             self._notify_pet_hidden()
+            if not QSystemTrayIcon.isSystemTrayAvailable():
+                self._ensure_recovery_entry(force=True)
             self._note_sprite_visibility_changed()
         island = getattr(getattr(self._instance, "shell", None), "island", None)
         if island is not None:
