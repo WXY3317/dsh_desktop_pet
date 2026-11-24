@@ -53,6 +53,7 @@ from .utils import _safe_emit
 class _AiSettingsPage(QWidget):
     test_done = Signal(bool, str)
     workbuddy_login_done = Signal(bool, str)
+    workbuddy_models_loaded = Signal(list)
 
     def __init__(self, config, parent=None):
         super().__init__(parent)
@@ -72,11 +73,15 @@ class _AiSettingsPage(QWidget):
         self._test_thread = None
         self._wb_login_thread = None
         self._wb_login_cancel: threading.Event | None = None
+        self._wb_models_thread = None
+        self._wb_models: list[dict[str, str]] = []
+        self._loading_wb_models = False
         self._provider_drafts: dict[str, dict] = {}
         self._deleted_provider_ids: set[str] = set()
         self._loading_provider = False
         self.test_done.connect(self._on_test_done)
         self.workbuddy_login_done.connect(self._on_workbuddy_login_done)
+        self.workbuddy_models_loaded.connect(self._on_workbuddy_models_loaded)
 
         self.provider_combo = ModernSelect(self, width=230)
         self.add_provider_btn = QPushButton("添加新 API", self)
@@ -116,14 +121,35 @@ class _AiSettingsPage(QWidget):
         for mode, label in zip(DSH_PERMISSION_MODES, ("仅可查看（plan）", "工作区内修改（推荐）", "完全权限")):
             self.workbuddy_permission.addItem(label, mode)
         self.workbuddy_permission.setCurrentData(provider.dsh_permission_mode)
-        self.workbuddy_model = _line_edit(provider.workbuddy_model)
-        self.workbuddy_model.setPlaceholderText("留空自动（auto）；可选 glm-5.1 / kimi-k2.5 / minimax-m2.7")
+        self.workbuddy_model = ModernSelect(self, width=230)
+        self.workbuddy_model.setToolTip("实时同步自 WorkBuddy 的可用模型列表；可点击右侧「刷新」拉取云端最新模型")
+        self.workbuddy_model_refresh_btn = QPushButton("刷新", self)
+        self.workbuddy_model_refresh_btn.setProperty("variant", "ghost")
+        self.workbuddy_model_refresh_btn.setToolTip("从 WorkBuddy 云端实时同步最新可用模型")
+        self.workbuddy_model_refresh_btn.clicked.connect(lambda: self._refresh_workbuddy_models_async(force_cloud=True))
+        self.workbuddy_model_control = QWidget(self)
+        wb_model_lay = QHBoxLayout(self.workbuddy_model_control)
+        wb_model_lay.setContentsMargins(0, 0, 0, 0)
+        wb_model_lay.setSpacing(6)
+        wb_model_lay.addWidget(self.workbuddy_model, 1)
+        wb_model_lay.addWidget(self.workbuddy_model_refresh_btn)
+        self._populate_workbuddy_models(selected_id=provider.workbuddy_model)
+        self.workbuddy_model.currentIndexChanged.connect(self._on_workbuddy_model_changed)
         self.workbuddy_bin = _line_edit(provider.workbuddy_bin)
         self.workbuddy_bin.setPlaceholderText("可选：留空自动探测本机 WorkBuddy / CodeBuddy CLI")
+        self.workbuddy_login_status = QLabel(self)
+        self.workbuddy_login_status.setObjectName("workbuddyLoginStatusBadge")
+        self.workbuddy_login_status.hide()
         self.workbuddy_login_btn = QPushButton("账号登录…", self)
         self.workbuddy_login_btn.setProperty("variant", "ghost")
         self.workbuddy_login_btn.setToolTip("通过浏览器 OAuth 登录 WorkBuddy 账号（支持微信 / Google / GitHub / iOA）")
         self.workbuddy_login_btn.clicked.connect(self._open_workbuddy_login)
+        self.workbuddy_login_control = QWidget(self)
+        wb_login_lay = QHBoxLayout(self.workbuddy_login_control)
+        wb_login_lay.setContentsMargins(0, 0, 0, 0)
+        wb_login_lay.setSpacing(8)
+        wb_login_lay.addWidget(self.workbuddy_login_status)
+        wb_login_lay.addWidget(self.workbuddy_login_btn)
         self._syncing_permission = False
         self.dsh_permission.currentIndexChanged.connect(self._sync_permission_from_dsh)
         self.workbuddy_permission.currentIndexChanged.connect(self._sync_permission_from_workbuddy)
@@ -324,6 +350,11 @@ class _AiSettingsPage(QWidget):
             self.test_button,
             [self.save_api_button],
         )
+        self._api_endpoint_rows = [
+            SettingRow("api_url", "API 地址", "OpenAI Chat Completions 兼容服务地址；DSH 模式下可留默认。", self.url),
+            SettingRow("model", "模型", "发送请求时使用的模型标识。", self.model),
+            SettingRow("api_key", "API Key", "凭据优先保存到系统钥匙串；DSH 模式下为 DSH 侧模型密钥。", self.key),
+        ]
         root.addWidget(SettingsSection("模型与连接", [
             SettingRow(
                 "backend", "对话后端",
@@ -332,9 +363,7 @@ class _AiSettingsPage(QWidget):
                 self.backend,
             ),
             SettingRow("provider_name", "Provider 名称", "用于区分当前使用的模型服务。", self.name),
-            SettingRow("api_url", "API 地址", "OpenAI Chat Completions 兼容服务地址；DSH / WorkBuddy 模式下可留默认。", self.url),
-            SettingRow("model", "模型", "DSH 与 OpenAI 模式使用的模型标识（WorkBuddy 模型请在下方 WorkBuddy 设置填写）。", self.model),
-            SettingRow("api_key", "API Key", "凭据优先保存到系统钥匙串；WorkBuddy 已 CLI 登录时可留空。", self.key),
+            *self._api_endpoint_rows,
             SettingRow("system_prompt", "System Prompt", "定义桌宠对话时的身份、语气和行为。", self.prompt, stacked=True),
             SettingRow(
                 "connection_test", "连接测试",
@@ -352,10 +381,12 @@ class _AiSettingsPage(QWidget):
         self._workbuddy_rows = [
             SettingRow("workbuddy_workspace", "工作目录", "WorkBuddy 执行任务时的根目录；留空默认为用户主目录。", self.workbuddy_workspace),
             SettingRow("workbuddy_permission", "权限档位", "对应 WorkBuddy 的 plan / acceptEdits / bypassPermissions，聊天窗口左下角也能随时切换。", self.workbuddy_permission),
-            SettingRow("workbuddy_model", "WorkBuddy 模型", "留空由 WorkBuddy 自动选择（auto）；可填 glm-5.1、kimi-k2.5、minimax-m2.7、deepseek-v3-2-volc 等。", self.workbuddy_model),
+            SettingRow("workbuddy_model", "WorkBuddy 模型", "随 WorkBuddy 实时同步可用模型；选「自动（Auto）」由 WorkBuddy 自动调度。", self.workbuddy_model_control),
             SettingRow("workbuddy_bin", "WorkBuddy CLI 路径", "可选：自动探测本机 WorkBuddy 客户端内置 CLI 或 PATH 中的 codebuddy / workbuddy。", self.workbuddy_bin),
-            SettingRow("workbuddy_login", "账号登录", "首次使用 WorkBuddy 需先授权登录一次：点击后会拉起浏览器完成登录（推荐微信登录）。", self.workbuddy_login_btn),
+            SettingRow("workbuddy_login", "账号登录", "首次使用 WorkBuddy 需先授权登录一次：点击后会拉起浏览器完成登录（推荐微信登录）。", self.workbuddy_login_control),
         ]
+        self._workbuddy_login_row = self._workbuddy_rows[-1]
+        self._refresh_workbuddy_login_status()
         root.addWidget(SettingsSection("WorkBuddy 设置", self._workbuddy_rows, self))
         self.backend.currentIndexChanged.connect(self._update_backend_visibility)
         self._update_backend_visibility()
@@ -599,6 +630,55 @@ class _AiSettingsPage(QWidget):
             action.triggered.connect(lambda _c=False, mid=method_id: self._start_workbuddy_login(mid))
         menu.popup(self.workbuddy_login_btn.mapToGlobal(self.workbuddy_login_btn.rect().bottomLeft()))
 
+    def _set_workbuddy_login_feedback(self, state: str, badge_text: str, hint_text: str) -> None:
+        """在「账号登录」行就地展示状态徽章和提示文案（不用上滚找连接测试）。"""
+        styles = {
+            "ok": (
+                "QLabel#workbuddyLoginStatusBadge { color: #16843b; background: rgba(22, 132, 59, 0.12); "
+                "border-radius: 6px; padding: 3px 8px; font-weight: 600; }",
+                "color: #16843b;",
+            ),
+            "pending": (
+                "QLabel#workbuddyLoginStatusBadge { color: #0a66c2; background: rgba(10, 102, 194, 0.12); "
+                "border-radius: 6px; padding: 3px 8px; font-weight: 600; }",
+                "color: #0a66c2;",
+            ),
+            "error": (
+                "QLabel#workbuddyLoginStatusBadge { color: #c9362b; background: rgba(201, 54, 43, 0.12); "
+                "border-radius: 6px; padding: 3px 8px; font-weight: 600; }",
+                "color: #c9362b;",
+            ),
+            "idle": ("", ""),
+        }
+        badge_qss, hint_qss = styles.get(state, styles["idle"])
+        if badge_text:
+            self.workbuddy_login_status.setText(badge_text)
+            self.workbuddy_login_status.setStyleSheet(badge_qss)
+            self.workbuddy_login_status.show()
+        else:
+            self.workbuddy_login_status.hide()
+        row = getattr(self, "_workbuddy_login_row", None)
+        if row is not None:
+            row.hint_label.setText(hint_text)
+            row.hint_label.setStyleSheet(hint_qss)
+
+    def _refresh_workbuddy_login_status(self) -> None:
+        from .workbuddy_provider import read_workbuddy_login_state
+        state = read_workbuddy_login_state()
+        if state:
+            name = str(state.get("user_name") or "").strip()
+            badge = f"● 已登录 · {name}" if name else "● 已登录"
+            detail = f"已登录账号：{name}，现在可以直接使用 WorkBuddy 对话或点击上方「测试连接」验证。" if name else "WorkBuddy 已登录，现在可以直接对话或点击上方「测试连接」验证。"
+            self.workbuddy_login_btn.setText("切换账号…")
+            self._set_workbuddy_login_feedback("ok", badge, detail)
+        else:
+            self.workbuddy_login_btn.setText("账号登录…")
+            self._set_workbuddy_login_feedback(
+                "idle",
+                "",
+                "首次使用 WorkBuddy 需先授权登录一次：点击后会拉起浏览器完成登录（推荐微信登录）。",
+            )
+
     def _start_workbuddy_login(self, method_id: str) -> None:
         if self._wb_login_thread is not None and self._wb_login_thread.is_alive():
             return
@@ -607,6 +687,11 @@ class _AiSettingsPage(QWidget):
         self.destroyed.connect(cancel.set)
         self.workbuddy_login_btn.setText("取消登录")
         self.workbuddy_login_btn.setToolTip("点击可取消本次浏览器登录等待")
+        self._set_workbuddy_login_feedback(
+            "pending",
+            "等待浏览器授权…",
+            "已拉起浏览器，请在弹出的网页里确认授权（完成后这里会自动显示已登录）。",
+        )
         self.test_result.setText("正在拉起浏览器进行 WorkBuddy 登录，请在浏览器中完成授权…")
         self.test_result.setStyleSheet("")
         custom_bin = self.workbuddy_bin.text().strip()
@@ -623,13 +708,121 @@ class _AiSettingsPage(QWidget):
         ok, msg = authenticate_workbuddy(custom_bin=custom_bin, method_id=method_id, timeout=180.0, cancel_event=cancel)
         _safe_emit(self, "workbuddy_login_done", ok, msg)
 
+    def _current_workbuddy_model(self) -> str:
+        val = self.workbuddy_model.currentData()
+        return str(val or "").strip()
+
+    def _set_workbuddy_model(self, model_id: str) -> None:
+        target = str(model_id or "").strip()
+        if target.lower() == "auto":
+            target = ""
+        self._loading_wb_models = True
+        try:
+            idx = self.workbuddy_model.findData(target)
+            if idx < 0 and target:
+                self.workbuddy_model.addItem(target, target)
+            self.workbuddy_model.setCurrentData(target)
+        finally:
+            self._loading_wb_models = False
+
+    def _populate_workbuddy_models(self, models: list[dict[str, str]] | None = None, *, selected_id: str | None = None) -> None:
+        if models is None:
+            from .workbuddy_provider import discover_workbuddy_models
+            models = discover_workbuddy_models(refresh=False)
+        current = self._current_workbuddy_model() if selected_id is None else str(selected_id or "").strip()
+        if current.lower() == "auto":
+            current = ""
+        self._wb_models = list(models or []) or [{"id": "", "name": "Auto", "label": "自动（Auto）"}]
+        self._loading_wb_models = True
+        try:
+            self.workbuddy_model.clear()
+            for item in self._wb_models:
+                self.workbuddy_model.addItem(str(item.get("label") or item.get("id") or "自动（Auto）"), str(item.get("id") or ""))
+            if current and self.workbuddy_model.findData(current) < 0:
+                self.workbuddy_model.addItem(current, current)
+            self.workbuddy_model.setCurrentData(current)
+        finally:
+            self._loading_wb_models = False
+
+    def _refresh_workbuddy_models_async(self, *, force_cloud: bool = True) -> None:
+        if self._wb_models_thread is not None and self._wb_models_thread.is_alive():
+            return
+        self.workbuddy_model_refresh_btn.setEnabled(False)
+        self.workbuddy_model_refresh_btn.setText("同步中…")
+        custom_bin = self.workbuddy_bin.text().strip() if hasattr(self, "workbuddy_bin") else ""
+
+        def _worker() -> None:
+            from .workbuddy_provider import discover_workbuddy_models
+            models = discover_workbuddy_models(custom_bin=custom_bin, refresh=force_cloud)
+            _safe_emit(self, "workbuddy_models_loaded", models)
+
+        self._wb_models_thread = threading.Thread(target=_worker, daemon=True, name="pet-workbuddy-models-sync")
+        self._wb_models_thread.start()
+
+    def _on_workbuddy_models_loaded(self, models: list) -> None:
+        self._wb_models_thread = None
+        self.workbuddy_model_refresh_btn.setEnabled(True)
+        self.workbuddy_model_refresh_btn.setText("刷新")
+        self._populate_workbuddy_models(models)
+        self._refresh_provider_table()
+
+    def _on_workbuddy_model_changed(self, *_args) -> None:
+        if self._loading_wb_models or self._loading_provider:
+            return
+        self._capture_current_draft()
+        self._refresh_provider_combo_labels()
+        self._refresh_provider_table()
+
+    def _workbuddy_model_display(self, model_id: str) -> str:
+        mid = str(model_id or "").strip()
+        if not mid or mid.lower() == "auto":
+            return "auto"
+        for item in getattr(self, "_wb_models", ()):
+            if item.get("id") == mid:
+                return str(item.get("name") or mid)
+        return mid
+
+    def _refresh_provider_combo_labels(self) -> None:
+        if not hasattr(self, "provider_combo"):
+            return
+        active = self.settings.active_provider
+        entries: list[tuple[str, str]] = []
+        for pid, p in self.settings.providers.items():
+            draft = self._provider_drafts.get(pid, {})
+            if pid == active and hasattr(self, "backend"):
+                backend_id = str(self.backend.currentData() or p.backend)
+                name = self.name.text().strip() or str(p.name or pid)
+                model = (self._workbuddy_model_display(self._current_workbuddy_model())
+                         if backend_id == "workbuddy" else (self.model.text().strip() or p.model))
+            else:
+                backend_id = str(draft.get("backend", p.backend) or p.backend)
+                name = str(draft.get("name") or p.name or pid)
+                model = (self._workbuddy_model_display(draft.get("workbuddy_model", p.workbuddy_model))
+                         if backend_id == "workbuddy" else str(draft.get("model") or p.model or ""))
+            entries.append((f"{name} · {model}" if model else name, pid))
+        prev_loading = self._loading_provider
+        self._loading_provider = True
+        try:
+            self.provider_combo.clear()
+            for label, pid in entries:
+                self.provider_combo.addItem(label, pid)
+            if active in self.settings.providers:
+                self.provider_combo.setCurrentData(active)
+        finally:
+            self._loading_provider = prev_loading
+
     def _on_workbuddy_login_done(self, ok: bool, message: str) -> None:
-        self.workbuddy_login_btn.setText("账号登录…")
         self.workbuddy_login_btn.setToolTip("通过浏览器 OAuth 登录 WorkBuddy 账号（支持微信 / Google / GitHub / iOA）")
         self.test_result.setText(message)
         self.test_result.setStyleSheet("color: #16843b;" if ok else "color: #c9362b;")
         self._wb_login_thread = None
         self._wb_login_cancel = None
+        if ok:
+            self._refresh_workbuddy_login_status()
+            self._refresh_workbuddy_models_async(force_cloud=False)
+        else:
+            self.workbuddy_login_btn.setText("账号登录…")
+            self._set_workbuddy_login_feedback("error", "未登录", message)
 
     @staticmethod
     def _set_rows_group_visible(rows: list, visible: bool) -> None:
@@ -646,14 +839,21 @@ class _AiSettingsPage(QWidget):
         backend = str(self.backend.currentData() or "dsh")
         is_dsh = backend == "dsh"
         is_wb = backend == "workbuddy"
+        for row in self._api_endpoint_rows:
+            row.setVisible(not is_wb)
+        api_card = self._api_endpoint_rows[0].parentWidget() if self._api_endpoint_rows else None
+        if isinstance(api_card, SettingsCard):
+            api_card.refresh_separators()
         self._set_rows_group_visible(self._dsh_rows, is_dsh)
         self._set_rows_group_visible(self._workbuddy_rows, is_wb)
         if is_dsh:
             self.test_result.setText("DSH 模式：连接测试将启动本机 DSH 运行时，请确认已安装 SDK 与运行时。")
         elif is_wb:
-            self.test_result.setText("WorkBuddy 模式：连接测试将检测本机 WorkBuddy CLI 及账号登录状态。")
+            self._populate_workbuddy_models()
+            self.test_result.setText("WorkBuddy 模式：无需填写 API 地址、模型与 Key，请在下方登录账号并选择模型。")
         else:
             self.test_result.setText("验证当前 Provider、API 地址和凭据是否可用。")
+        self._refresh_provider_combo_labels()
 
     def _update_thinking_web_visibility(self, *_args) -> None:
         self._reasoning_effort_row.setVisible(self.thinking_mode.currentData() == "enabled")
@@ -738,6 +938,9 @@ class _AiSettingsPage(QWidget):
     @staticmethod
     def _provider_label(p) -> str:
         name = str(p.name or p.provider_id)
+        if getattr(p, 'backend', 'dsh') == 'workbuddy':
+            wb_model = str(getattr(p, 'workbuddy_model', '') or '').strip() or 'auto'
+            return f"{name} · {wb_model}"
         model = str(p.model or '').strip()
         return f"{name} · {model}" if model else name
 
@@ -788,11 +991,20 @@ class _AiSettingsPage(QWidget):
                 key = str(draft.get('key') or '')
             if not key:
                 key = store.get(getattr(p, 'api_key_ref', '')) or str(getattr(p, 'api_key', '') or '')
-            masked = ('••••' + key[-4:]) if len(key) >= 4 else ('••••' if key else '—')
-            backend_id = getattr(p, 'backend', 'openai')
+            backend_id = (
+                str(self.backend.currentData() or getattr(p, 'backend', 'openai'))
+                if is_active and hasattr(self, 'backend')
+                else str(draft.get('backend', getattr(p, 'backend', 'openai')))
+            )
             backend = {'dsh': 'DSH', 'workbuddy': 'WorkBuddy'}.get(backend_id, 'OpenAI')
+            masked = '账号登录' if backend_id == 'workbuddy' else (('••••' + key[-4:]) if len(key) >= 4 else ('••••' if key else '—'))
+            wb_model_id = (
+                self._current_workbuddy_model()
+                if is_active and hasattr(self, 'workbuddy_model')
+                else str(draft.get('workbuddy_model', getattr(p, 'workbuddy_model', '')) or '')
+            )
             display_model = (
-                (str(getattr(p, 'workbuddy_model', '') or '').strip() or 'auto')
+                self._workbuddy_model_display(wb_model_id)
                 if backend_id == 'workbuddy'
                 else str(p.model or '—')
             )
@@ -918,6 +1130,40 @@ class _AiSettingsPage(QWidget):
         clicked_pid = reverse.get(row)
         if clicked_pid and clicked_pid != self.provider_combo.currentData():
             self._switch_to_provider(clicked_pid)
+        # 点击 WorkBuddy 行的「模型」单元格，直接弹出实时 WorkBuddy 模型菜单方便快速切换
+        if col == 1 and clicked_pid:
+            p = self.settings.providers.get(clicked_pid)
+            draft = self._provider_drafts.get(clicked_pid, {})
+            backend_id = (
+                str(self.backend.currentData() or getattr(p, 'backend', 'dsh'))
+                if clicked_pid == self.settings.active_provider
+                else str(draft.get('backend', getattr(p, 'backend', 'dsh')))
+            )
+            if backend_id == 'workbuddy':
+                self._show_workbuddy_model_popup(row, col)
+
+    def _show_workbuddy_model_popup(self, row: int, col: int) -> None:
+        from PySide6.QtWidgets import QMenu
+
+        self._populate_workbuddy_models()
+        menu = QMenu(self)
+        menu.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
+        current = self._current_workbuddy_model()
+        for item in self._wb_models:
+            mid = str(item.get("id") or "")
+            label = str(item.get("label") or mid or "自动（Auto）")
+            text = f"{label}  ✓" if mid == current else label
+            action = menu.addAction(text)
+            action.triggered.connect(lambda _c=False, m=mid: self._select_workbuddy_model_from_menu(m))
+        menu.addSeparator()
+        refresh_act = menu.addAction("↻ 刷新 WorkBuddy 实时模型列表")
+        refresh_act.triggered.connect(lambda _c=False: self._refresh_workbuddy_models_async(force_cloud=True))
+        rect = self.provider_table.visualRect(self.provider_table.model().index(row, col))
+        menu.popup(self.provider_table.viewport().mapToGlobal(rect.bottomLeft()))
+
+    def _select_workbuddy_model_from_menu(self, model_id: str) -> None:
+        self._set_workbuddy_model(model_id)
+        self._on_workbuddy_model_changed()
 
     def _capture_current_draft(self) -> None:
         pid = self.settings.active_provider
@@ -949,7 +1195,7 @@ class _AiSettingsPage(QWidget):
             "dsh_bin": self.dsh_bin.text().strip(),
             "dsh_sdk_path": self.dsh_sdk_path.text().strip(),
             "workbuddy_workspace": self.workbuddy_workspace.text().strip(),
-            "workbuddy_model": self.workbuddy_model.text().strip(),
+            "workbuddy_model": self._current_workbuddy_model(),
             "workbuddy_bin": self.workbuddy_bin.text().strip(),
         }
 
@@ -980,7 +1226,7 @@ class _AiSettingsPage(QWidget):
         self.dsh_bin.setText(draft.get("dsh_bin", p.dsh_bin))
         self.dsh_sdk_path.setText(draft.get("dsh_sdk_path", p.dsh_sdk_path))
         self.workbuddy_workspace.setText(draft.get("workbuddy_workspace", p.workbuddy_workspace))
-        self.workbuddy_model.setText(draft.get("workbuddy_model", p.workbuddy_model))
+        self._set_workbuddy_model(draft.get("workbuddy_model", p.workbuddy_model))
         self.workbuddy_bin.setText(draft.get("workbuddy_bin", p.workbuddy_bin))
         self._update_backend_visibility()
         self._update_thinking_web_visibility()
@@ -1156,7 +1402,7 @@ class _AiSettingsPage(QWidget):
             dsh_bin=self.dsh_bin.text().strip(),
             dsh_sdk_path=self.dsh_sdk_path.text().strip(),
             workbuddy_workspace=self.workbuddy_workspace.text().strip(),
-            workbuddy_model=self.workbuddy_model.text().strip(),
+            workbuddy_model=self._current_workbuddy_model(),
             workbuddy_bin=self.workbuddy_bin.text().strip(),
         )
 
@@ -1181,7 +1427,7 @@ class _AiSettingsPage(QWidget):
             result = test_connection_dsh(provider, timeout=30.0)
         elif backend == 'workbuddy':
             from .providers import test_connection_workbuddy
-            result = test_connection_workbuddy(provider, timeout=20.0)
+            result = test_connection_workbuddy(provider, timeout=40.0)
         else:
             result = self._test_connection(provider, timeout=10.0)
         # 对话框可能在测试在飞时被关闭销毁（WA_DeleteOnClose）：直接
@@ -1194,6 +1440,8 @@ class _AiSettingsPage(QWidget):
         self.test_result.setText(message)
         self.test_result.setStyleSheet("color: #16843b;" if ok else "color: #c9362b;")
         self._test_thread = None
+        if self.backend.currentData() == "workbuddy":
+            self._refresh_workbuddy_login_status()
 
     def _edit_roleplay_scene(self) -> None:
         """打开场景卡编辑窗；结果先留在本页，随宿主的 save() 一起按每宠键落盘。"""

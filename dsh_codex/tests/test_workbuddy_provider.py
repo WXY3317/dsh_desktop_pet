@@ -222,8 +222,9 @@ def test_workbuddy_stream_auth_error_raises_friendly_message(monkeypatch, tmp_pa
     assert '账号登录' in str(exc_info.value)
 
 
-def test_authenticate_workbuddy_acp_handshake(monkeypatch):
+def test_authenticate_workbuddy_acp_handshake(monkeypatch, tmp_path):
     captured_cmd: list[str] = []
+    captured_env: dict[str, str] = {}
     sent_requests: list[dict] = []
 
     class _FakeAcpProc:
@@ -285,8 +286,11 @@ def test_authenticate_workbuddy_acp_handshake(monkeypatch):
 
     def fake_popen(cmd, **kwargs):
         captured_cmd.extend(cmd)
+        captured_env.update(kwargs.get('env') or {})
         return _FakeAcpProc()
 
+    wb_home = tmp_path / 'wb-home'
+    monkeypatch.setattr('pet.chat.workbuddy_provider._WORKBUDDY_HOME', wb_home)
     monkeypatch.setattr('pet.chat.workbuddy_provider.resolve_workbuddy_command', lambda *_: ['node', 'wb.mjs'])
     monkeypatch.setattr('pet.chat.workbuddy_provider.subprocess.Popen', fake_popen)
 
@@ -294,8 +298,14 @@ def test_authenticate_workbuddy_acp_handshake(monkeypatch):
     assert ok is True
     assert '测试用户' in msg
     assert captured_cmd == ['node', 'wb.mjs', '--serve', '--acp']
+    assert captured_env.get('HOME') == str(wb_home)
+    if sys.platform == 'win32':
+        assert captured_env.get('USERPROFILE') == str(wb_home)
     assert [r['method'] for r in sent_requests] == ['initialize', 'authenticate']
     assert sent_requests[1]['params'] == {'methodId': 'internal'}
+    from pet.chat.workbuddy_provider import read_workbuddy_login_state
+    state = read_workbuddy_login_state()
+    assert state is not None and state['user_name'] == '测试用户'
 
 
 def test_workbuddy_stream_saves_images_and_adds_dir(monkeypatch, tmp_path):
@@ -333,3 +343,68 @@ def test_workbuddy_stream_saves_images_and_adds_dir(monkeypatch, tmp_path):
     assert str(img_dir) in captured['cmd']
     saved_files = list(img_dir.glob('wb-*.png'))
     assert len(saved_files) == 1
+
+
+def test_discover_workbuddy_models_reads_live_cache_and_badges(tmp_path):
+    from pet.chat.workbuddy_provider import _read_cached_workbuddy_models
+
+    ls_dir = tmp_path / 'local_storage'
+    ls_dir.mkdir(parents=True)
+    payload = [{
+        'userId': 'u1',
+        'ts': 123456789,
+        'data': {
+            'agents': [{'name': 'cli', 'models': ['auto', 'hy4flash-free', 'glm-5.3', 'deepseek-v4.1-flash']}],
+            'models': [
+                {'id': 'auto', 'name': 'Auto'},
+                {'id': 'fast-model', 'name': '快速'},
+                {'id': 'balanced-model', 'name': '均衡'},
+                {'id': 'deep-model', 'name': '极致'},
+                {'id': 'hy4flash-free', 'name': 'Hy4 flash'},
+                {'id': 'glm-5.3', 'name': 'GLM-5.3'},
+                {'id': 'deepseek-v4.1-flash', 'name': 'DeepSeek-V4.1-Flash'},
+            ],
+            'modelPromotions': [
+                {'enabled': True, 'badge': {'label': '限时免费'}, 'modelIds': ['hy4flash-free']},
+                {'enabled': True, 'badge': {'label': '夜间折扣'}, 'modelIds': ['deepseek-v4.1-flash']},
+            ],
+            'modelTiers': [
+                {'enabled': True, 'badge': {'label': '订阅优先'}, 'modelIds': ['glm-5.3']},
+            ],
+        },
+    }]
+    (ls_dir / 'entry_cloud.info').write_text(json.dumps(payload, ensure_ascii=False), encoding='utf-8')
+    (tmp_path / 'models.json').write_text(
+        json.dumps([{'id': 'my-custom-llm', 'name': 'My Custom'}], ensure_ascii=False),
+        encoding='utf-8',
+    )
+
+    models = _read_cached_workbuddy_models([tmp_path])
+    ids = [m['id'] for m in models]
+    labels = {m['id']: m['label'] for m in models}
+    assert ids == ['', 'fast-model', 'balanced-model', 'deep-model', 'hy4flash-free', 'glm-5.3', 'deepseek-v4.1-flash', 'my-custom-llm']
+    assert labels[''] == '自动（Auto）'
+    assert labels['fast-model'] == '快速'
+    assert labels['hy4flash-free'] == 'Hy4 flash（限时免费）'
+    assert labels['glm-5.3'] == 'GLM-5.3（订阅优先）'
+    assert labels['deepseek-v4.1-flash'] == 'DeepSeek-V4.1-Flash（夜间折扣）'
+    assert labels['my-custom-llm'] == 'My Custom（自定义）'
+
+
+def test_read_workbuddy_login_state_reads_real_auth_file(tmp_path, monkeypatch):
+    from pet.chat import workbuddy_provider as wp
+
+    wb_home = tmp_path / 'wb-home'
+    monkeypatch.setattr(wp, '_WORKBUDDY_HOME', wb_home)
+    assert wp.read_workbuddy_login_state() is None
+
+    auth_dir = wp._isolated_auth_dir(wb_home)
+    auth_dir.mkdir(parents=True)
+    (auth_dir / 'workbuddy-desktop.info').write_text(
+        json.dumps({'auth': {'accessToken': 'tok'}, 'account': {'uid': 'u-99', 'nickname': '二哈'}}),
+        encoding='utf-8',
+    )
+    state = wp.read_workbuddy_login_state()
+    assert state is not None
+    assert state['logged_in'] is True
+    assert state['user_name'] == '二哈'

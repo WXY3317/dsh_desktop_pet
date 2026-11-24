@@ -414,17 +414,24 @@ class PetSprite(QObject):
         # 几何绑定**在播库**的素材根（P1：跟着在播素材走，不跟磁盘上的下一次选择）
         box = catalog.character_body_box(
             character_id, getattr(self.library, "geometry_root", None))
+        w, h = self._logical_size()
         if box is None:
-            w, h = self._logical_size()
-            return QRect(0, 0, w, h)
-        x1, y1, x2, y2 = box
-        s = self.scale
-        return QRect(
-            int(round(x1 * s)),
-            int(round(y1 * s)),
-            max(1, int(round((x2 - x1) * s))),
-            max(1, int(round((y2 - y1) * s))),
-        )
+            rect = QRect(0, 0, w, h)
+        else:
+            x1, y1, x2, y2 = box
+            s = self.scale
+            rect = QRect(
+                int(round(x1 * s)),
+                int(round(y1 * s)),
+                max(1, int(round((x2 - x1) * s))),
+                max(1, int(round((y2 - y1) * s))),
+            )
+        dock_angle = self._dock_rotation_deg()
+        if abs(dock_angle) >= 1e-6:
+            # 上边缘倒挂（180° 绕画布中心旋转）：身体框同步旋转到真实像素区域，
+            # 让半身切口、悬停检测、气泡锚点与钳制边界都与头朝下画面一致。
+            rect = rotated_region_bounds(rect, QRect(0, 0, w, h), dock_angle)
+        return rect
 
     @staticmethod
     def _clamp_axis(value: float, lo: float, hi: float, off: float, span: float) -> float:
@@ -691,6 +698,10 @@ class PetSprite(QObject):
     def dock_side(self) -> str | None:
         return self._dock_side
 
+    def _dock_rotation_deg(self) -> float:
+        """上边缘贴边时头朝下倒挂（180°），其余方向保持 0°。"""
+        return 180.0 if self._dock_side == "top" else 0.0
+
     def set_dock_side(self, side: str | None) -> None:
         """贴边侧：``left``/``right``/``top``/``bottom``；``None`` 取消。"""
         side = (side or "").strip().lower() or None
@@ -698,12 +709,14 @@ class PetSprite(QObject):
             side = None
         if side == self._dock_side:
             return
+        old = self.paint_bounds()
         self._dock_side = side
         # 立刻按新域重钳一次（进贴边要允许出屏；退贴边要收回）
         try:
             self.set_pos(self.pos)
         except Exception:
             pass
+        self._notify_dirty(old, self.paint_bounds())
 
     def probe_clamp_bounds(self) -> QRectF | None:
         """探头 / 贴边放宽后的钳制域。
@@ -738,20 +751,19 @@ class PetSprite(QObject):
         # 热路径直接读惰性字段（一次属性访问，省去 property 调用；见
         # set_throw_rotation）：抛掷角为 0 时与改造前路径同成本。
         throw = self._throw_angle
+        base_angle = self._probe_angle + self._dock_rotation_deg()
         if abs(throw) >= 1e-6:
-            # 抛掷旋转（pet/sprite_throw_egg 彩蛋，纯加法通道）：与探头旋转同轴
-            # （同一旋转中心 = 帧绘制矩形中心），两次同轴旋转的合成就是角度
-            # 相加，故投影外接矩形直接按 (探头角 + 抛掷角) 算。抛掷角为 0 时
-            # 不进本分支，下面保持改造前的零成本路径。
+            # 抛掷旋转（pet/sprite_throw_egg 彩蛋，纯加法通道）：与探头/贴边旋转同轴
+            # （同一旋转中心 = 帧绘制矩形中心），同轴旋转的合成就是角度相加。
             rect = self.rect()
             bounds = rotated_region_bounds(
-                rect, rect, self._probe_angle + throw).united(rect)
+                rect, rect, base_angle + throw).united(rect)
         else:
             rect = self.rect()
-            if abs(self._probe_angle) < 1e-6:
+            if abs(base_angle) < 1e-6:
                 bounds = rect
             else:
-                bounds = rotated_region_bounds(rect, rect, self._probe_angle).united(rect)
+                bounds = rotated_region_bounds(rect, rect, base_angle).united(rect)
         if self._crosspet_costume is not None:
             from .crosspet_fx import overlay_margin
 
@@ -1354,7 +1366,7 @@ class PetSprite(QObject):
         throw_angle = self._throw_angle
         if abs(throw_angle) >= 1e-6:
             self._begin_throw_rotation(painter, throw_angle)
-        angle = self._probe_angle
+        angle = self._probe_angle + self._dock_rotation_deg()
         begin_rotation(painter, self.rect(), angle)
         try:
             if self._squash_progress is not None:
@@ -1391,44 +1403,50 @@ class PetSprite(QObject):
         if abs(throw_angle) >= 1e-6:
             self._begin_throw_rotation(buf, throw_angle)
         angle = self._probe_angle
+        dock_angle = self._dock_rotation_deg()
         begin_rotation(buf, self.rect(), angle)
         try:
             dest = self.rect()
-            # CrossPet DOM：aura → body → fx。光晕必须在立绘之下，否则深色桌面上
-            # 会像一圈脏盘罩在角色上（对照截图右侧发灰）。
-            from .crosspet_fx import paint_crosspet_aura
+            begin_rotation(buf, self.rect(), dock_angle)
+            try:
+                # CrossPet DOM：aura → body → fx。光晕必须在立绘之下，否则深色桌面上
+                # 会像一圈脏盘罩在角色上（对照截图右侧发灰）。
+                from .crosspet_fx import paint_crosspet_aura
 
-            paint_crosspet_aura(
-                buf,
-                dest,
-                pose=self._crosspet_pose or "idle",
-                fx_pose=self._crosspet_fx_pose or self._crosspet_pose or "idle",
-            )
-            # 对齐 CrossPet #body：立绘脚底为轴轻微晃动；aura/fx/名牌不跟抖
-            from .crosspet_fx import begin_body_motion
-
-            body_pose = self._crosspet_pose or "idle"
-            if self._squash_progress is not None:
-                dest = self._squashed_rect()
-                buf.save()
-                begin_body_motion(buf, dest, body_pose)
-                buf.drawPixmap(dest, self._pixmap)
-                buf.restore()
-            else:
-                # 立绘放大后 pixmap 更高：脚底对齐 sprite.pos，头顶向上探出
-                dpr = max(1.0, float(self._dpr or 1.0))
-                extra = int(round(float(self._crosspet_art_extra_top or 0) / dpr))
-                top_left = self.pos if extra <= 0 else self.pos - QPoint(0, extra)
-                art = QRect(
-                    top_left.x(),
-                    top_left.y(),
-                    self._pixmap.width(),
-                    self._pixmap.height(),
+                paint_crosspet_aura(
+                    buf,
+                    dest,
+                    pose=self._crosspet_pose or "idle",
+                    fx_pose=self._crosspet_fx_pose or self._crosspet_pose or "idle",
                 )
-                buf.save()
-                begin_body_motion(buf, art, body_pose)
-                buf.drawPixmap(top_left, self._pixmap)
-                buf.restore()
+                # 对齐 CrossPet #body：立绘脚底为轴轻微晃动；aura/fx/名牌不跟抖
+                from .crosspet_fx import begin_body_motion
+
+                body_pose = self._crosspet_pose or "idle"
+                if self._squash_progress is not None:
+                    dest = self._squashed_rect()
+                    buf.save()
+                    begin_body_motion(buf, dest, body_pose)
+                    buf.drawPixmap(dest, self._pixmap)
+                    buf.restore()
+                else:
+                    # 立绘放大后 pixmap 更高：脚底对齐 sprite.pos，头顶向上探出
+                    dpr = max(1.0, float(self._dpr or 1.0))
+                    extra = int(round(float(self._crosspet_art_extra_top or 0) / dpr))
+                    top_left = self.pos if extra <= 0 else self.pos - QPoint(0, extra)
+                    art = QRect(
+                        top_left.x(),
+                        top_left.y(),
+                        self._pixmap.width(),
+                        self._pixmap.height(),
+                    )
+                    buf.save()
+                    begin_body_motion(buf, art, body_pose)
+                    buf.drawPixmap(top_left, self._pixmap)
+                    buf.restore()
+            finally:
+                end_rotation(buf, dock_angle)
+            # 名牌/状态浮窗保持正向可读，不随上边缘倒挂翻转
             self._paint_crosspet_fx(buf, dest)
         finally:
             end_rotation(buf, angle)
@@ -1490,9 +1508,9 @@ class PetSprite(QObject):
             return 0
         lw, lh = self._logical_size()
         point = local
-        if abs(self._probe_angle) >= 1e-6:
-            point = unrotate_point(QPointF(local), QRect(0, 0, lw, lh),
-                                   self._probe_angle)
+        angle = self._probe_angle + self._dock_rotation_deg()
+        if abs(angle) >= 1e-6:
+            point = unrotate_point(QPointF(local), QRect(0, 0, lw, lh), angle)
         x = math.floor(point.x() * img.width() / lw)
         y = math.floor(point.y() * img.height() / lh)
         if 0 <= x < img.width() and 0 <= y < img.height():

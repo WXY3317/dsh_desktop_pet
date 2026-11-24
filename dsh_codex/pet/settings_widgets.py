@@ -1640,20 +1640,19 @@ def settings_sidebar_item(host, label: str, icon_name: str) -> QListWidgetItem:
 #: 成功保存的基线，而编辑期间控件值根本不写进 Config；现有的「· 已修改」标记比的是
 #: **出厂默认**，不是盘上现值）。没有真信号就不许伪造一个，于是把保存时机说明白。
 SAVE_EXIT_TOOLTIP = (
-    "写入设置并关闭窗口。直接关窗（X 或 Esc）同样会保存；"
-    "「音效总开关」「点击音效」这类开关改一下就会立刻写盘；"
-    "写入失败时会问你是继续编辑，还是放弃未保存的改动并关闭。"
+    "立即保存全部设置（不关闭设置窗口）。直接关窗（X 或 Esc）同样会自动保存；"
+    "「音效总开关」「点击音效」这类开关改一下就会立刻写盘。"
 )
 
 
 def settings_save_exit_button(pane, on_click) -> QPushButton:
-    """侧栏底部的「保存并退出」：软盘图标 + 保存时机说明 + 非默认钮。
+    """侧栏顶部的「保存」：软盘图标 + 保存时机说明 + 非默认钮。
 
     外观（图标名字、tooltip、焦点旗标）与接线集中在这里，对话框只留一行——设置窗的行数
     预算按文件约定校准（见 ``tests/test_architecture.py``），控件 chrome 归本模块。
-    回车不触发本钮：它是命令而非「默认动作」，误触等于提前落盘并关窗。
+    回车不触发本钮：它是命令而非「默认动作」，避免在输入框回车时误触。
     """
-    button = QPushButton("保存并退出", pane)
+    button = QPushButton("保存", pane)
     button.setObjectName("saveAndExit")
     button.setIcon(vector_widget_icon(button, "save", 16))
     button.setToolTip(SAVE_EXIT_TOOLTIP)

@@ -361,7 +361,7 @@ class MenuActionRegistry:
                 enabled=lambda _pet: codex_app_installed(),
                 disabled_reason=CODEX_APP_MISSING_REASON,
             ),
-            "github_project": MenuActionSpec(_build_github),
+            "github_project": MenuActionSpec(_build_github, lambda _pet: False),
             "agent_link": MenuActionSpec(add_agent_link_menu),
             "proactive_screen": MenuActionSpec(
                 add_proactive_menu,
@@ -407,7 +407,7 @@ class MenuActionRegistry:
             ),
             "network_info": MenuActionSpec(
                 add_network_info,
-                _callback_available("on_network_info"),
+                lambda _pet: False,
                 enabled=_network_info_enabled,
                 disabled_reason=NETWORK_INFO_DISABLED_REASON,
             ),

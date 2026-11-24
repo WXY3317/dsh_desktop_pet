@@ -226,6 +226,9 @@ class ChatSettingsDialog(QDialog):
     @staticmethod
     def _provider_label(p) -> str:
         name = str(p.name or p.provider_id)
+        if getattr(p, 'backend', 'dsh') == 'workbuddy':
+            wb_model = str(getattr(p, 'workbuddy_model', '') or '').strip() or 'auto'
+            return f'{name} · {wb_model}'
         model = str(p.model or '').strip()
         return f'{name} · {model}' if model else name
 

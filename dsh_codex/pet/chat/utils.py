@@ -46,9 +46,17 @@ def _short_title(session, *, localize_time: bool = True) -> str:
     if str(getattr(session, "custom_title", "")).strip():
         return str(session.custom_title).strip()
     for message in session.messages:
-        if message.role == "user" and message.content.strip():
-            text = " ".join(message.content.split())
-            return text[:24] + ("…" if len(text) > 24 else "")
+        if message.role == "user":
+            if message.content.strip():
+                text = " ".join(message.content.split())
+                return text[:24] + ("…" if len(text) > 24 else "")
+            atts = getattr(message, "attachments", None) or []
+            if atts:
+                first_name = str(atts[0].get("name") or "").strip() if isinstance(atts[0], dict) else ""
+                if first_name:
+                    prefix = "[图片] " if atts[0].get("kind") == "image" else "[附件] "
+                    label = prefix + first_name
+                    return label[:24] + ("…" if len(label) > 24 else "")
     try:
         created = datetime.fromisoformat(session.created_at)
         if localize_time:

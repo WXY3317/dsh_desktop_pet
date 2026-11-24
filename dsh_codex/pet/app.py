@@ -1090,6 +1090,7 @@ class PetInstance:
                 chat_build_capable=self.chat_build_capable,
             )
             dialog.finished.connect(self._modern_settings_finished)
+            dialog.settings_saved.connect(self._modern_settings_saved_live)
             self.modern_settings_dialog = dialog
         elif initial_page:
             selector = getattr(self.modern_settings_dialog, "select_page", None)
@@ -1117,6 +1118,13 @@ class PetInstance:
         except Exception:
             logging.exception("独立设置进程链路异常，回退进程内设置页")
             return False
+
+    def _modern_settings_saved_live(self) -> None:
+        """设置窗点击「保存」（不关窗）时立即把新配置热应用到当前运行中的桌宠。"""
+        shell = getattr(self, "shell", None)
+        applier = getattr(shell, "_apply_external_config_change", None)
+        if callable(applier):
+            applier()
 
     def _modern_settings_finished(self, result: int) -> None:
         self.modern_settings_dialog = None
@@ -4059,16 +4067,16 @@ class AppShell:
             return
         now = time.monotonic()
         import hashlib
-        settings = self.config.chat_settings()
-        provider = settings.active_config
-        provider.api_key = self.config.resolve_api_key(provider)
+        from .island import balance as balance_mod
+        provider, api_key = balance_mod.resolve_balance_provider(self.config)
+        provider.api_key = api_key
         if not provider.api_key:
             island.set_balance_info(
                 self._island_tier_hint(), "未配置 API Key（设置 → 聊天）")
             return
         key_digest = hashlib.sha256(str(provider.api_key or '').encode()).hexdigest()[:12]
         provider_key = '|'.join([
-            str(getattr(provider, 'id', '') or ''),
+            str(getattr(provider, 'provider_id', '') or getattr(provider, 'id', '') or ''),
             str(provider.base_url or ''),
             key_digest,
         ])
@@ -4123,12 +4131,12 @@ class AppShell:
         # 余额缓存绑定 provider 身份（id + base_url + key 摘要）：同地址不同账号也不串号；
         # 摘要不可逆推原 key，不落敏感信息。
         import hashlib
-        settings = self.config.chat_settings()
-        provider = settings.active_config
-        provider.api_key = self.config.resolve_api_key(provider)
+        from .island import balance as balance_mod
+        provider, api_key = balance_mod.resolve_balance_provider(self.config)
+        provider.api_key = api_key
         key_digest = hashlib.sha256(str(provider.api_key or '').encode()).hexdigest()[:12]
         provider_key = '|'.join([
-            str(getattr(provider, 'id', '') or ''),
+            str(getattr(provider, 'provider_id', '') or getattr(provider, 'id', '') or ''),
             str(provider.base_url or ''),
             key_digest,
         ])

@@ -119,19 +119,30 @@ class ChatSettings:
 @dataclass
 class ChatMessage:
     role: str; content: str; created_at: str=field(default_factory=utc_now); message_id: str=field(default_factory=lambda:uuid.uuid4().hex)
-    # 仅供界面回显的思考过程 / 联网检索进度；不进模型上下文（PromptBuilder 只取 content）
-    reasoning: str=''; activity: list[str]=field(default_factory=list)
+    # 仅供界面回显的思考过程 / 联网检索进度 / 附件清单；reasoning/activity 不进模型上下文
+    reasoning: str=''; activity: list[str]=field(default_factory=list); attachments: list[dict[str,str]]=field(default_factory=list)
     def to_dict(self):
         d=asdict(self)
-        # 空值不落盘：旧会话文件格式不变，旧版本读到新文件也只会忽略这两个键
+        # 空值不落盘：旧会话文件格式不变，旧版本读到新文件也只会忽略新增键
         if not d['reasoning']: d.pop('reasoning')
         if not d['activity']: d.pop('activity')
+        if not d['attachments']: d.pop('attachments')
         return d
     @classmethod
     def from_dict(cls,raw):
         activity=raw.get('activity')
         activity=[str(x) for x in activity] if isinstance(activity,list) else []
-        return cls(str(raw.get('role','user')),str(raw.get('content','')),str(raw.get('created_at',utc_now())),str(raw.get('message_id',uuid.uuid4().hex)),str(raw.get('reasoning') or ''),activity)
+        raw_att=raw.get('attachments')
+        attachments=[]
+        if isinstance(raw_att,list):
+            for item in raw_att:
+                if isinstance(item,dict) and item.get('name'):
+                    attachments.append({
+                        'name': str(item.get('name') or ''),
+                        'path': str(item.get('path') or ''),
+                        'kind': str(item.get('kind') or 'file'),
+                    })
+        return cls(str(raw.get('role','user')),str(raw.get('content','')),str(raw.get('created_at',utc_now())),str(raw.get('message_id',uuid.uuid4().hex)),str(raw.get('reasoning') or ''),activity,attachments)
 
 @dataclass
 class ChatSession:
