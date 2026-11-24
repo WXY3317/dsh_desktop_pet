@@ -227,8 +227,8 @@ def _format_workbuddy_error(raw_error: str) -> str:
     low = msg.lower()
     if 'authentication required' in low or 'authentication failed' in low or '/login' in low:
         return (
-            'WorkBuddy CLI 尚未登录或登录已过期。'
-            '请在「桌宠设置 → AI 与对话 → WorkBuddy 设置」点击「CLI 登录」并在终端输入 /login 完成授权，'
+            'WorkBuddy 尚未登录或登录已过期。'
+            '请在「桌宠设置 → AI 与对话 → WorkBuddy 设置」点击「账号登录…」并在浏览器中完成授权，'
             '或配置有效的 WorkBuddy Auth Token / API Key。'
         )
     return f'WorkBuddy 执行失败：{msg or "未知错误"}'
@@ -256,40 +256,213 @@ class _ProcessHandle:
             log.debug('Failed to terminate WorkBuddy subprocess', exc_info=True)
 
 
-def launch_workbuddy_login_terminal(custom_bin: str = '') -> None:
-    """打开系统终端运行 WorkBuddy CLI，便于用户直接输入 `/login` 完成一次性登录。"""
-    cmd = resolve_workbuddy_command(custom_bin)
+WORKBUDDY_AUTH_METHODS = (
+    ('internal', '微信登录（国内版，推荐）'),
+    ('external', 'Google / GitHub 登录（国际版）'),
+    ('iOA', 'iOA 登录'),
+    ('selfhosted', '企业私有部署登录'),
+)
+
+
+def authenticate_workbuddy(
+    custom_bin: str = '',
+    method_id: str = 'internal',
+    *,
+    timeout: float = 180.0,
+    cancel_event: threading.Event | None = None,
+) -> tuple[bool, str]:
+    """通过 WorkBuddy CLI 的官方 ACP `authenticate` 协议拉起浏览器 OAuth 登录。
+
+    WorkBuddy 客户端内置的 `codebuddy-lite-wb.mjs` 是无 TUI 的 headless 包，直接运行
+    不会进入交互终端，但支持 `--serve --acp` 暴露标准 ACP JSON-RPC 认证流程，登录成功
+    后会把凭据保存到 `~/.workbuddy`。
+    """
+    try:
+        base_cmd = resolve_workbuddy_command(custom_bin)
+    except Exception as exc:
+        return False, str(exc)
+
     env = os.environ.copy()
     wb_dir = Path.home() / '.workbuddy'
     if wb_dir.is_dir():
         env.setdefault('WORKBUDDY_CONFIG_DIR', str(wb_dir))
         env.setdefault('CODEBUDDY_CONFIG_DIR', str(wb_dir))
 
-    if sys.platform == 'win32':
-        quoted = subprocess.list2cmdline(cmd)
-        subprocess.Popen(
-            ['cmd.exe', '/k', f'echo 请在下方输入 /login 完成 WorkBuddy 账号登录，登录完成后可关闭本窗口。 && {quoted}'],
+    try:
+        proc = subprocess.Popen(
+            [*base_cmd, '--serve', '--acp'],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding='utf-8',
+            errors='replace',
+            bufsize=1,
             env=env,
-            creationflags=int(getattr(subprocess, 'CREATE_NEW_CONSOLE', 0x00000010)),
+            creationflags=_subprocess_creation_flags(),
         )
-        return
+    except OSError as exc:
+        return False, f'无法启动 WorkBuddy 登录服务：{exc}'
 
-    if sys.platform == 'darwin':
-        shell_cmd = ' '.join(f'"{part}"' for part in cmd)
-        subprocess.Popen(
-            ['osascript', '-e', f'tell application "Terminal" to do script "{shell_cmd}"'],
-            env=env,
-        )
-        return
+    handle = _ProcessHandle(proc)
+    lines_queue: list[str] = []
+    cond = threading.Condition()
+    eof = {'stdout': False}
 
-    for term in ('x-terminal-emulator', 'gnome-terminal', 'konsole', 'xfce4-terminal', 'xterm'):
-        term_bin = shutil.which(term)
-        if not term_bin:
-            continue
-        flag = '--' if term == 'gnome-terminal' else '-e'
-        subprocess.Popen([term_bin, flag, *cmd], env=env)
-        return
-    raise ProviderError('未找到可用的系统终端，请在命令行手动启动 WorkBuddy CLI 并执行 /login。')
+    def _read_stdout() -> None:
+        try:
+            assert proc.stdout is not None
+            for raw in proc.stdout:
+                with cond:
+                    lines_queue.append(raw.strip())
+                    cond.notify_all()
+        except Exception:
+            pass
+        finally:
+            with cond:
+                eof['stdout'] = True
+                cond.notify_all()
+
+    stderr_lines: list[str] = []
+
+    def _read_stderr() -> None:
+        try:
+            assert proc.stderr is not None
+            for raw in proc.stderr:
+                if len(stderr_lines) < 30:
+                    stderr_lines.append(raw.rstrip())
+        except Exception:
+            pass
+
+    threading.Thread(target=_read_stdout, daemon=True, name='wb-acp-auth-out').start()
+    threading.Thread(target=_read_stderr, daemon=True, name='wb-acp-auth-err').start()
+
+    def _send(obj: dict[str, Any]) -> None:
+        assert proc.stdin is not None
+        proc.stdin.write(json.dumps(obj, ensure_ascii=False) + '\n')
+        proc.stdin.flush()
+
+    def _next_line(deadline: float) -> str | None:
+        with cond:
+            while not lines_queue and not eof['stdout']:
+                if cancel_event is not None and cancel_event.is_set():
+                    return None
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return None
+                cond.wait(timeout=min(0.25, remaining))
+            if lines_queue:
+                return lines_queue.pop(0)
+            return None
+
+    try:
+        start = time.monotonic()
+        init_deadline = start + min(timeout, 25.0)
+        init_sent = False
+
+        # 等待 HTTP+ACP 启动就绪后发送 initialize（若超时 2.5s 未看到横幅也主动发）
+        banner_deadline = start + 2.5
+        while time.monotonic() < banner_deadline:
+            line = _next_line(banner_deadline)
+            if line is None:
+                break
+            if 'Press Ctrl+C' in line or 'Endpoint' in line:
+                break
+
+        if cancel_event is not None and cancel_event.is_set():
+            return False, '已取消 WorkBuddy 登录。'
+
+        _send({
+            'jsonrpc': '2.0',
+            'id': 1,
+            'method': 'initialize',
+            'params': {
+                'protocolVersion': 1,
+                'clientCapabilities': {},
+                'clientInfo': {'name': 'dsh-pet', 'version': '1.0.0'},
+            },
+        })
+        init_sent = True
+
+        # 等待 initialize 响应
+        init_ok = False
+        while time.monotonic() < init_deadline:
+            if cancel_event is not None and cancel_event.is_set():
+                return False, '已取消 WorkBuddy 登录。'
+            line = _next_line(init_deadline)
+            if line is None:
+                if eof['stdout']:
+                    break
+                continue
+            if not line.startswith('{'):
+                continue
+            try:
+                msg = json.loads(line)
+            except ValueError:
+                continue
+            if msg.get('id') == 1:
+                if msg.get('error'):
+                    return False, f"WorkBuddy 初始化登录失败：{msg['error']}"
+                init_ok = True
+                break
+
+        if not init_ok:
+            err = '\n'.join(stderr_lines).strip()[:240]
+            return False, f'WorkBuddy 登录服务启动超时：{err or "未收到初始化响应"}'
+
+        # 发送 authenticate 请求（会自动拉起默认浏览器完成登录）
+        _send({
+            'jsonrpc': '2.0',
+            'id': 2,
+            'method': 'authenticate',
+            'params': {'methodId': method_id or 'internal'},
+        })
+
+        auth_deadline = time.monotonic() + timeout
+        while time.monotonic() < auth_deadline:
+            if cancel_event is not None and cancel_event.is_set():
+                return False, '已取消 WorkBuddy 登录。'
+            line = _next_line(auth_deadline)
+            if line is None:
+                if eof['stdout']:
+                    break
+                continue
+            if not line.startswith('{'):
+                continue
+            try:
+                msg = json.loads(line)
+            except ValueError:
+                continue
+            if msg.get('id') == 2:
+                if msg.get('error'):
+                    err_obj = msg['error']
+                    err_msg = err_obj.get('message', str(err_obj)) if isinstance(err_obj, dict) else str(err_obj)
+                    return False, f'WorkBuddy 登录失败：{err_msg}'
+                result = msg.get('result') or {}
+                meta = result.get('_meta') if isinstance(result, dict) else None
+                info = meta.get('codebuddy.ai/userinfo') if isinstance(meta, dict) else None
+                user_name = ''
+                if isinstance(info, dict):
+                    user_name = str(info.get('userNickname') or info.get('userName') or info.get('userId') or '').strip()
+                suffix = f'（账号：{user_name}）' if user_name else ''
+                return True, f'WorkBuddy 登录成功{suffix}，现在可以直接开始对话！'
+
+        if cancel_event is not None and cancel_event.is_set():
+            return False, '已取消 WorkBuddy 登录。'
+        if not init_sent:
+            return False, 'WorkBuddy 登录服务未能就绪。'
+        return False, 'WorkBuddy 登录等待超时，请重试并在弹出的浏览器页面里点击确认授权。'
+    except OSError as exc:
+        return False, f'WorkBuddy 登录通信失败：{exc}'
+    finally:
+        handle.close()
+
+
+def launch_workbuddy_login_terminal(custom_bin: str = '') -> None:
+    """兼容旧入口：保留名称，优先通过浏览器 ACP 登录，请使用 authenticate_workbuddy()。"""
+    ok, msg = authenticate_workbuddy(custom_bin=custom_bin)
+    if not ok:
+        raise ProviderError(msg)
 
 
 def probe_workbuddy(config, timeout: float = 20.0) -> tuple[bool, str]:
@@ -371,7 +544,7 @@ def probe_workbuddy(config, timeout: float = 20.0) -> tuple[bool, str]:
         if 'authentication required' in low or 'authentication failed' in low or '/login' in low:
             return False, (
                 f'已检测到 WorkBuddy CLI{ver_suffix}，但尚未登录。'
-                '请点击下方「CLI 登录」并在终端输入 /login 完成授权。'
+                '请点击下方「账号登录…」在浏览器中完成授权。'
             )
         return False, f'WorkBuddy 连接失败{ver_suffix}：{result_error}'
     if proc.returncode == 0:
