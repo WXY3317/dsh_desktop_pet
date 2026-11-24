@@ -195,7 +195,10 @@ def _run_worker() -> int:
 
 def main() -> int:
     os.chdir(ROOT)
-    os.environ.pop("QT_QPA_PLATFORM", None)
+    if os.name == "nt":
+        os.environ.pop("QT_QPA_PLATFORM", None)
+    else:
+        configure_linux_qt_platform()
     hide_console()
     if "--worker" in sys.argv[1:]:
         sys.argv = [sys.argv[0], *[a for a in sys.argv[1:] if a != "--worker"]]
