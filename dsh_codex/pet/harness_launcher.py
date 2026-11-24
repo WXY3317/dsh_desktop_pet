@@ -31,6 +31,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import signal
 import socket
 import struct
@@ -209,6 +210,112 @@ def desktop_processes() -> list[int]:
 def desktop_process_running() -> bool:
     """桌面端进程是否在跑（端口探测全 miss 时的 online 旁路判定）。"""
     return bool(desktop_processes())
+
+
+def _activate_desktop_window(pids: list[int]) -> bool:
+    """Windows 下把已运行的 DeepSeek Harness 桌面端窗口恢复并带到前台。"""
+    if not DESKTOP_SUPPORTED or not pids:
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        user32 = ctypes.windll.user32
+        pid_set = {int(p) for p in pids}
+        found: list[int] = []
+        WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+        def _cb(hwnd, _lparam):
+            if not user32.IsWindowVisible(hwnd):
+                return True
+            proc_id = wintypes.DWORD(0)
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(proc_id))
+            if int(proc_id.value) in pid_set:
+                length = user32.GetWindowTextLengthW(hwnd)
+                if length > 0:
+                    found.append(int(hwnd))
+            return True
+
+        user32.EnumWindows(WNDENUMPROC(_cb), 0)
+        if not found:
+            return False
+        hwnd = found[0]
+        if user32.IsIconic(hwnd):
+            user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+        else:
+            user32.ShowWindow(hwnd, 5)  # SW_SHOW
+        user32.SetForegroundWindow(hwnd)
+        return True
+    except Exception:
+        logging.debug("唤起 DeepSeek Harness 桌面端窗口失败", exc_info=True)
+        return False
+
+
+def _desktop_bundled_dsh_cli() -> Path | None:
+    """探测已安装的 DeepSeek Harness 桌面端内置的 dsh CLI（自带 web 子命令，免 npx 下载）。"""
+    exe = desktop_install_path()
+    if exe is None:
+        return None
+    cli_name = "dsh.cmd" if os.name == "nt" else "dsh"
+    candidate = exe.parent / "resources" / "runtime" / "cli" / "bin" / cli_name
+    if candidate.is_file():
+        return candidate
+    return None
+
+
+_PY_SDK_SHIM_CACHE: dict[str, bool] = {}
+
+
+def _is_python_sdk_dsh_shim(dsh_path: str) -> bool:
+    """判断 PATH 里的 `dsh` 是否为 Python `deepseek-harness-sdk` 的运行时垫片。
+
+    Python SDK 的 `Scripts/dsh.exe` 只支持内部 SDK 协议并强制要求 DSH_HOME，
+    不提供 `dsh web` 服务——若被当成 Node CLI 启动会立刻退出导致“点菜单无反应”。
+    """
+    key = str(dsh_path)
+    if key in _PY_SDK_SHIM_CACHE:
+        return _PY_SDK_SHIM_CACHE[key]
+    p = Path(dsh_path)
+    is_shim = False
+    # 常见 Python Scripts 目录里的 dsh.exe 才做一次轻量 --version 探测，避免误伤真 Node CLI
+    if p.name.lower() == "dsh.exe" or p.parent.name.lower() in ("scripts", "bin"):
+        try:
+            res = subprocess.run(
+                [str(p), "--version"],
+                capture_output=True, text=True, timeout=6,
+                cwd=str(Path.home()),
+                env={**os.environ, "PATH": _augmented_path()},
+                **_HIDDEN_KWARGS,
+            )
+            combined = ((res.stdout or "") + "\n" + (res.stderr or "")).lower()
+            if "python runtime command" in combined or "requires an explicit dsh_home" in combined:
+                is_shim = True
+        except Exception:
+            pass
+    _PY_SDK_SHIM_CACHE[key] = is_shim
+    return is_shim
+
+
+def _find_valid_dsh_in_path() -> str | None:
+    """按增强 PATH 顺序查找真正支持 `web` 的 dsh 可执行文件（跳过 Python SDK 垫片）。"""
+    first = _which("dsh")
+    if first and not _is_python_sdk_dsh_shim(first):
+        return first
+    exts = (".cmd", ".bat", ".exe", "") if os.name == "nt" else ("",)
+    seen: set[str] = {first} if first else set()
+    for folder in _augmented_path().split(os.pathsep):
+        if not folder:
+            continue
+        base = Path(folder)
+        for ext in exts:
+            cand = base / f"dsh{ext}"
+            cand_str = str(cand)
+            if cand_str in seen or not cand.is_file():
+                continue
+            seen.add(cand_str)
+            if not _is_python_sdk_dsh_shim(cand_str):
+                return cand_str
+    return None
 
 
 def resolve_launch_target(target: str = "auto") -> str:
@@ -408,12 +515,17 @@ def _find_launch_command(port: int = DEFAULT_PORT) -> list[str] | None:
             tail.append("--no-open")
         return _wrap_cmd([*base_command, *tail])
 
-    # 1) PATH 上的 dsh（各包管理器全局安装）
-    dsh = _which("dsh")
+    # 1) PATH 上真正支持 web 的 dsh（自动跳过 Python SDK 运行时垫片）
+    dsh = _find_valid_dsh_in_path()
     if dsh:
         return _finish([dsh])
 
-    # 2) node + npm 全局包内的 bin.js
+    # 2) 已安装的 DeepSeek Harness 桌面端内置 dsh CLI（免 npx 下载，启动最快）
+    bundled_cli = _desktop_bundled_dsh_cli()
+    if bundled_cli is not None:
+        return _finish([str(bundled_cli)])
+
+    # 3) node + npm 全局包内的 bin.js
     node = _which("node")
     for root in _npm_global_roots():
         bin_js = root / "@deepseek-ai" / "dsh" / "lib" / "bin.js"
@@ -500,7 +612,31 @@ def _child_for(pid: int):
     return None
 
 
-def _spawn(command: list[str]) -> None:
+def _web_log_path(port: int) -> Path:
+    """记录最近一次启动 dsh web 的标准输出（用于提取带 ?token= 的登录 URL）。"""
+    return _probe_cache_path().parent / f"harness_web_{int(port)}.log"
+
+
+def _extract_web_url(port: int) -> str | None:
+    """从最近一次启动日志里提取带 ?token= 的 dsh web URL（无则返回 None）。"""
+    log_path = _web_log_path(port)
+    try:
+        if not log_path.is_file():
+            return None
+        text = log_path.read_text(encoding="utf-8", errors="replace")[:8192]
+    except OSError:
+        return None
+    pattern = rf"https?://(?:127\.0\.0\.1|localhost):{int(port)}(?:/[^\s\"'<>]*)?"
+    matches = re.findall(pattern, text)
+    if not matches:
+        return None
+    for url in reversed(matches):
+        if "token=" in url:
+            return url.rstrip(".,;)")
+    return matches[-1].rstrip(".,;)")
+
+
+def _spawn(command: list[str], *, log_path: Path | None = None) -> None:
     """后台拉起进程：Windows 隐藏控制台窗口；POSIX 新会话脱离终端。
 
     Windows 只用 CREATE_NO_WINDOW（隐藏窗口但保留隐藏控制台，子进程的
@@ -516,10 +652,17 @@ def _spawn(command: list[str]) -> None:
     起成功后把 pid 记进自拉起登记表：桌宠退出不会带走这个子进程，收口
     （``stop_self_launched_harness``）只认这里记下的身份。
     """
+    log_file = None
+    if log_path is not None:
+        try:
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            log_file = open(log_path, "w", encoding="utf-8", errors="replace")
+        except OSError:
+            log_file = None
     kwargs: dict = {
         "cwd": str(Path.home()),  # dsh 以调用目录为默认工作区，用家目录保持中性
         "close_fds": True,
-        "stdout": subprocess.DEVNULL,
+        "stdout": log_file if log_file is not None else subprocess.DEVNULL,
         "stderr": subprocess.DEVNULL,
         "env": {**os.environ, "PATH": _augmented_path()},
     }
@@ -528,7 +671,14 @@ def _spawn(command: list[str]) -> None:
     else:
         kwargs["start_new_session"] = True
     _reap_children()
-    proc = subprocess.Popen(command, **kwargs)
+    try:
+        proc = subprocess.Popen(command, **kwargs)
+    finally:
+        if log_file is not None:
+            try:
+                log_file.close()
+            except OSError:
+                pass
     if isinstance(proc, _POPEN_TYPE):
         # 两条登记同进同出（R2 修复）：「pid 有登记 ⇒ 句柄有登记」的不变量
         # 是 G3 身份门槛的前提，任何替身/补丁环境下都不许拆开。
@@ -545,9 +695,11 @@ def _spawn_desktop(exe: Path) -> None:
     登记 pid 但 kind=desktop：退出收口只读不收（见 _SELF_LAUNCHED_KIND）。
     """
     _reap_children()
+    env = {**os.environ, "PATH": _augmented_path()}
+    env.pop("ELECTRON_RUN_AS_NODE", None)
     proc = subprocess.Popen(
         [str(exe)], cwd=str(exe.parent), close_fds=True,
-        env={**os.environ, "PATH": _augmented_path()},
+        env=env,
     )
     if isinstance(proc, _POPEN_TYPE):
         with _OWNERSHIP_LOCK:
@@ -601,7 +753,16 @@ def launch_harness(port: int = DEFAULT_PORT, *, open_browser: bool = True,
             logging.warning(
                 "本平台不支持自动拉起 DeepSeek Harness 桌面端（仅 Windows），未拉起")
             return "unsupported", "desktop"
-        if desktop_process_running():
+        running_pids = desktop_processes()
+        if running_pids:
+            # 桌面端已在运行（可能最小化或缩在托盘里）：恢复窗口并触发 Electron 单实例唤起
+            _activate_desktop_window(running_pids)
+            exe = desktop_install_path()
+            if exe is not None:
+                try:
+                    _spawn_desktop(exe)
+                except OSError:
+                    pass
             return "already", "desktop"
         exe = desktop_install_path()
         if exe is None:
@@ -624,7 +785,7 @@ def launch_harness(port: int = DEFAULT_PORT, *, open_browser: bool = True,
         open_browser = False
     for candidate in _candidate_ports(port):
         if is_running(candidate):
-            url = f"http://127.0.0.1:{candidate}"
+            url = _extract_web_url(candidate) or f"http://127.0.0.1:{candidate}"
             if open_browser:
                 webbrowser.open(url)
             return "already", url
@@ -635,7 +796,7 @@ def launch_harness(port: int = DEFAULT_PORT, *, open_browser: bool = True,
     if cancel_check is not None and cancel_check():
         return "aborted", url
     try:
-        _spawn(command)
+        _spawn(command, log_path=_web_log_path(port))
     except OSError as exc:
         return "error", str(exc)
 
@@ -650,7 +811,15 @@ def launch_harness(port: int = DEFAULT_PORT, *, open_browser: bool = True,
         deadline = time.monotonic() + _READY_TIMEOUT_SECONDS
         while time.monotonic() < deadline:
             if is_running(port):
-                webbrowser.open(url)
+                # 稍微等一下让 dsh 把带 ?token= 的 URL 刷到 stdout 日志，避免裸地址 401
+                token_url = None
+                token_deadline = time.monotonic() + 2.0
+                while time.monotonic() < token_deadline:
+                    token_url = _extract_web_url(port)
+                    if token_url and "token=" in token_url:
+                        break
+                    time.sleep(0.1)
+                webbrowser.open(token_url or url)
                 return
             time.sleep(0.5)
 
@@ -671,8 +840,9 @@ def launch_harness(port: int = DEFAULT_PORT, *, open_browser: bool = True,
 # 误杀」的身份核验（实机教训：杀前必须核对命令行/可执行路径，不能只看 pid）。
 _HARNESS_CMDLINE_TOKENS = ("dsh", "web")
 
-# 镜像提示（按端口反查路径）：持有监听 socket 的是 node（或 dsh 本体）。
-_HARNESS_IMAGE_HINTS = ("node", "dsh")
+# 镜像提示（按端口反查路径）：持有监听 socket 的是 node / dsh 本体，
+# 或桌面端内置 dsh.cmd 经 ELECTRON_RUN_AS_NODE 拉起的 DeepSeek Harness.exe。
+_HARNESS_IMAGE_HINTS = ("node", "dsh", "deepseek harness")
 # 自拉起收口专用的镜像提示（比上面多认 cmd）：Windows 上 dsh 是 npm 生成的
 # `.cmd` shim，``_wrap_cmd`` 会把它包成 ``cmd.exe /c <...>\dsh.CMD web``——
 # 于是**直接子进程**（我们记下 pid 的那个）镜像是 cmd.exe，真正监听端口的是它
@@ -1233,11 +1403,14 @@ def launch_harness_gui(parent=None, action: str = "start", target: str = "auto")
                 if status == "started":
                     _bubble("正在启动 DeepSeek Harness 桌面端……")
                 else:
-                    _bubble("DeepSeek Harness 桌面端已在运行。")
+                    _bubble("已唤起 DeepSeek Harness 桌面端。")
+                return
+            if status == "already":
+                _bubble("DeepSeek Harness Web 已在运行，已在浏览器中打开。")
                 return
             if status == "started":
                 # 首次运行 npx 拉包 + dsh 自举可能要几分钟，不给反馈用户会以为没反应
-                _bubble("正在后台启动 dsh web（首次运行需下载组件，可能要几分钟），就绪后会自动打开浏览器……")
+                _bubble("正在后台启动 dsh web，就绪后会自动打开浏览器……")
             return
         if status == "stopped":
             _bubble(info or "已停止 DeepSeek Harness 服务。")

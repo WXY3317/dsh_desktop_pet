@@ -5,6 +5,7 @@ import json
 import logging
 import mimetypes
 import re
+import shutil
 import tempfile
 import time
 import uuid
@@ -378,18 +379,350 @@ class ChatTitleBar(QFrame):
         super().mouseDoubleClickEvent(event)
 
 
+def _format_message_time(created_at: str = "") -> str:
+    """把消息 ISO 时间戳格式化为本地 HH:MM（如 21:36）。"""
+    text = str(created_at or "").strip()
+    if text:
+        try:
+            dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+            if dt.tzinfo is not None:
+                dt = dt.astimezone()
+            return dt.strftime("%H:%M")
+        except ValueError:
+            pass
+    return datetime.now().strftime("%H:%M")
+
+
+def _image_badge_icon(is_image: bool, size: int = 16) -> QIcon:
+    """绘制消息附件胶囊用的简洁图片/文件矢量图标。"""
+    scale = 2
+    px = size * scale
+    pm = QPixmap(px, px)
+    pm.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    p.scale(scale, scale)
+
+    if is_image:
+        # 蓝色圆角照片徽标 + 白色山峰与太阳（简洁醒目，深浅底色均清晰）
+        bg = QPainterPath()
+        bg.addRoundedRect(QRectF(1.5, 1.5, size - 3.0, size - 3.0), 3.4, 3.4)
+        p.fillPath(bg, QColor("#2f88ff"))
+        # 右上角小太阳
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor("#ffffff"))
+        p.drawEllipse(QPointF(size - 5.4, 5.4), 1.35, 1.35)
+        # 底部山峰剪影
+        mtn = QPainterPath()
+        mtn.moveTo(3.2, size - 3.2)
+        mtn.lineTo(6.6, 8.2)
+        mtn.lineTo(9.3, 11.0)
+        mtn.lineTo(11.2, 9.2)
+        mtn.lineTo(size - 3.2, size - 3.2)
+        mtn.closeSubpath()
+        p.fillPath(mtn, QColor("#ffffff"))
+    else:
+        bg = QPainterPath()
+        bg.addRoundedRect(QRectF(2.2, 1.5, size - 4.4, size - 3.0), 2.8, 2.8)
+        p.fillPath(bg, QColor("#64748b"))
+        pen = QPen(QColor("#ffffff"), 1.3, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
+        p.setPen(pen)
+        p.drawLine(QPointF(5.0, 6.0), QPointF(size - 5.0, 6.0))
+        p.drawLine(QPointF(5.0, 8.8), QPointF(size - 5.0, 8.8))
+        p.drawLine(QPointF(5.0, 11.6), QPointF(size - 7.0, 11.6))
+
+    p.end()
+    pm.setDevicePixelRatio(scale)
+    return QIcon(pm)
+
+
+class _ImageHoverPreview(QFrame):
+    """鼠标悬停在图片胶囊上时弹出的轻量预览浮层（不抢焦点、移开即隐）。"""
+
+    _MAX_W = 380
+    _MAX_H = 280
+    _PAD = 6
+    _RADIUS = 10
+
+    def __init__(self) -> None:
+        super().__init__(
+            None,
+            Qt.WindowType.ToolTip
+            | Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint,
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self._owner: QWidget | None = None
+        self._loaded_key: tuple[str, int] | None = None
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(6, 6, 6, 6)
+        outer.setSpacing(0)
+
+        self._card = QFrame(self)
+        self._card.setObjectName("image-hover-preview-card")
+        self._card.setStyleSheet(
+            "QFrame#image-hover-preview-card {"
+            "  background: #23272f;"
+            "  border: 1px solid #3c4352;"
+            "  border-radius: 12px;"
+            "}"
+        )
+        card_layout = QVBoxLayout(self._card)
+        card_layout.setContentsMargins(self._PAD, self._PAD, self._PAD, self._PAD)
+        card_layout.setSpacing(0)
+
+        self._label = QLabel(self._card)
+        self._label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._label.setStyleSheet("QLabel { background: transparent; border: none; }")
+        card_layout.addWidget(self._label)
+        outer.addWidget(self._card)
+
+        shadow = QGraphicsDropShadowEffect(self._card)
+        shadow.setBlurRadius(22)
+        shadow.setOffset(0, 6)
+        shadow.setColor(QColor(0, 0, 0, 115))
+        self._card.setGraphicsEffect(shadow)
+
+    def _rounded_pixmap(self, path: Path, dpr: float) -> QPixmap | None:
+        try:
+            mtime = path.stat().st_mtime_ns
+        except OSError:
+            return None
+        key = (str(path), mtime)
+        if self._loaded_key == key and self._label.pixmap() and not self._label.pixmap().isNull():
+            return self._label.pixmap()
+
+        reader = QImageReader(str(path))
+        reader.setAutoTransform(True)
+        raw_size = reader.size()
+        max_pw = int(round(self._MAX_W * dpr))
+        max_ph = int(round(self._MAX_H * dpr))
+        if raw_size.isValid() and (raw_size.width() > max_pw or raw_size.height() > max_ph):
+            reader.setScaledSize(raw_size.scaled(max_pw, max_ph, Qt.AspectRatioMode.KeepAspectRatio))
+        img = reader.read()
+        if img.isNull():
+            return None
+
+        src = QPixmap.fromImage(img)
+        target_w = min(self._MAX_W, max(120, int(round(src.width() / dpr))))
+        target_h = min(self._MAX_H, max(80, int(round(src.height() / dpr))))
+        scaled_size = src.size().scaled(
+            int(round(target_w * dpr)),
+            int(round(target_h * dpr)),
+            Qt.AspectRatioMode.KeepAspectRatio,
+        )
+        if scaled_size.width() <= 0 or scaled_size.height() <= 0:
+            return None
+        scaled = src.scaled(
+            scaled_size,
+            Qt.AspectRatioMode.KeepAspectRatio,
+            Qt.TransformationMode.SmoothTransformation,
+        )
+        canvas = QPixmap(scaled.size())
+        canvas.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(canvas)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+        clip = QPainterPath()
+        r = self._RADIUS * dpr
+        clip.addRoundedRect(QRectF(0, 0, scaled.width(), scaled.height()), r, r)
+        painter.setClipPath(clip)
+        painter.drawPixmap(0, 0, scaled)
+        painter.end()
+        canvas.setDevicePixelRatio(dpr)
+        self._loaded_key = key
+        return canvas
+
+    def show_for(self, path: Path, anchor: QWidget) -> None:
+        if anchor is None or not anchor.isVisible() or not path.is_file():
+            return
+        screen = anchor.screen() or QGuiApplication.primaryScreen()
+        dpr = max(1.0, float(screen.devicePixelRatio()) if screen is not None else 1.0)
+        pm = self._rounded_pixmap(path, dpr)
+        if pm is None or pm.isNull():
+            return
+        self._owner = anchor
+        self._label.setPixmap(pm)
+        logical_w = int(round(pm.width() / dpr))
+        logical_h = int(round(pm.height() / dpr))
+        self._label.setFixedSize(logical_w, logical_h)
+        self.adjustSize()
+
+        avail = screen.availableGeometry() if screen is not None else QRect(0, 0, 1280, 800)
+        pop_w = self.width()
+        pop_h = self.height()
+        anchor_bl = anchor.mapToGlobal(QPoint(0, anchor.height()))
+        anchor_tl = anchor.mapToGlobal(QPoint(0, 0))
+        # 默认对齐在胶囊正下方（右侧偏齐，避免出屏）；下方放不下时自动翻到上方
+        x = anchor_bl.x() + (anchor.width() - pop_w) // 2
+        y = anchor_bl.y() + 4
+        if y + pop_h > avail.bottom() - 6:
+            above_y = anchor_tl.y() - pop_h - 4
+            if above_y >= avail.top() + 6:
+                y = above_y
+            else:
+                y = max(avail.top() + 6, avail.bottom() - pop_h - 6)
+        x = max(avail.left() + 6, min(x, avail.right() - pop_w - 6))
+        self.move(x, y)
+        self.show()
+        self.raise_()
+
+    def hide_for(self, anchor: QWidget | None = None) -> None:
+        if anchor is None or self._owner is anchor:
+            self._owner = None
+            self.hide()
+
+
+_IMAGE_HOVER_PREVIEW: _ImageHoverPreview | None = None
+
+
+def _show_image_hover_preview(path: Path, anchor: QWidget) -> None:
+    global _IMAGE_HOVER_PREVIEW
+    if _IMAGE_HOVER_PREVIEW is None:
+        _IMAGE_HOVER_PREVIEW = _ImageHoverPreview()
+    _IMAGE_HOVER_PREVIEW.show_for(path, anchor)
+
+
+def _hide_image_hover_preview(anchor: QWidget | None = None) -> None:
+    if _IMAGE_HOVER_PREVIEW is not None:
+        _IMAGE_HOVER_PREVIEW.hide_for(anchor)
+
+
+class MessageAttachmentChip(QFrame):
+    """已发送消息气泡内的紧凑附件胶囊：默认只显图标+文件名，鼠标悬停浮出图片预览，点击查看大图。"""
+
+    def __init__(self, name: str, path: str = "", kind: str = "file", parent=None):
+        super().__init__(parent)
+        self.attachment_name = str(name or "").strip() or "附件"
+        self.attachment_path = Path(path) if str(path or "").strip() else None
+        self.attachment_kind = str(kind or "file").strip().lower()
+        if self.attachment_kind != "image" and self.attachment_path is not None:
+            if _attachment_is_image(self.attachment_path):
+                self.attachment_kind = "image"
+        self._is_image = self.attachment_kind == "image"
+        self.setObjectName("message-attachment-chip")
+        self.setProperty("kind", self.attachment_kind)
+        self.setMouseTracking(True)
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+        self.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
+
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(8, 3, 10, 3)
+        layout.setSpacing(6)
+
+        self.icon_label = QLabel(self)
+        self.icon_label.setObjectName("message-attachment-icon")
+        self.icon_label.setFixedSize(16, 16)
+        self.icon_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.icon_label.setPixmap(_image_badge_icon(self._is_image, 16).pixmap(16, 16))
+        self.icon_label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        layout.addWidget(self.icon_label)
+
+        display_name = self.attachment_name
+        if len(display_name) > 34:
+            display_name = display_name[:22] + "…" + display_name[-10:]
+        self.name_label = QLabel(display_name, self)
+        self.name_label.setObjectName("message-attachment-name")
+        self.name_label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        layout.addWidget(self.name_label)
+
+        self._hover_timer = QTimer(self)
+        self._hover_timer.setSingleShot(True)
+        self._hover_timer.setInterval(90)
+        self._hover_timer.timeout.connect(self._show_hover_preview)
+
+        if self._has_previewable_image():
+            self.setCursor(Qt.CursorShape.PointingHandCursor)
+            self.setToolTip("")
+        else:
+            self.setToolTip(self.attachment_name)
+
+        self.destroyed.connect(lambda _obj=None, w=self: _hide_image_hover_preview(w))
+
+    def _has_previewable_image(self) -> bool:
+        return bool(self._is_image and self.attachment_path is not None and self.attachment_path.is_file())
+
+    def _show_hover_preview(self) -> None:
+        if self._has_previewable_image() and self.underMouse():
+            _show_image_hover_preview(self.attachment_path, self)
+
+    def open_preview(self) -> None:
+        if not self._has_previewable_image():
+            return
+        _hide_image_hover_preview(self)
+        dlg = _ImagePreviewDialog(self.attachment_path, self.window())
+        dlg.show()
+        dlg.raise_()
+        dlg.activateWindow()
+
+    def enterEvent(self, event) -> None:  # noqa: N802
+        if self._has_previewable_image():
+            self._hover_timer.start()
+        if event is not None:
+            super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:  # noqa: N802
+        self._hover_timer.stop()
+        _hide_image_hover_preview(self)
+        if event is not None:
+            super().leaveEvent(event)
+
+    def hideEvent(self, event) -> None:  # noqa: N802
+        self._hover_timer.stop()
+        _hide_image_hover_preview(self)
+        if event is not None:
+            super().hideEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        if (
+            event is not None
+            and event.button() == Qt.MouseButton.LeftButton
+            and self.rect().contains(event.position().toPoint())
+            and self._has_previewable_image()
+        ):
+            self.open_preview()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+
 class MessageBubble(QFrame):
     retry_requested = Signal()
     pin_requested = Signal()  # 「钉为记忆」：把气泡原文写进对话全局记忆（pet/chat/memory）
+    edit_submitted = Signal(str)  # 用户消息内联修改后提交新文本
 
-    def __init__(self, role: str, content: str = "", character_id: str = "", parent=None):
+    def __init__(
+        self,
+        role: str,
+        content: str = "",
+        character_id: str = "",
+        parent=None,
+        *,
+        created_at: str = "",
+        message_id: str = "",
+        attachments: list[dict[str, str]] | None = None,
+    ):
         super().__init__(parent)
         self.role = role
         self.character_id = character_id
+        self.message_id = str(message_id or "")
+        self.created_at = str(created_at or "")
+        self._attachments: list[dict[str, str]] = [
+            dict(item) for item in (attachments or []) if isinstance(item, dict) and item.get("name")
+        ]
+        self._attachment_chips: list[MessageAttachmentChip] = []
         self.state = "normal"
+        self._hovered = False
+        self._copied_active = False
+        self._editing = False
         self.setObjectName("message-bubble")
         self.setProperty("role", role)
         self.setProperty("state", self.state)
+        self.setMouseTracking(True)
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
         self.setSizePolicy(
             QSizePolicy.Policy.Expanding if role == "assistant" else QSizePolicy.Policy.Maximum,
             # 纵向必须可收缩（Preferred）：Minimum 会把 sizeHint 当最小高度，而折行文本的
@@ -481,27 +814,140 @@ class MessageBubble(QFrame):
         self._render_timer.setSingleShot(True)
         self._render_timer.timeout.connect(self._render_body)
         self.set_content(content)
-        self.body.setMinimumWidth(360 if role == "assistant" else 120)
-        surface_layout.addWidget(self.body)
-        panel.addWidget(self.surface)
+        self.attachments_box = QFrame(self.surface)
+        self.attachments_box.setObjectName("message-attachments")
+        att_box_layout = QVBoxLayout(self.attachments_box)
+        att_box_layout.setContentsMargins(0, 0, 0, 0)
+        att_box_layout.setSpacing(5)
+        self.attachments_box.hide()
+
+        inline_single = (
+            role == "user"
+            and len(self._attachments) == 1
+            and bool(self._raw_text.strip())
+            and "\n" not in self._raw_text
+            and len(self._raw_text.strip()) <= 28
+        )
+        if role == "user" and self._attachments:
+            if inline_single:
+                item = self._attachments[0]
+                chip = MessageAttachmentChip(
+                    item.get("name", ""),
+                    item.get("path", ""),
+                    item.get("kind", "file"),
+                    self.surface,
+                )
+                self._attachment_chips.append(chip)
+                inline_row = QHBoxLayout()
+                inline_row.setContentsMargins(0, 0, 0, 0)
+                inline_row.setSpacing(8)
+                inline_row.addWidget(chip, 0, Qt.AlignmentFlag.AlignVCenter)
+                self.body.setMinimumWidth(0)
+                inline_row.addWidget(self.body, 0, Qt.AlignmentFlag.AlignVCenter)
+                surface_layout.addLayout(inline_row)
+            else:
+                row_layout: QHBoxLayout | None = None
+                for idx, item in enumerate(self._attachments):
+                    if idx % 2 == 0:
+                        row_layout = QHBoxLayout()
+                        row_layout.setContentsMargins(0, 0, 0, 0)
+                        row_layout.setSpacing(6)
+                        att_box_layout.addLayout(row_layout)
+                    chip = MessageAttachmentChip(
+                        item.get("name", ""),
+                        item.get("path", ""),
+                        item.get("kind", "file"),
+                        self.attachments_box,
+                    )
+                    self._attachment_chips.append(chip)
+                    assert row_layout is not None
+                    row_layout.addWidget(chip, 0, Qt.AlignmentFlag.AlignLeft)
+                if row_layout is not None:
+                    row_layout.addStretch(1)
+                self.attachments_box.show()
+                surface_layout.addWidget(self.attachments_box)
+                if self._raw_text.strip():
+                    surface_layout.addSpacing(6)
+                    self.body.setMinimumWidth(0)
+                    surface_layout.addWidget(self.body)
+                else:
+                    self.body.setMinimumWidth(0)
+                    self.body.hide()
+                    surface_layout.addWidget(self.body)
+        else:
+            self.body.setMinimumWidth(360 if role == "assistant" else 120)
+            surface_layout.addWidget(self.body)
+
+        # 用户消息内联编辑区：点击铅笔图标后就地编辑并重新发送
+        self.edit_box = QFrame(self.surface)
+        self.edit_box.setObjectName("message-edit-box")
+        edit_layout = QVBoxLayout(self.edit_box)
+        edit_layout.setContentsMargins(0, 0, 0, 0)
+        edit_layout.setSpacing(6)
+        self.edit_input = QPlainTextEdit(self.edit_box)
+        self.edit_input.setObjectName("message-edit-input")
+        self.edit_input.installEventFilter(self)
+        edit_layout.addWidget(self.edit_input)
+        edit_actions = QHBoxLayout()
+        edit_actions.setContentsMargins(0, 0, 0, 0)
+        edit_actions.setSpacing(6)
+        edit_actions.addStretch(1)
+        self.edit_cancel_button = QPushButton("取消", self.edit_box)
+        self.edit_cancel_button.setObjectName("message-edit-cancel")
+        self.edit_cancel_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.edit_cancel_button.clicked.connect(self.cancel_edit)
+        edit_actions.addWidget(self.edit_cancel_button)
+        self.edit_save_button = QPushButton("发送", self.edit_box)
+        self.edit_save_button.setObjectName("message-edit-save")
+        self.edit_save_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.edit_save_button.clicked.connect(self._confirm_edit)
+        edit_actions.addWidget(self.edit_save_button)
+        edit_layout.addLayout(edit_actions)
+        self.edit_box.hide()
+        surface_layout.addWidget(self.edit_box)
+
+        if role == "user":
+            panel.addWidget(self.surface, 0, Qt.AlignmentFlag.AlignRight)
+        else:
+            panel.addWidget(self.surface)
 
         self.tools = QFrame(self)
         self.tools.setObjectName("message-tools")
+        tools_sp = self.tools.sizePolicy()
+        tools_sp.setRetainSizeWhenHidden(True)
+        self.tools.setSizePolicy(tools_sp)
         tools = QHBoxLayout(self.tools)
         tools.setContentsMargins(0, 0, 0, 0)
         tools.setSpacing(2)
+        self.time_label = QLabel(_format_message_time(self.created_at), self.tools)
+        self.time_label.setObjectName("message-time")
         self.pin_button = _chat_tool_button(self.tools, "message-pin-button", "pin", "钉为记忆")
+        self.pin_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.pin_button.clicked.connect(self.pin_requested)
-        tools.addWidget(self.pin_button)
         self.copy_button = _chat_tool_button(self.tools, "message-copy-button", "copy", "复制")
-        self.copy_button.clicked.connect(
-            lambda: QApplication.clipboard().setText(self._raw_text)
-        )
-        tools.addWidget(self.copy_button)
+        self.copy_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.copy_button.setProperty("copied", False)
+        self.copy_button.clicked.connect(self._copy_content)
+        self._copy_reset_timer = QTimer(self)
+        self._copy_reset_timer.setSingleShot(True)
+        self._copy_reset_timer.setInterval(1500)
+        self._copy_reset_timer.timeout.connect(self._reset_copy_feedback)
+        self.edit_button = _chat_tool_button(self.tools, "message-edit-button", "pencil", "修改")
+        self.edit_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.edit_button.clicked.connect(self.begin_edit)
         if role == "user":
-            tools.insertStretch(0, 1)
-        else:
             tools.addStretch(1)
+            tools.addWidget(self.time_label)
+            tools.addWidget(self.copy_button)
+            tools.addWidget(self.edit_button)
+            self.pin_button.hide()
+        else:
+            tools.addWidget(self.time_label)
+            tools.addWidget(self.pin_button)
+            tools.addWidget(self.copy_button)
+            tools.addStretch(1)
+            self.edit_button.hide()
+        self.tools.hide()
         panel.addWidget(self.tools)
 
         self.error_actions = QFrame(self.surface)
@@ -645,8 +1091,8 @@ class MessageBubble(QFrame):
         else:
             self.surface_layout.setContentsMargins(0, 0, 0, 0)
         # Error/streaming rows own their status controls inside the surface;
-        # the ordinary copy toolbar would otherwise float below the card.
-        self.tools.setVisible(state not in {"error", "streaming"})
+        # the ordinary copy toolbar only reveals on hover in normal/stopped states.
+        self._sync_tools_visibility()
         if state == "streaming":
             self.status_label.setText("我正在思考中")
             self.error_actions.show()
@@ -666,6 +1112,89 @@ class MessageBubble(QFrame):
         self.style().unpolish(self)
         self.style().polish(self)
         self.update()
+
+    # ---- 悬停工具栏 / 复制对勾 / 修改 ----
+    def _sync_tools_visibility(self) -> None:
+        can_show = (
+            not self._editing
+            and self.state not in {"error", "streaming"}
+            and (self._hovered or self._copied_active)
+        )
+        self.tools.setVisible(can_show)
+
+    def enterEvent(self, event) -> None:  # noqa: N802
+        self._hovered = True
+        self._sync_tools_visibility()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:  # noqa: N802
+        self._hovered = False
+        self._sync_tools_visibility()
+        super().leaveEvent(event)
+
+    def _copy_content(self) -> None:
+        text = self._raw_text
+        if not text and self._attachments:
+            text = "、".join(str(a.get("name", "")) for a in self._attachments if a.get("name"))
+        QApplication.clipboard().setText(text)
+        self._copied_active = True
+        self.copy_button.setIcon(vector_widget_icon(self.copy_button, "check", 15))
+        self.copy_button.setToolTip("已复制")
+        self.copy_button.setProperty("copied", True)
+        self.copy_button.style().unpolish(self.copy_button)
+        self.copy_button.style().polish(self.copy_button)
+        self._copy_reset_timer.start()
+        self._sync_tools_visibility()
+
+    def _reset_copy_feedback(self) -> None:
+        self._copied_active = False
+        self.copy_button.setIcon(vector_widget_icon(self.copy_button, "copy", 16))
+        self.copy_button.setToolTip("复制")
+        self.copy_button.setProperty("copied", False)
+        self.copy_button.style().unpolish(self.copy_button)
+        self.copy_button.style().polish(self.copy_button)
+        self._sync_tools_visibility()
+
+    def begin_edit(self) -> None:
+        if self.role != "user" or self._editing:
+            return
+        self._editing = True
+        self.edit_input.setPlainText(self._raw_text)
+        self.edit_input.setMinimumWidth(max(220, self.body.width()))
+        self.body.hide()
+        self.edit_box.show()
+        self._sync_tools_visibility()
+        self.edit_input.setFocus()
+        cursor = self.edit_input.textCursor()
+        cursor.movePosition(cursor.MoveOperation.End)
+        self.edit_input.setTextCursor(cursor)
+
+    def cancel_edit(self) -> None:
+        if not self._editing:
+            return
+        self._editing = False
+        self.edit_box.hide()
+        if self._raw_text.strip() or not self._attachments:
+            self.body.show()
+        self._sync_tools_visibility()
+
+    def _confirm_edit(self) -> None:
+        text = self.edit_input.toPlainText().strip()
+        self.cancel_edit()
+        if text:
+            self.edit_submitted.emit(text)
+
+    def eventFilter(self, watched, event):  # noqa: N802
+        if watched is getattr(self, "edit_input", None) and event.type() == QEvent.Type.KeyPress:
+            if event.key() == Qt.Key.Key_Escape:
+                self.cancel_edit()
+                return True
+            if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter) and not (
+                event.modifiers() & Qt.KeyboardModifier.ShiftModifier
+            ):
+                self._confirm_edit()
+                return True
+        return super().eventFilter(watched, event)
 
 
 #: 粘贴/拖拽进来的内存图落盘处（系统临时目录下；附件链只认路径，图必须先有路径）。
@@ -769,6 +1298,27 @@ class AttachmentTextEdit(QPlainTextEdit):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setAcceptDrops(True)
+        self._saved_placeholder = ""
+        self._ime_preedit = False
+
+    def setPlaceholderText(self, placeholderText: str) -> None:  # noqa: N802, N803
+        self._saved_placeholder = str(placeholderText or "")
+        super().setPlaceholderText("" if self._ime_preedit else self._saved_placeholder)
+
+    def inputMethodEvent(self, event) -> None:  # noqa: N802
+        # Qt 的 QPlainTextEdit 只在 document 非空时隐藏 placeholder；中文输入法
+        # 打出第一个拼音字母处于 preedit 组合态时文档仍为空，会导致提示字叠在拼音后面。
+        has_preedit = bool(event.preeditString())
+        if has_preedit != self._ime_preedit:
+            self._ime_preedit = has_preedit
+            super().setPlaceholderText("" if has_preedit else self._saved_placeholder)
+        super().inputMethodEvent(event)
+
+    def focusOutEvent(self, event) -> None:  # noqa: N802
+        if self._ime_preedit:
+            self._ime_preedit = False
+            super().setPlaceholderText(self._saved_placeholder)
+        super().focusOutEvent(event)
 
     def insertFromMimeData(self, source) -> None:  # noqa: N802 (Qt 命名)
         if source.hasImage():
@@ -960,10 +1510,20 @@ class AttachmentChip(QFrame):
         self.remove_button.clicked.connect(lambda: self.remove_requested.emit(str(self.path)))
         self.remove_button.hide()
         layout.addWidget(self.remove_button, 0, Qt.AlignmentFlag.AlignTop)
+        self._hover_timer = QTimer(self)
+        self._hover_timer.setSingleShot(True)
+        self._hover_timer.setInterval(120)
+        self._hover_timer.timeout.connect(self._show_hover_preview)
+        self.destroyed.connect(lambda _obj=None, w=self: _hide_image_hover_preview(w))
+
+    def _show_hover_preview(self) -> None:
+        if self._is_image and self.path.is_file() and self.underMouse():
+            _show_image_hover_preview(self.path, self)
 
     def open_preview(self) -> None:
         if not self._is_image or not self.path.is_file():
             return
+        _hide_image_hover_preview(self)
         dlg = _ImagePreviewDialog(self.path, self.window())
         dlg.show()
         dlg.raise_()
@@ -978,13 +1538,23 @@ class AttachmentChip(QFrame):
 
     def enterEvent(self, event) -> None:  # noqa: N802
         self.remove_button.show()
+        if self._is_image and self.path.is_file():
+            self._hover_timer.start()
         if event is not None:
             super().enterEvent(event)
 
     def leaveEvent(self, event) -> None:  # noqa: N802
+        self._hover_timer.stop()
+        _hide_image_hover_preview(self)
         self.remove_button.hide()
         if event is not None:
             super().leaveEvent(event)
+
+    def hideEvent(self, event) -> None:  # noqa: N802
+        self._hover_timer.stop()
+        _hide_image_hover_preview(self)
+        if event is not None:
+            super().hideEvent(event)
 
 
 _DSH_PERMISSION_ITEMS: tuple[tuple[str, str, str], ...] = (
@@ -1710,7 +2280,7 @@ class ChatWindow(QDialog):
         self.message_host_layout.setContentsMargins(
             self.message_horizontal_margin, 30, self.message_horizontal_margin, 30
         )
-        self.message_host_layout.setSpacing(24)
+        self.message_host_layout.setSpacing(12)
         self.message_bottom_spacer = QSpacerItem(
             0, 0, QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Expanding
         )
@@ -1976,7 +2546,13 @@ class ChatWindow(QDialog):
             if self._hidden_count:
                 self._insert_load_earlier_row()
             for message in messages[-_PAGE_SIZE:]:
-                bubble = self._add(message.role, message.content)
+                bubble = self._add(
+                    message.role,
+                    message.content,
+                    created_at=message.created_at,
+                    message_id=message.message_id,
+                    attachments=message.attachments,
+                )
                 if message.reasoning or message.activity:
                     bubble.restore_thinking(message.reasoning, message.activity)
         finally:
@@ -2023,6 +2599,8 @@ class ChatWindow(QDialog):
                 self._prepend(
                     message.role, message.content,
                     reasoning=message.reasoning, activity=message.activity,
+                    created_at=message.created_at, message_id=message.message_id,
+                    attachments=message.attachments,
                 )
             self._hidden_count = start
             if self._hidden_count:
@@ -2039,11 +2617,26 @@ class ChatWindow(QDialog):
             self._prepend_anchor = (anchor, anchor_y - old_value)
             QTimer.singleShot(0, self, self._apply_prepend_anchor)
 
-    def _prepend(self, role: str, text: str, *, reasoning: str = "", activity: list[str] | None = None) -> MessageBubble:
+    def _prepend(
+        self,
+        role: str,
+        text: str,
+        *,
+        reasoning: str = "",
+        activity: list[str] | None = None,
+        created_at: str = "",
+        message_id: str = "",
+        attachments: list[dict[str, str]] | None = None,
+    ) -> MessageBubble:
         row = QHBoxLayout()
         row.setContentsMargins(0, 0, 0, 0)
-        bubble = MessageBubble(role, text, self.character_id)
+        bubble = MessageBubble(
+            role, text, self.character_id,
+            created_at=created_at, message_id=message_id,
+            attachments=attachments,
+        )
         bubble.pin_requested.connect(lambda bubble=bubble: self._pin_bubble(bubble))
+        bubble.edit_submitted.connect(lambda new_text, bubble=bubble: self._edit_bubble_message(bubble, new_text))
         if reasoning or activity:
             bubble.restore_thinking(reasoning, activity)
         if role == "user":
@@ -2091,11 +2684,24 @@ class ChatWindow(QDialog):
         if not self._bulk_loading:
             QTimer.singleShot(0, self, self._update_conversation_height)
 
-    def _add(self, role: str, text: str) -> MessageBubble:
+    def _add(
+        self,
+        role: str,
+        text: str,
+        *,
+        created_at: str = "",
+        message_id: str = "",
+        attachments: list[dict[str, str]] | None = None,
+    ) -> MessageBubble:
         row = QHBoxLayout()
         row.setContentsMargins(0, 0, 0, 0)
-        bubble = MessageBubble(role, text, self.character_id)
+        bubble = MessageBubble(
+            role, text, self.character_id,
+            created_at=created_at, message_id=message_id,
+            attachments=attachments,
+        )
         bubble.pin_requested.connect(lambda bubble=bubble: self._pin_bubble(bubble))
+        bubble.edit_submitted.connect(lambda new_text, bubble=bubble: self._edit_bubble_message(bubble, new_text))
         if role == "user":
             row.addStretch(1)
             row.addWidget(bubble)
@@ -2477,6 +3083,51 @@ class ChatWindow(QDialog):
         self._style()
         self._reset()
 
+    def _persist_message_attachments(self, paths: list[Path]) -> list[dict[str, str]]:
+        """把本轮发送的附件记录为结构化元数据；剪贴板临时图拷入持久目录供历史悬停预览。"""
+        saved: list[dict[str, str]] = []
+        if not paths:
+            return saved
+        store_dir = Path(self.store.root) / "attachments"
+        for raw_path in paths:
+            path = Path(raw_path)
+            is_img = _attachment_is_image(path)
+            kind = "image" if is_img else "file"
+            target_path = path
+            if is_img and _is_clipboard_cache_file(path) and path.is_file():
+                try:
+                    store_dir.mkdir(parents=True, exist_ok=True)
+                    dest = store_dir / f"{uuid.uuid4().hex[:10]}-{path.name}"
+                    shutil.copy2(path, dest)
+                    target_path = dest
+                except OSError:
+                    logging.getLogger(__name__).debug("保存聊天图片附件副本失败: %s", path, exc_info=True)
+            saved.append({
+                "name": path.name,
+                "path": str(target_path),
+                "kind": kind,
+            })
+        return saved
+
+    @staticmethod
+    def _image_payloads_from_attachments(attachments: list[dict[str, str]]) -> list[dict]:
+        payloads: list[dict] = []
+        for item in attachments or []:
+            if not isinstance(item, dict) or item.get("kind") != "image":
+                continue
+            path = Path(str(item.get("path") or ""))
+            if not path.is_file():
+                continue
+            mime = mimetypes.guess_type(path.name)[0] or "image/png"
+            try:
+                if path.stat().st_size > MAX_IMAGE_BYTES:
+                    continue
+                encoded = base64.b64encode(path.read_bytes()).decode("ascii")
+            except OSError:
+                continue
+            payloads.append({"type": "image_url", "image_url": {"url": f"data:{mime};base64,{encoded}"}})
+        return payloads
+
     def send_message(self) -> None:
         if self.service.busy:
             self.service.stop()
@@ -2492,12 +3143,10 @@ class ChatWindow(QDialog):
             self.composer.clear_attachments()
             self._handle_remember_command(text, remember)
             return
-        attachment_names = [path.name for path in self.composer.attachment_paths]
         attachment_context = self.composer.attachment_prompt()
         image_payloads = self.composer.image_payloads()
-        display_text = text or "请查看附件"
-        if attachment_names:
-            display_text += "\n\n附件：" + "、".join(attachment_names)
+        message_attachments = self._persist_message_attachments(list(self.composer.attachment_paths))
+        display_text = text if message_attachments else (text or "请查看附件")
         request_text = text or "请分析这些附件。"
         if attachment_context:
             request_text += "\n\n" + attachment_context
@@ -2505,20 +3154,57 @@ class ChatWindow(QDialog):
         self.composer.clear_attachments()
         # 陈旧快照防护（DS-M7 → R3 P1 硬修）：原子「读-追加-提交」，
         # 另一前端在本窗打开期间的写入不会被覆盖
-        synced, absorbed = self.store.append_message(
-            self.session, ChatMessage("user", display_text)
-        )
+        user_msg = ChatMessage("user", display_text, attachments=message_attachments)
+        synced, absorbed = self.store.append_message(self.session, user_msg)
         if synced is None:
             # 会话已被并发删除等边界：本地兜底（保持旧行为）
-            self.session.messages.append(ChatMessage("user", display_text))
+            self.session.messages.append(user_msg)
         else:
             self.session = synced
             if absorbed:
                 self._load()
                 self._refresh_sessions()
-        self._add("user", display_text)
+        self._add(
+            "user",
+            display_text,
+            created_at=user_msg.created_at,
+            message_id=user_msg.message_id,
+            attachments=user_msg.attachments,
+        )
         self._last_user_text = request_text
         self._begin_generation(request_text, image_payloads=image_payloads)
+
+    def _edit_bubble_message(self, bubble: MessageBubble, new_text: str) -> None:
+        """修改某条历史用户消息：截断该条及后续回复，替换为新文本并重新生成。"""
+        text = str(new_text or "").strip()
+        if not text:
+            return
+        if self.service.busy:
+            self._active_request_id = None
+            self.service.stop()
+            self._reset()
+        target_idx = None
+        if bubble.message_id:
+            for idx, msg in enumerate(self.session.messages):
+                if msg.message_id == bubble.message_id:
+                    target_idx = idx
+                    break
+        if target_idx is None and bubble in self._bubbles:
+            candidate = self._hidden_count + self._bubbles.index(bubble)
+            if 0 <= candidate < len(self.session.messages):
+                target_idx = candidate
+        if target_idx is None:
+            return
+        orig_attachments = list(getattr(self.session.messages[target_idx], "attachments", []) or [])
+        self.session.messages = self.session.messages[:target_idx]
+        edited_msg = ChatMessage("user", text, attachments=orig_attachments)
+        self.session.messages.append(edited_msg)
+        self.store.save(self.session)
+        self._load()
+        self._refresh_sessions()
+        self._last_user_text = text
+        img_payloads = self._image_payloads_from_attachments(orig_attachments)
+        self._begin_generation(text, image_payloads=img_payloads or None)
 
     def _chat_memory(self) -> ChatMemory:
         """当前角色的对话全局记忆（与会话文件同目录；按需构造——实例很轻，锁按路径共享）。"""
@@ -2771,6 +3457,10 @@ class ChatWindow(QDialog):
             self._bubble.set_state("normal")
             reasoning, activity = self._bubble.thinking_record
         reply = ChatMessage("assistant", text, reasoning=reasoning, activity=activity)
+        if self._bubble:
+            self._bubble.message_id = reply.message_id
+            self._bubble.created_at = reply.created_at
+            self._bubble.time_label.setText(_format_message_time(reply.created_at))
         synced, _absorbed = self.store.append_message(self.session, reply)
         if synced is None:
             self.session.messages.append(reply)

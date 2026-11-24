@@ -87,9 +87,8 @@ def write_quota(name: str, payload: dict) -> None:
 def _deepseek_credentials(config) -> tuple[str, str, bool]:
     """返回 (base_url, api_key, verify_ssl)；拿不到 key 则 ("", "", True)。"""
     try:
-        settings = config.chat_settings()
-        provider = settings.active_config
-        key = config.resolve_api_key(provider) if hasattr(config, "resolve_api_key") else ""
+        from .island import balance as balance_mod
+        provider, key = balance_mod.resolve_balance_provider(config)
         base = str(getattr(provider, "base_url", "") or "").strip()
         verify = bool(getattr(provider, "verify_ssl", True))
         # 非 DeepSeek 端点也能查 /user/balance（兼容网关）；没 key 就算了

@@ -74,8 +74,13 @@ def format_elapsed(seconds):
 def stamp_message(message):
     """用户消息前加「[YYYY-MM-DD 周X HH:MM] 」；助手消息不加，避免模型在回复里模仿时间标记。"""
     if message.role!='user': return message.content
+    text=message.content
+    atts=getattr(message,'attachments',None) or []
+    if atts and not text.strip():
+        names='、'.join(str(a.get('name','')) for a in atts if isinstance(a,dict) and a.get('name'))
+        text=f'请查看附件：{names}' if names else '请查看附件'
     dt=_local_time(message.created_at)
-    return f'[{format_time(dt)}] {message.content}' if dt else message.content
+    return f'[{format_time(dt)}] {text}' if dt else text
 
 def time_context(history,now):
     elapsed=''; last=None

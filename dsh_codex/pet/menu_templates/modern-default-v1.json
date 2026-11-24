@@ -58,9 +58,7 @@
         {"type": "action", "id": "harness", "visible": true},
         {"type": "action", "id": "deepseek_web", "visible": true},
         {"type": "action", "id": "chatgpt_web", "visible": true},
-        {"type": "action", "id": "codex_app", "visible": true},
-        {"type": "action", "id": "network_info", "visible": true},
-        {"type": "action", "id": "github_project", "visible": true}
+        {"type": "action", "id": "codex_app", "visible": true}
       ]
     },
     {"type": "action", "id": "agent_link", "visible": true, "section": "tools"},

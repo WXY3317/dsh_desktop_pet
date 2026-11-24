@@ -450,6 +450,20 @@ def vector_menu_icon(menu: QMenu, name: str, size: int | None = None) -> QIcon:
     elif name == "copy":
         painter.drawRoundedRect(QRectF(5.0, 3.0, 8.0, 9.0), 1.3, 1.3)
         painter.drawRoundedRect(QRectF(2.5, 5.5, 8.0, 8.0), 1.3, 1.3)
+    elif name == "check":
+        path.moveTo(3.0, 8.5)
+        path.lineTo(6.5, 12.0)
+        path.lineTo(13.2, 4.4)
+        painter.drawPath(path)
+    elif name == "pencil":
+        path.moveTo(10.8, 2.4)
+        path.lineTo(13.6, 5.2)
+        path.lineTo(5.6, 13.2)
+        path.lineTo(2.4, 13.8)
+        path.lineTo(3.0, 10.6)
+        path.closeSubpath()
+        painter.drawPath(path)
+        painter.drawLine(QPointF(9.2, 4.0), QPointF(12.0, 6.8))
     elif name == "retry":
         painter.drawArc(QRectF(2.4, 2.4, 11.2, 11.2), 35 * 16, 285 * 16)
         painter.drawLine(QPointF(10.8, 2.8), QPointF(13.8, 3.2)); painter.drawLine(QPointF(13.8, 3.2), QPointF(12.4, 6.0))

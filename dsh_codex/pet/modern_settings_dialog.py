@@ -273,6 +273,8 @@ def dialogue_params_hint(key: str) -> str:
 class ModernSettingsDialog(QDialog):
     """Settings window matching Modern's sidebar and rounded-card hierarchy."""
 
+    settings_saved = Signal()
+
     def __init__(self, config, parent=None, *, include_ai: bool = True,
                  standalone: bool = False, initial_page: str | None = None,
                  chat_build_capable: bool | None = None):
@@ -303,6 +305,13 @@ class ModernSettingsDialog(QDialog):
         self.setProperty("modernStyle", True)
         self.setProperty("menuStyle", "modern")
         self.setWindowTitle("桌宠设置")
+        self.setWindowFlags(
+            Qt.WindowType.Window
+            | Qt.WindowType.WindowTitleHint
+            | Qt.WindowType.WindowSystemMenuHint
+            | Qt.WindowType.WindowMinimizeButtonHint
+            | Qt.WindowType.WindowCloseButtonHint
+        )
         # 原生标题栏的图标：不设的话 Windows 摆的是系统给的通用图标（--icon 只写进
         # 可执行文件/应用包的文件图标资源，与窗口属性是两回事）。拿不到时是空图标。
         self.setWindowIcon(load_application_icon())
@@ -2377,13 +2386,24 @@ class ModernSettingsDialog(QDialog):
                 )
 
     def _save(self) -> None:
-        """「保存并退出」：写入配置并关闭对话框（失败走同一条关闭闸门）。"""
-        if not self._save_before_close():
+        """「保存」：立即落盘但不关闭窗口，并给出「已保存」短暂反馈。"""
+        ok = self._write_config()
+        if not ok:
+            detail = str(getattr(self, "_write_failure", "") or "配置未能写入磁盘，请检查权限或稍后重试。")
+            QMessageBox.warning(self, "保存失败", detail)
             return
-        # 闸门这次关闭已经做过决定（落盘成功，或用户明确选择放弃）：这里只负责关窗，
-        # 并闸住关闭路径再写一遍整表（放弃时尤其不能写——那正是要放弃的东西）。
-        self._saved_via_button = True
-        self.accept()
+        self.settings_saved.emit()
+        btn = getattr(self, "save_exit_button", None)
+        if btn is not None:
+            btn.setText("已保存")
+            btn.setIcon(vector_widget_icon(btn, "check", 16))
+            QTimer.singleShot(1800, btn, self._restore_save_button)
+
+    def _restore_save_button(self) -> None:
+        btn = getattr(self, "save_exit_button", None)
+        if btn is not None:
+            btn.setText("保存")
+            btn.setIcon(vector_widget_icon(btn, "save", 16))
 
     def _write_config(self) -> bool:
         """把当前控件值写入 config 并落盘（按钮与直接关闭共用）。

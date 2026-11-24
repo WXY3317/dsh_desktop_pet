@@ -20,7 +20,7 @@ import re
 import socket
 import urllib.error
 import urllib.request
-from datetime import date, datetime, time, timedelta, timezone
+from datetime import date, datetime, time, timedelta
 from html import escape
 from zoneinfo import ZoneInfo
 
@@ -51,6 +51,60 @@ def _ssl_context(verify: bool):
 
 class BalanceError(RuntimeError):
     pass
+
+
+def resolve_balance_provider(config):
+    """选择用于查询 DeepSeek 余额的 (provider, api_key)。
+
+    即使当前对话后端切换到了 WorkBuddy（或其它不含 DeepSeek Key 的 Provider），
+    也会自动从已添加的 API 列表里找到配置了有效 Key 的 DeepSeek Provider 来查余额。
+    """
+    settings = config.chat_settings()
+    resolver = getattr(config, 'resolve_api_key', None)
+
+    def _key_of(p) -> str:
+        if callable(resolver):
+            return str(resolver(p) or '').strip()
+        return str(getattr(p, 'api_key', '') or '').strip()
+
+    def _is_wb(p) -> bool:
+        return str(getattr(p, 'backend', 'dsh') or '').strip().lower() == 'workbuddy'
+
+    def _is_deepseek(p) -> bool:
+        base = str(getattr(p, 'base_url', '') or '').strip().lower()
+        backend = str(getattr(p, 'backend', 'dsh') or '').strip().lower()
+        return (not _is_wb(p)) and ('deepseek.com' in base or backend == 'dsh')
+
+    active = settings.active_config
+    active_key = _key_of(active)
+    if _is_deepseek(active) and active_key:
+        active.api_key = active_key
+        return active, active_key
+
+    # 优先选已配置 Key 的 DeepSeek Provider（base_url 含 deepseek.com 或 DSH 后端）
+    providers = list(settings.providers.values())
+    for p in providers:
+        if _is_deepseek(p):
+            key = _key_of(p)
+            if key:
+                p.api_key = key
+                return p, key
+
+    # 若当前不是 WorkBuddy 且有 Key（如兼容 /user/balance 的第三方网关），使用当前
+    if not _is_wb(active) and active_key:
+        active.api_key = active_key
+        return active, active_key
+
+    # 兜底：任意非 WorkBuddy 且配置了 Key 的 Provider
+    for p in providers:
+        if not _is_wb(p):
+            key = _key_of(p)
+            if key:
+                p.api_key = key
+                return p, key
+
+    active.api_key = active_key
+    return active, active_key
 
 
 def _pick_balance_info(infos):

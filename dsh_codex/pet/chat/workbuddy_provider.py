@@ -47,8 +47,295 @@ _IMAGE_EXT_MAP = {
     'image/bmp': '.bmp',
 }
 _IMAGE_CACHE_DIR = Path.home() / '.dsh-pet' / 'workbuddy-images'
+_WORKBUDDY_HOME = Path.home() / '.dsh-pet' / 'workbuddy-home'
 _IMAGE_MAX_AGE_SECONDS = 24 * 3600
 _SCRIPT_SUFFIXES = ('.mjs', '.js', '.cjs')
+
+
+def workbuddy_home_dir() -> Path:
+    """桌宠专属的 WorkBuddy CLI 配置目录。
+
+    不与本机运行中的 WorkBuddy 桌面端共享 `~/.workbuddy`，避免桌面端 Electron
+    的 `AtRestEncryption` 密钥覆盖 CLI 写下的登录凭据导致登录态丢失。
+    """
+    _WORKBUDDY_HOME.mkdir(parents=True, exist_ok=True)
+    return _WORKBUDDY_HOME
+
+
+def _login_state_path() -> Path:
+    return workbuddy_home_dir() / 'pet-login-state.json'
+
+
+def _read_real_auth_account(wb_home: Path) -> dict[str, Any] | None:
+    """直接从桌宠隔离目录里的真实 WorkBuddy 凭据文件读取账号信息（单一真值来源）。"""
+    auth_dir = _isolated_auth_dir(wb_home)
+    if not auth_dir.is_dir():
+        return None
+    # 优先读标准文件名 workbuddy-desktop.info，其余排除时间戳备份文件（含多个点）
+    candidates = [auth_dir / 'workbuddy-desktop.info']
+    candidates.extend(
+        p for p in sorted(auth_dir.glob('*.info'))
+        if p.name != 'workbuddy-desktop.info' and p.name.count('.') == 1
+    )
+    for path in candidates:
+        if not path.is_file():
+            continue
+        try:
+            data = json.loads(path.read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        auth = data.get('auth')
+        account = data.get('account')
+        if not auth or not isinstance(account, dict):
+            continue
+        uid = str(account.get('uid') or '').strip()
+        nickname = str(account.get('nickname') or account.get('label') or uid).strip()
+        if uid or nickname:
+            return {
+                'logged_in': True,
+                'user_name': nickname,
+                'uid': uid,
+                'source': 'auth_file',
+            }
+    return None
+
+
+def read_workbuddy_login_state() -> dict[str, Any] | None:
+    """读取 WorkBuddy 登录状态：优先以真实凭据文件为准，兼容测试/快照回退。"""
+    real = _read_real_auth_account(workbuddy_home_dir())
+    if real is not None:
+        return real
+    path = _login_state_path()
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return None
+    if isinstance(data, dict) and data.get('logged_in'):
+        return data
+    return None
+
+
+def _save_workbuddy_login_state(user_name: str = '', method_id: str = '') -> None:
+    try:
+        payload = {
+            'logged_in': True,
+            'user_name': str(user_name or '').strip(),
+            'method_id': str(method_id or '').strip(),
+            'updated_at': int(time.time()),
+        }
+        _login_state_path().write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding='utf-8')
+    except OSError:
+        log.debug('Failed to write WorkBuddy login state', exc_info=True)
+
+
+def _clear_workbuddy_login_state() -> None:
+    try:
+        _login_state_path().unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _extract_models_from_cloud_payload(data: dict[str, Any]) -> list[dict[str, str]]:
+    """从 WorkBuddy 云端 product config 解析最新模型列表（名称、ID、限时免费/折扣/订阅标签）。"""
+    raw_models = data.get('models')
+    if not isinstance(raw_models, list) or not raw_models:
+        return []
+    by_id: dict[str, dict[str, Any]] = {}
+    for item in raw_models:
+        if isinstance(item, dict) and item.get('id'):
+            by_id[str(item['id']).strip()] = item
+
+    badges_by_id: dict[str, list[str]] = {}
+    for group_key in ('modelPromotions', 'modelTiers'):
+        groups = data.get(group_key)
+        if not isinstance(groups, list):
+            continue
+        for entry in groups:
+            if not isinstance(entry, dict) or entry.get('enabled') is False:
+                continue
+            badge = entry.get('badge')
+            label = ''
+            if isinstance(badge, dict):
+                label = str(badge.get('labelZh') or badge.get('label') or '').strip()
+            if not label:
+                continue
+            for mid in (entry.get('modelIds') or ()):
+                mid_str = str(mid or '').strip()
+                if not mid_str:
+                    continue
+                bucket = badges_by_id.setdefault(mid_str, [])
+                if label not in bucket:
+                    bucket.append(label)
+
+    # 顺序与 WorkBuddy 客户端保持一致：Auto -> 速度档（快速/均衡/极致）-> cli agent 模型清单
+    ordered_ids: list[str] = []
+    for preset_id in ('fast-model', 'balanced-model', 'deep-model'):
+        if preset_id in by_id and preset_id not in ordered_ids:
+            ordered_ids.append(preset_id)
+
+    cli_agent = None
+    for agent in (data.get('agents') or ()):
+        if isinstance(agent, dict) and (agent.get('name') == 'cli' or agent.get('id') == 'cli'):
+            cli_agent = agent
+            break
+    if isinstance(cli_agent, dict) and isinstance(cli_agent.get('models'), list):
+        for mid in cli_agent['models']:
+            mid_str = str(mid or '').strip()
+            if mid_str and mid_str.lower() != 'auto' and mid_str not in ordered_ids:
+                ordered_ids.append(mid_str)
+    else:
+        for mid_str in by_id:
+            if mid_str.lower() != 'auto' and mid_str not in ordered_ids:
+                ordered_ids.append(mid_str)
+
+    result: list[dict[str, str]] = [{'id': '', 'name': 'Auto', 'label': '自动（Auto）'}]
+    for mid in ordered_ids:
+        meta = by_id.get(mid, {})
+        name = str(meta.get('displayName') or meta.get('name') or mid).strip() or mid
+        tags = badges_by_id.get(mid, [])
+        label = f"{name}（{' · '.join(tags)}）" if tags else name
+        # 若有同名模型（例如 hy4flash-free 和 hy4flash 都叫 Hy4 flash），无标签时补上 ID 以便区分
+        if not tags and any(existing['label'] == label for existing in result):
+            label = f"{name}（{mid}）"
+        result.append({'id': mid, 'name': name, 'label': label})
+    return result
+
+
+def _read_custom_workbuddy_models(roots: list[Path]) -> list[dict[str, str]]:
+    """读取 WorkBuddy 的 models.json（用户自定义模型）。"""
+    out: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for root in roots:
+        path = root / 'models.json'
+        if not path.is_file():
+            continue
+        try:
+            data = json.loads(path.read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            continue
+        items = data if isinstance(data, list) else (data.get('models') if isinstance(data, dict) else None)
+        if not isinstance(items, list):
+            continue
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            mid = str(item.get('id') or item.get('model') or '').strip()
+            if not mid or mid in seen:
+                continue
+            seen.add(mid)
+            name = str(item.get('displayName') or item.get('name') or mid).strip() or mid
+            out.append({'id': mid, 'name': name, 'label': f'{name}（自定义）'})
+    return out
+
+
+def _read_cached_workbuddy_models(search_roots: list[Path] | None = None) -> list[dict[str, str]]:
+    """从本机 WorkBuddy / 桌宠隔离目录的云端缓存中读取最新的实时模型列表。"""
+    roots = list(search_roots) if search_roots is not None else [workbuddy_home_dir(), Path.home() / '.workbuddy']
+    best_ts = -1.0
+    best_payload: dict[str, Any] | None = None
+
+    for root in roots:
+        ls_dir = root / 'local_storage'
+        if not ls_dir.is_dir():
+            continue
+        for info_file in ls_dir.glob('*.info'):
+            try:
+                if info_file.stat().st_size > 2_000_000:
+                    continue
+                raw = info_file.read_text(encoding='utf-8', errors='ignore')
+            except OSError:
+                continue
+            if '"models"' not in raw:
+                continue
+            try:
+                parsed = json.loads(raw)
+            except ValueError:
+                continue
+            candidates: list[tuple[float, dict[str, Any]]] = []
+            if isinstance(parsed, list):
+                for entry in parsed:
+                    if isinstance(entry, dict) and isinstance(entry.get('data'), dict) and isinstance(entry['data'].get('models'), list):
+                        ts = float(entry.get('ts') or info_file.stat().st_mtime)
+                        candidates.append((ts, entry['data']))
+            elif isinstance(parsed, dict) and isinstance(parsed.get('models'), list):
+                candidates.append((float(parsed.get('ts') or info_file.stat().st_mtime), parsed))
+            for ts, payload in candidates:
+                if ts > best_ts:
+                    best_ts = ts
+                    best_payload = payload
+
+    models = _extract_models_from_cloud_payload(best_payload) if best_payload else [{'id': '', 'name': 'Auto', 'label': '自动（Auto）'}]
+    existing_ids = {m['id'] for m in models}
+    for custom in _read_custom_workbuddy_models(roots):
+        if custom['id'] not in existing_ids:
+            models.append(custom)
+            existing_ids.add(custom['id'])
+    return models
+
+
+def refresh_workbuddy_cloud_config(custom_bin: str = '', timeout: float = 12.0) -> bool:
+    """触发一次轻量 WorkBuddy CLI 启动握手，让云端最新模型配置实时落盘到 local_storage。"""
+    try:
+        base_cmd = resolve_workbuddy_command(custom_bin)
+    except Exception:
+        return False
+    env = _base_isolated_env()
+    try:
+        proc = subprocess.Popen(
+            [*base_cmd, '--serve', '--acp'],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding='utf-8',
+            errors='replace',
+            bufsize=1,
+            env=env,
+            creationflags=_subprocess_creation_flags(),
+        )
+    except OSError:
+        return False
+
+    handle = _ProcessHandle(proc)
+    try:
+        deadline = time.monotonic() + timeout
+        sent = False
+        while time.monotonic() < deadline:
+            assert proc.stdout is not None
+            line = proc.stdout.readline()
+            if not line:
+                break
+            s = line.strip()
+            if s.startswith('{'):
+                # 给 CloudProductManager 短暂时间写盘（通常 <400ms）
+                time.sleep(0.8)
+                return True
+            if ('Press Ctrl+C' in s or 'Endpoint' in s) and not sent:
+                assert proc.stdin is not None
+                proc.stdin.write(json.dumps({
+                    'jsonrpc': '2.0',
+                    'id': 1,
+                    'method': 'initialize',
+                    'params': {'protocolVersion': 1, 'clientCapabilities': {}, 'clientInfo': {'name': 'dsh-pet', 'version': '1.0.0'}},
+                }) + '\n')
+                proc.stdin.flush()
+                sent = True
+        return sent
+    except OSError:
+        return False
+    finally:
+        handle.close()
+
+
+def discover_workbuddy_models(custom_bin: str = '', *, refresh: bool = False) -> list[dict[str, str]]:
+    """实时发现 WorkBuddy 可用模型列表；refresh=True 时先向云端同步最新配置。"""
+    if refresh:
+        refresh_workbuddy_cloud_config(custom_bin=custom_bin)
+    return _read_cached_workbuddy_models()
 
 
 def map_permission_mode(mode: str) -> str:
@@ -146,13 +433,53 @@ def resolve_workbuddy_command(custom_bin: str = '') -> list[str]:
     )
 
 
-def _build_env(config) -> dict[str, str]:
-    """构造子进程环境变量：接入 ~/.workbuddy 配置并在显式提供时透传凭据。"""
+def _isolated_auth_dir(wb_home: Path) -> Path:
+    if sys.platform == 'win32':
+        return wb_home / 'AppData' / 'Local' / 'CodeBuddyExtension' / 'Data' / 'Public' / 'auth'
+    if sys.platform == 'darwin':
+        return wb_home / 'Library' / 'Application Support' / 'CodeBuddyExtension' / 'Data' / 'Public' / 'auth'
+    return wb_home / '.local' / 'share' / 'CodeBuddyExtension' / 'Data' / 'Public' / 'auth'
+
+
+def _clear_isolated_auth_files(wb_home: Path) -> None:
+    """登录前清掉桌宠隔离目录里的旧凭据文件，避免 CLI 走内置 logout→watcher→CanceledError 卡死路径。"""
+    auth_dir = _isolated_auth_dir(wb_home)
+    if not auth_dir.is_dir():
+        return
+    for item in auth_dir.iterdir():
+        if item.is_file():
+            try:
+                item.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def _base_isolated_env() -> dict[str, str]:
+    """构造与本机 WorkBuddy 桌面端完全隔离的子进程环境。
+
+    WorkBuddy CLI 的 `FileAuthenticationStorage` 固定按 `os.homedir()` 解析
+    `CodeBuddyExtension/Data/Public/auth/workbuddy-desktop.info`。若沿用系统
+    `USERPROFILE`/`HOME`，会和运行中的 WorkBuddy 桌面端抢同一个加密文件，导致
+    `AtRestEncryption missing-key` 掉登录以及 `fs.watch` 误发 `CanceledError` 卡死。
+    把子进程的 `USERPROFILE`/`HOME` 指向 `~/.dsh-pet/workbuddy-home`（工作目录 `cwd`
+    仍保持用户真实目录）即可彻底隔离。
+    """
     env = os.environ.copy()
-    wb_dir = Path.home() / '.workbuddy'
-    if wb_dir.is_dir():
-        env.setdefault('WORKBUDDY_CONFIG_DIR', str(wb_dir))
-        env.setdefault('CODEBUDDY_CONFIG_DIR', str(wb_dir))
+    wb_dir = workbuddy_home_dir()
+    wb_str = str(wb_dir)
+    env.setdefault('WORKBUDDY_CONFIG_DIR', wb_str)
+    env.setdefault('CODEBUDDY_CONFIG_DIR', wb_str)
+    if sys.platform == 'win32':
+        env['USERPROFILE'] = wb_str
+        env['HOME'] = wb_str
+    else:
+        env['HOME'] = wb_str
+    return env
+
+
+def _build_env(config) -> dict[str, str]:
+    """构造子进程环境变量：使用桌宠专属 WorkBuddy 目录隔离凭据，并在显式提供时透传自定义 Key。"""
+    env = _base_isolated_env()
 
     api_key = str(getattr(config, 'api_key', '') or '').strip()
     base_url = str(getattr(config, 'base_url', '') or '').strip()
@@ -282,11 +609,9 @@ def authenticate_workbuddy(
     except Exception as exc:
         return False, str(exc)
 
-    env = os.environ.copy()
-    wb_dir = Path.home() / '.workbuddy'
-    if wb_dir.is_dir():
-        env.setdefault('WORKBUDDY_CONFIG_DIR', str(wb_dir))
-        env.setdefault('CODEBUDDY_CONFIG_DIR', str(wb_dir))
+    wb_dir = workbuddy_home_dir()
+    _clear_isolated_auth_files(wb_dir)
+    env = _base_isolated_env()
 
     try:
         proc = subprocess.Popen(
@@ -360,8 +685,8 @@ def authenticate_workbuddy(
         init_deadline = start + min(timeout, 25.0)
         init_sent = False
 
-        # 等待 HTTP+ACP 启动就绪后发送 initialize（若超时 2.5s 未看到横幅也主动发）
-        banner_deadline = start + 2.5
+        # 等待 HTTP+ACP 启动就绪后发送 initialize（若超时 5s 未看到横幅也主动发）
+        banner_deadline = start + 5.0
         while time.monotonic() < banner_deadline:
             line = _next_line(banner_deadline)
             if line is None:
@@ -444,6 +769,7 @@ def authenticate_workbuddy(
                 user_name = ''
                 if isinstance(info, dict):
                     user_name = str(info.get('userNickname') or info.get('userName') or info.get('userId') or '').strip()
+                _save_workbuddy_login_state(user_name=user_name, method_id=method_id or 'internal')
                 suffix = f'（账号：{user_name}）' if user_name else ''
                 return True, f'WorkBuddy 登录成功{suffix}，现在可以直接开始对话！'
 
@@ -492,7 +818,15 @@ def probe_workbuddy(config, timeout: float = 20.0) -> tuple[bool, str]:
 
     workspace = str(getattr(config, 'workbuddy_workspace', '') or getattr(config, 'dsh_workspace', '') or '').strip()
     cwd = workspace if workspace and Path(workspace).is_dir() else str(Path.home())
-    probe_cmd = [*base_cmd, '-p', '--output-format', 'stream-json', '--verbose', '--permission-mode', 'plan']
+    # 连通性探测关闭工具与 MCP 避免启动耗时过长导致慢模型超时
+    probe_cmd = [
+        *base_cmd, '-p',
+        '--output-format', 'stream-json',
+        '--verbose',
+        '--permission-mode', 'plan',
+        '--tools', '',
+        '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}',
+    ]
     wb_model = str(getattr(config, 'workbuddy_model', '') or '').strip()
     if wb_model and wb_model.lower() != 'auto':
         probe_cmd.extend(['--model', wb_model])
@@ -538,10 +872,13 @@ def probe_workbuddy(config, timeout: float = 20.0) -> tuple[bool, str]:
 
     ver_suffix = f'（v{version}）' if version else ''
     if got_success:
+        if read_workbuddy_login_state() is None:
+            _save_workbuddy_login_state()
         return True, f'WorkBuddy 连接成功{ver_suffix}'
     if result_error:
         low = result_error.lower()
         if 'authentication required' in low or 'authentication failed' in low or '/login' in low:
+            _clear_workbuddy_login_state()
             return False, (
                 f'已检测到 WorkBuddy CLI{ver_suffix}，但尚未登录。'
                 '请点击下方「账号登录…」在浏览器中完成授权。'
@@ -717,6 +1054,9 @@ class WorkBuddyProvider:
         if cancel_event.is_set():
             return
         if result_error:
+            low_err = result_error.lower()
+            if 'authentication required' in low_err or 'authentication failed' in low_err or '/login' in low_err:
+                _clear_workbuddy_login_state()
             raise ProviderError(_format_workbuddy_error(result_error))
         if not saw_result and not emitted_text and fallback_assistant_text:
             yield ('delta', fallback_assistant_text)

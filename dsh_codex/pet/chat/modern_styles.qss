@@ -87,13 +87,45 @@ QFrame#message-surface[state="error"] {
     padding: 0; border: 1px solid #f0c8c3; border-radius: 12px; background: #fff3f1;
 }
 QFrame#message-surface[state="error"] QLabel#bubble-body { color: #7f2e29; font-weight: 600; }
+QFrame#message-attachments { background: transparent; border: none; }
+QFrame#message-attachment-chip {
+    min-height: 26px; max-height: 28px;
+    border: 1px solid #d7e0ee; border-radius: 10px;
+    background: #e6edf8;
+}
+QFrame#message-attachment-chip:hover {
+    background: #dbe6f6; border-color: #b8cceb;
+}
+QLabel#message-attachment-icon { background: transparent; border: none; }
+QLabel#message-attachment-name {
+    color: #252a32; font-size: 12px; font-weight: 500; background: transparent;
+}
 QLabel#bubble-avatar, QLabel#bubble-meta { background: transparent; border: none; }
 QLabel#bubble-body { color: #252a32; font-size: 13px; line-height: 1.55; }
 QLabel#bubble-status { color: #a56c1c; font-size: 10px; }
 QFrame#error-actions { background: transparent; border: none; }
-QFrame#message-tools { background: transparent; border: none; }
-QFrame#message-tools QToolButton { width: 25px; height: 25px; border: none; border-radius: 6px; background: transparent; color: #252a32; }
-QFrame#message-tools QToolButton:hover { background: #f0f2f5; }
+QFrame#message-tools { background: transparent; border: none; min-height: 24px; }
+QLabel#message-time { color: #969da8; font-size: 11px; background: transparent; padding-right: 4px; }
+QFrame#message-tools QToolButton { width: 24px; height: 24px; border: none; border-radius: 7px; background: transparent; color: #7a8290; }
+QFrame#message-tools QToolButton:hover { background: #eff1f5; color: #252a32; }
+QFrame#message-tools QToolButton[copied="true"] { background: #eff1f5; color: #4b5563; }
+QFrame#message-edit-box { background: transparent; border: none; }
+QPlainTextEdit#message-edit-input {
+    min-height: 44px; max-height: 120px; padding: 6px 8px;
+    border: 1px solid #cdd7ea; border-radius: 9px;
+    background: #ffffff; color: #252a32; font-size: 13px;
+}
+QPlainTextEdit#message-edit-input:focus { border-color: @ACCENT@; }
+QPushButton#message-edit-cancel {
+    min-height: 26px; padding: 0 10px; border: 1px solid #d9dee7; border-radius: 8px;
+    background: #ffffff; color: #4c5563; font-size: 12px;
+}
+QPushButton#message-edit-cancel:hover { background: #f3f5f8; }
+QPushButton#message-edit-save {
+    min-height: 26px; padding: 0 12px; border: none; border-radius: 8px;
+    background: @ACCENT@; color: #ffffff; font-size: 12px; font-weight: 600;
+}
+QPushButton#message-edit-save:hover { background: #286fda; }
 QPushButton#retry-button {
     min-height: 25px; padding: 0 10px; border: 1px solid #e2b9b4; border-radius: 7px;
     background: #ffffff; color: #8b342e; font-size: 10px; font-weight: 600;
