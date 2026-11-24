@@ -76,16 +76,16 @@ class OverlayWindow(QWidget):
         super().__init__(parent)
         # macOS 关窗口系统阴影（issue #229：外圈黑边，普通模式与直播捕获模式都要关）：
         # 标志只能在 flags 构造处给（见 platform_mac._mac_no_window_shadow_flag）。
-        self.setWindowFlags(Qt.WindowType.FramelessWindowHint
-                            | Qt.WindowType.Tool
-                            | Qt.WindowType.WindowStaysOnTopHint
-                            # The overlay is a visual/input surface, never the
-                            # keyboard owner.  Without these two hints, a
-                            # show()/native-window rebuild can activate the
-                            # accessory app on macOS while another app is in
-                            # the middle of IME composition.
-                            | Qt.WindowType.WindowDoesNotAcceptFocus
-                            | _mac_no_window_shadow_flag())
+        flags = (Qt.WindowType.FramelessWindowHint
+                 | Qt.WindowType.Tool
+                 | Qt.WindowType.WindowStaysOnTopHint
+                 | _mac_no_window_shadow_flag())
+        # macOS / Windows 需防抢前台焦点（macOS 防止打断 IME 组合；Windows 另补
+        # WS_EX_NOACTIVATE）。Linux XWayland / WSLg 上 WM_HINTS.input=False 会导致
+        # 合成器/RAIL 拒绝正常点击与拖拽焦点，对齐 legacy PetWindow 不加该标志。
+        if not sys.platform.startswith("linux"):
+            flags |= Qt.WindowType.WindowDoesNotAcceptFocus
+        self.setWindowFlags(flags)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground)
         # macOS：显示本窗不许抢走前台焦点（issue #314：窗口操作伴随 App 激活，
@@ -137,6 +137,7 @@ class OverlayWindow(QWidget):
         # = 拖拽中（穿透轮询据此降频并强制不穿透）。
         self.mouse_through = False
         self._press_global: QPoint | None = None
+        self._last_pointer_local: QPointF | None = None
         self._drag_committed = False  # 过 DRAG_THRESHOLD 才升级真拖拽（点击候选期 False）
         # 拖拽闸门（config 写入口，壳层经 _apply_window_capabilities 注入）：
         # 锁定位（lock_position）/ 必须按住 SHIFT 才能拖（shift_drag）。命中按下
@@ -930,6 +931,7 @@ class OverlayWindow(QWidget):
             return
         self._press_click_only = False
         self._press_global = event.globalPosition().toPoint()
+        self._last_pointer_local = QPointF(event.position())
         self._drag_committed = False
         if self._input_controller is not None:
             self._input_controller.set_drag_active(True)
@@ -1011,6 +1013,7 @@ class OverlayWindow(QWidget):
             return
         self._note_kinetic()  # M-1：拖拽移动保持 T0
         # 先判升级再喂移动：on_move 在 begin_drag 之前是 no-op（点击候选不挪窝）
+        self._last_pointer_local = QPointF(event.position())
         global_pos = event.globalPosition().toPoint()
         self._commit_drag_if_threshold_crossed(global_pos)
         # 多窗（混合缩放）：拖到另一块屏就把这只交给那块屏的窗，再照常喂移动
@@ -1146,7 +1149,14 @@ class OverlayWindow(QWidget):
         self._finish_grab(self._cursor_grab_pos())
 
     def _cursor_grab_pos(self) -> QPointF:
-        """看门狗收尾用的当前位置（合成窗局部坐标）。"""
+        """看门狗收尾用的当前位置（合成窗局部坐标）。
+
+        XWayland / WSLg 上 QCursor.pos() 在无聚焦时会冻结在屏幕原点 (1920, 0)，
+        直接 mapFromGlobal 会把桌宠瞬移到屏幕左上角；优先使用最近一次真实指针事件坐标。
+        """
+        last = getattr(self, "_last_pointer_local", None)
+        if last is not None:
+            return QPointF(last)
         return QPointF(self.mapFromGlobal(QCursor.pos()))
 
     def _grab_cursor_pos(self, event) -> QPointF:
