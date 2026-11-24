@@ -52,6 +52,7 @@ from .utils import _safe_emit
 
 class _AiSettingsPage(QWidget):
     test_done = Signal(bool, str)
+    workbuddy_login_done = Signal(bool, str)
 
     def __init__(self, config, parent=None):
         super().__init__(parent)
@@ -69,10 +70,13 @@ class _AiSettingsPage(QWidget):
         self.settings = config.chat_settings()
         provider = self.settings.active_config
         self._test_thread = None
+        self._wb_login_thread = None
+        self._wb_login_cancel: threading.Event | None = None
         self._provider_drafts: dict[str, dict] = {}
         self._deleted_provider_ids: set[str] = set()
         self._loading_provider = False
         self.test_done.connect(self._on_test_done)
+        self.workbuddy_login_done.connect(self._on_workbuddy_login_done)
 
         self.provider_combo = ModernSelect(self, width=230)
         self.add_provider_btn = QPushButton("添加新 API", self)
@@ -116,9 +120,9 @@ class _AiSettingsPage(QWidget):
         self.workbuddy_model.setPlaceholderText("留空自动（auto）；可选 glm-5.1 / kimi-k2.5 / minimax-m2.7")
         self.workbuddy_bin = _line_edit(provider.workbuddy_bin)
         self.workbuddy_bin.setPlaceholderText("可选：留空自动探测本机 WorkBuddy / CodeBuddy CLI")
-        self.workbuddy_login_btn = QPushButton("CLI 登录…", self)
+        self.workbuddy_login_btn = QPushButton("账号登录…", self)
         self.workbuddy_login_btn.setProperty("variant", "ghost")
-        self.workbuddy_login_btn.setToolTip("打开终端启动 WorkBuddy CLI，输入 /login 完成一次性账号登录")
+        self.workbuddy_login_btn.setToolTip("通过浏览器 OAuth 登录 WorkBuddy 账号（支持微信 / Google / GitHub / iOA）")
         self.workbuddy_login_btn.clicked.connect(self._open_workbuddy_login)
         self._syncing_permission = False
         self.dsh_permission.currentIndexChanged.connect(self._sync_permission_from_dsh)
@@ -350,7 +354,7 @@ class _AiSettingsPage(QWidget):
             SettingRow("workbuddy_permission", "权限档位", "对应 WorkBuddy 的 plan / acceptEdits / bypassPermissions，聊天窗口左下角也能随时切换。", self.workbuddy_permission),
             SettingRow("workbuddy_model", "WorkBuddy 模型", "留空由 WorkBuddy 自动选择（auto）；可填 glm-5.1、kimi-k2.5、minimax-m2.7、deepseek-v3-2-volc 等。", self.workbuddy_model),
             SettingRow("workbuddy_bin", "WorkBuddy CLI 路径", "可选：自动探测本机 WorkBuddy 客户端内置 CLI 或 PATH 中的 codebuddy / workbuddy。", self.workbuddy_bin),
-            SettingRow("workbuddy_login", "账号登录", "首次使用 WorkBuddy CLI 需先登录一次：点击打开终端并输入 /login 完成授权。", self.workbuddy_login_btn),
+            SettingRow("workbuddy_login", "账号登录", "首次使用 WorkBuddy 需先授权登录一次：点击后会拉起浏览器完成登录（推荐微信登录）。", self.workbuddy_login_btn),
         ]
         root.addWidget(SettingsSection("WorkBuddy 设置", self._workbuddy_rows, self))
         self.backend.currentIndexChanged.connect(self._update_backend_visibility)
@@ -581,13 +585,51 @@ class _AiSettingsPage(QWidget):
             self._syncing_permission = False
 
     def _open_workbuddy_login(self) -> None:
-        try:
-            from .workbuddy_provider import launch_workbuddy_login_terminal
-            launch_workbuddy_login_terminal(self.workbuddy_bin.text().strip())
-            self.test_result.setText("已打开终端，请在终端里输入 /login 完成 WorkBuddy 账号授权，然后点击「测试连接」。")
-            self.test_result.setStyleSheet("")
-        except Exception as exc:
-            QMessageBox.warning(self, "无法打开 WorkBuddy 登录终端", str(exc))
+        if self._wb_login_thread is not None and self._wb_login_thread.is_alive():
+            if self._wb_login_cancel is not None:
+                self._wb_login_cancel.set()
+            return
+        from PySide6.QtWidgets import QMenu
+        from .workbuddy_provider import WORKBUDDY_AUTH_METHODS
+
+        menu = QMenu(self)
+        menu.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
+        for method_id, label in WORKBUDDY_AUTH_METHODS:
+            action = menu.addAction(label)
+            action.triggered.connect(lambda _c=False, mid=method_id: self._start_workbuddy_login(mid))
+        menu.popup(self.workbuddy_login_btn.mapToGlobal(self.workbuddy_login_btn.rect().bottomLeft()))
+
+    def _start_workbuddy_login(self, method_id: str) -> None:
+        if self._wb_login_thread is not None and self._wb_login_thread.is_alive():
+            return
+        cancel = threading.Event()
+        self._wb_login_cancel = cancel
+        self.destroyed.connect(cancel.set)
+        self.workbuddy_login_btn.setText("取消登录")
+        self.workbuddy_login_btn.setToolTip("点击可取消本次浏览器登录等待")
+        self.test_result.setText("正在拉起浏览器进行 WorkBuddy 登录，请在浏览器中完成授权…")
+        self.test_result.setStyleSheet("")
+        custom_bin = self.workbuddy_bin.text().strip()
+        self._wb_login_thread = threading.Thread(
+            target=self._run_workbuddy_login_worker,
+            args=(custom_bin, method_id, cancel),
+            daemon=True,
+            name="pet-workbuddy-oauth-login",
+        )
+        self._wb_login_thread.start()
+
+    def _run_workbuddy_login_worker(self, custom_bin: str, method_id: str, cancel: threading.Event) -> None:
+        from .workbuddy_provider import authenticate_workbuddy
+        ok, msg = authenticate_workbuddy(custom_bin=custom_bin, method_id=method_id, timeout=180.0, cancel_event=cancel)
+        _safe_emit(self, "workbuddy_login_done", ok, msg)
+
+    def _on_workbuddy_login_done(self, ok: bool, message: str) -> None:
+        self.workbuddy_login_btn.setText("账号登录…")
+        self.workbuddy_login_btn.setToolTip("通过浏览器 OAuth 登录 WorkBuddy 账号（支持微信 / Google / GitHub / iOA）")
+        self.test_result.setText(message)
+        self.test_result.setStyleSheet("color: #16843b;" if ok else "color: #c9362b;")
+        self._wb_login_thread = None
+        self._wb_login_cancel = None
 
     @staticmethod
     def _set_rows_group_visible(rows: list, visible: bool) -> None:

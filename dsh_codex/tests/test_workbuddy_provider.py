@@ -13,6 +13,7 @@ from pet.chat.providers import ProviderError, StreamEvent
 from pet.chat.workbuddy_provider import (
     WorkBuddyProvider,
     _build_env,
+    authenticate_workbuddy,
     map_permission_mode,
     resolve_node_executable,
     resolve_workbuddy_command,
@@ -218,7 +219,83 @@ def test_workbuddy_stream_auth_error_raises_friendly_message(monkeypatch, tmp_pa
     with pytest.raises(ProviderError) as exc_info:
         list(provider.stream([{'role': 'user', 'content': 'hi'}], cfg, threading.Event()))
     assert '尚未登录' in str(exc_info.value)
-    assert '/login' in str(exc_info.value)
+    assert '账号登录' in str(exc_info.value)
+
+
+def test_authenticate_workbuddy_acp_handshake(monkeypatch):
+    captured_cmd: list[str] = []
+    sent_requests: list[dict] = []
+
+    class _FakeAcpProc:
+        def __init__(self):
+            self._lines = [
+                '  CodeBuddy Code HTTP Server\n',
+                '  Press Ctrl+C to stop the server\n',
+            ]
+            self._cond = threading.Condition()
+            self._closed = False
+            self.stderr = io.StringIO('')
+            self.stdin = self
+            self.stdout = self
+            self._polled = None
+
+        def write(self, data: str):
+            req = json.loads(data.strip())
+            sent_requests.append(req)
+            with self._cond:
+                if req['method'] == 'initialize':
+                    self._lines.append(json.dumps({'jsonrpc': '2.0', 'id': req['id'], 'result': {'protocolVersion': 1}}) + '\n')
+                elif req['method'] == 'authenticate':
+                    self._lines.append(json.dumps({
+                        'jsonrpc': '2.0',
+                        'id': req['id'],
+                        'result': {'_meta': {'codebuddy.ai/userinfo': {'userNickname': '测试用户'}}},
+                    }) + '\n')
+                self._cond.notify_all()
+            return len(data)
+
+        def flush(self):
+            pass
+
+        def __iter__(self):
+            return self
+
+        def __next__(self):
+            with self._cond:
+                while not self._lines and not self._closed:
+                    self._cond.wait(timeout=0.5)
+                if self._lines:
+                    return self._lines.pop(0)
+                raise StopIteration
+
+        def poll(self):
+            return self._polled
+
+        def terminate(self):
+            with self._cond:
+                self._closed = True
+                self._polled = 0
+                self._cond.notify_all()
+
+        def wait(self, timeout=None):
+            return 0
+
+        def kill(self):
+            self.terminate()
+
+    def fake_popen(cmd, **kwargs):
+        captured_cmd.extend(cmd)
+        return _FakeAcpProc()
+
+    monkeypatch.setattr('pet.chat.workbuddy_provider.resolve_workbuddy_command', lambda *_: ['node', 'wb.mjs'])
+    monkeypatch.setattr('pet.chat.workbuddy_provider.subprocess.Popen', fake_popen)
+
+    ok, msg = authenticate_workbuddy(method_id='internal', timeout=5.0)
+    assert ok is True
+    assert '测试用户' in msg
+    assert captured_cmd == ['node', 'wb.mjs', '--serve', '--acp']
+    assert [r['method'] for r in sent_requests] == ['initialize', 'authenticate']
+    assert sent_requests[1]['params'] == {'methodId': 'internal'}
 
 
 def test_workbuddy_stream_saves_images_and_adds_dir(monkeypatch, tmp_path):
