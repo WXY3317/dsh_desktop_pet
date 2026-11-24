@@ -477,14 +477,15 @@ class X11ShapeInputController:
         except Exception:
             pass
 
-    def refresh(self, *, force: bool = False) -> None:
+    def refresh(self, *, force: bool = False, check_stale: bool = True) -> None:
         try:
             win = self._window
             if not getattr(win, "_alive", lambda: True)():
                 return
-            check = getattr(win, "_check_stale_press", None)
-            if callable(check):
-                check()
+            if check_stale:
+                check = getattr(win, "_check_stale_press", None)
+                if callable(check):
+                    check()
             self._clear_qt_transparent_flags()
             handle = win.windowHandle()
             win_id = QtPerPixelInputController._handle_win_id(win, handle)
@@ -528,8 +529,8 @@ class X11ShapeInputController:
             logging.debug("显示后对账 X11 ShapeInput 失败", exc_info=True)
 
     def set_drag_active(self, active: bool) -> None:
-        # 按下立刻放开整窗输入，松手立刻收紧回桌宠身体矩形
-        self.refresh(force=True)
+        # 按下立刻放开整窗输入（此时跳过 stale 检查避免与按下竞态），松手立刻收紧回桌宠身体矩形
+        self.refresh(force=True, check_stale=not active)
 
     def stop(self) -> None:
         self._timer.stop()
