@@ -55,6 +55,7 @@ from __future__ import annotations
 
 import ctypes
 import logging
+import os
 import sys
 from typing import TYPE_CHECKING
 
@@ -326,9 +327,14 @@ class QtPerPixelInputController:
 # sprite 的身体矩形并集；其余桌面区域由 X11/XWayland 原生穿透给下层应用，
 # 不依赖全局光标轮询；拖拽/瞄准期间临时放开为整窗，保证快速拖拽不脱手。
 
+_X11_SHAPE_BOUNDING = 0
 _X11_SHAPE_SET = 0
 _X11_SHAPE_INPUT = 2
 _X11_UNSORTED = 0
+
+
+def _is_wslg() -> bool:
+    return bool(os.environ.get("WSL_INTEROP") or os.environ.get("WSL_DISTRO_NAME"))
 
 
 class _XRectangle(ctypes.Structure):
@@ -358,6 +364,26 @@ def _load_x11_shape_api():
         libx11.XOpenDisplay.restype = ctypes.c_void_p
         libx11.XCloseDisplay.argtypes = [ctypes.c_void_p]
         libx11.XFlush.argtypes = [ctypes.c_void_p]
+        libx11.XFree.argtypes = [ctypes.c_void_p]
+        libx11.XQueryTree.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_ulong,
+            ctypes.POINTER(ctypes.c_ulong),
+            ctypes.POINTER(ctypes.c_ulong),
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.POINTER(ctypes.c_uint),
+        ]
+        libx11.XGetGeometry.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_ulong,
+            ctypes.POINTER(ctypes.c_ulong),
+            ctypes.POINTER(ctypes.c_int),
+            ctypes.POINTER(ctypes.c_int),
+            ctypes.POINTER(ctypes.c_uint),
+            ctypes.POINTER(ctypes.c_uint),
+            ctypes.POINTER(ctypes.c_uint),
+            ctypes.POINTER(ctypes.c_uint),
+        ]
         libxext.XShapeCombineRectangles.argtypes = [
             ctypes.c_void_p,
             ctypes.c_ulong,
@@ -389,7 +415,7 @@ def _x11_shape_input_available() -> bool:
 
 
 class X11ShapeInputController:
-    """Linux X11 / XWayland 专用输入形状控制器：用 XShape ShapeInput 代替光标轮询。"""
+    """Linux X11 / XWayland 专用输入形状控制器：用 XShape 同步裁剪客户窗与 WM 装饰父窗。"""
 
     POLL_INTERVAL_MS = 33
     RECONCILE_DELAY_MS = 120
@@ -425,26 +451,100 @@ class X11ShapeInputController:
             pass
         self._display = None
 
-    def _compute_input_rects(self) -> tuple[tuple[int, int, int, int], ...]:
+    @staticmethod
+    def _wm_parent_frame(libx11, dpy, win_id: int) -> tuple[int, int, int]:
+        """若窗口被 WM（如 WSLg Weston XWM）套了父框，返回 (parent_id, offset_x, offset_y)。"""
+        root = ctypes.c_ulong(0)
+        parent = ctypes.c_ulong(0)
+        children = ctypes.c_void_p(0)
+        nchildren = ctypes.c_uint(0)
+        if not libx11.XQueryTree(
+            dpy, win_id, ctypes.byref(root), ctypes.byref(parent),
+            ctypes.byref(children), ctypes.byref(nchildren),
+        ):
+            return 0, 0, 0
+        if children.value:
+            libx11.XFree(children)
+        if not parent.value or parent.value == root.value:
+            return 0, 0, 0
+        rx = ctypes.c_int(0)
+        ry = ctypes.c_int(0)
+        rw = ctypes.c_uint(0)
+        rh = ctypes.c_uint(0)
+        rbw = ctypes.c_uint(0)
+        rdepth = ctypes.c_uint(0)
+        groot = ctypes.c_ulong(0)
+        if libx11.XGetGeometry(
+            dpy, win_id, ctypes.byref(groot),
+            ctypes.byref(rx), ctypes.byref(ry),
+            ctypes.byref(rw), ctypes.byref(rh),
+            ctypes.byref(rbw), ctypes.byref(rdepth),
+        ):
+            return int(parent.value), int(rx.value), int(ry.value)
+        return int(parent.value), 0, 0
+
+    @staticmethod
+    def _apply_shape_rects(libxext, dpy, target_win: int, shape_kind: int,
+                           rects: tuple[tuple[int, int, int, int], ...],
+                           ox: int = 0, oy: int = 0) -> None:
+        if rects:
+            arr = (_XRectangle * len(rects))(
+                *(_XRectangle(x + ox, y + oy, w, h) for x, y, w, h in rects)
+            )
+            libxext.XShapeCombineRectangles(
+                dpy, target_win, shape_kind, 0, 0, arr, len(rects),
+                _X11_SHAPE_SET, _X11_UNSORTED,
+            )
+        else:
+            libxext.XShapeCombineRectangles(
+                dpy, target_win, shape_kind, 0, 0, None, 0,
+                _X11_SHAPE_SET, _X11_UNSORTED,
+            )
+
+    def _compute_rects(self) -> tuple[
+        tuple[tuple[int, int, int, int], ...],
+        tuple[tuple[int, int, int, int], ...],
+    ]:
+        """返回 (input_rects, bounding_rects)，均为物理像素窗口局部坐标。"""
         win = self._window
-        if not bool(win.isVisible()) or bool(getattr(win, "mouse_through", False)):
-            return ()
+        if not bool(win.isVisible()):
+            return (), ()
         dpr = max(1.0, float(getattr(win, "devicePixelRatioF", lambda: 1.0)() or 1.0))
         lw = max(1, int(win.width()))
         lh = max(1, int(win.height()))
         pw = max(1, int(round(lw * dpr)))
         ph = max(1, int(round(lh * dpr)))
 
-        press_active = getattr(win, "_press_global", None) is not None
-        aiming = bool(getattr(getattr(win, "slingshot", None), "aiming", False))
-        if press_active or aiming:
-            return ((0, 0, pw, ph),)
-
         bounds = QRect(0, 0, lw, lh)
         pad = self._HIT_PAD_PX
-        rects: list[tuple[int, int, int, int]] = []
+        mouse_through = bool(getattr(win, "mouse_through", False))
+        press_active = getattr(win, "_press_global", None) is not None
+        aiming = bool(getattr(getattr(win, "slingshot", None), "aiming", False))
+
+        if press_active or aiming:
+            full = ((0, 0, pw, ph),)
+            return (() if mouse_through else full), full
+
+        input_rects: list[tuple[int, int, int, int]] = []
+        bound_rects: list[tuple[int, int, int, int]] = []
         for sprite in getattr(win, "sprites", ()):
             if not getattr(sprite, "visible", True):
+                continue
+            # 视觉外框用 paint_bounds()（不裁动画道具/光晕）
+            pb = (
+                QRect(sprite.paint_bounds())
+                if callable(getattr(sprite, "paint_bounds", None))
+                else QRect(sprite.rect())
+            ).adjusted(-pad, -pad, pad, pad).intersected(bounds)
+            if not pb.isEmpty() and pb.width() > 0 and pb.height() > 0:
+                bx = max(0, int(round(pb.x() * dpr)))
+                by = max(0, int(round(pb.y() * dpr)))
+                bw = max(1, min(pw - bx, int(round(pb.width() * dpr))))
+                bh = max(1, min(ph - by, int(round(pb.height() * dpr))))
+                if bw > 0 and bh > 0:
+                    bound_rects.append((bx, by, bw, bh))
+
+            if mouse_through:
                 continue
             rotated = bool(getattr(sprite, "probe_active", False)) or (
                 abs(float(getattr(sprite, "throw_rotation", 0.0) or 0.0)) >= 1e-6
@@ -463,8 +563,12 @@ class X11ShapeInputController:
             w = max(1, min(pw - x, int(round(r.width() * dpr))))
             h = max(1, min(ph - y, int(round(r.height() * dpr))))
             if w > 0 and h > 0:
-                rects.append((x, y, w, h))
-        return tuple(rects)
+                input_rects.append((x, y, w, h))
+
+        return tuple(input_rects), tuple(bound_rects)
+
+    def _compute_input_rects(self) -> tuple[tuple[int, int, int, int], ...]:
+        return self._compute_rects()[0]
 
     def _clear_qt_transparent_flags(self) -> None:
         win = self._window
@@ -489,24 +593,28 @@ class X11ShapeInputController:
             self._clear_qt_transparent_flags()
             handle = win.windowHandle()
             win_id = QtPerPixelInputController._handle_win_id(win, handle)
-            rects = self._compute_input_rects()
-            key = (win_id, rects)
-            if not force and key == self._applied_key:
-                return
             libx11, libxext, dpy = self._ensure_display()
             if dpy is None:
                 return
-            if rects:
-                arr = (_XRectangle * len(rects))(*(_XRectangle(x, y, w, h) for x, y, w, h in rects))
-                libxext.XShapeCombineRectangles(
-                    dpy, win_id, _X11_SHAPE_INPUT, 0, 0, arr, len(rects),
-                    _X11_SHAPE_SET, _X11_UNSORTED,
+            parent_id, ox, oy = self._wm_parent_frame(libx11, dpy, win_id)
+            input_rects, bound_rects = self._compute_rects()
+            key = (win_id, parent_id, ox, oy, input_rects, bound_rects)
+            if not force and key == self._applied_key:
+                return
+            # 1) 裁剪 Qt 客户窗的输入形状（WSLg 下同时收紧视觉 Bounding 到 sprite 矩形，
+            #    让 Weston RDP RAIL 只为桌宠区域生成 Windows RAIL HRGN，其余桌面彻底穿透）
+            self._apply_shape_rects(libxext, dpy, win_id, _X11_SHAPE_INPUT, input_rects)
+            if _is_wslg():
+                self._apply_shape_rects(libxext, dpy, win_id, _X11_SHAPE_BOUNDING, bound_rects)
+            # 2) 若 WM 套了父框（如 WSLg Weston XWM 的 +32,+32 装饰框），同步裁剪父框
+            if parent_id:
+                self._apply_shape_rects(
+                    libxext, dpy, parent_id, _X11_SHAPE_INPUT, input_rects, ox, oy,
                 )
-            else:
-                libxext.XShapeCombineRectangles(
-                    dpy, win_id, _X11_SHAPE_INPUT, 0, 0, None, 0,
-                    _X11_SHAPE_SET, _X11_UNSORTED,
-                )
+                if _is_wslg():
+                    self._apply_shape_rects(
+                        libxext, dpy, parent_id, _X11_SHAPE_BOUNDING, bound_rects, ox, oy,
+                    )
             libx11.XFlush(dpy)
             self._applied_key = key
         except (AttributeError, OSError, RuntimeError):

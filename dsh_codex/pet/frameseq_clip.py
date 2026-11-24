@@ -112,6 +112,9 @@ def _shutdown_shared_prefetch() -> None:
                 'frameseq 预取线程退出超时（%s），按既有纪律不硬杀', thread.objectName())
 
 
+_ABOUT_TO_QUIT_WIRED: set[int] = set()
+
+
 def _shared_prefetch_thread() -> QThread:
     """懒建进程级预取线程（clip 只挂 worker，不拥有线程）。"""
     live = [th for th in _shared_threads if th is not None and th.isRunning()]
@@ -123,10 +126,10 @@ def _shared_prefetch_thread() -> QThread:
         thread.start()
         _shared_threads.append(thread)
         app = QCoreApplication.instance()
-        if app is not None:
-            # 生产路径：exec() 退出时 aboutToQuit 收口
-            app.aboutToQuit.connect(
-                _shutdown_shared_prefetch, Qt.ConnectionType.UniqueConnection)
+        if app is not None and id(app) not in _ABOUT_TO_QUIT_WIRED:
+            _ABOUT_TO_QUIT_WIRED.add(id(app))
+            # 生产路径：exec() 退出时 aboutToQuit 收口（普通 Python 函数不传 UniqueConnection，避免 Qt 警告）
+            app.aboutToQuit.connect(_shutdown_shared_prefetch)
         # 兜底：无 exec() 的上下文（pytest/脚本——QApplication 析构不发
         # aboutToQuit），atexit 在模块拆除前收口（幂等，注册一次即安）
         atexit.register(_shutdown_shared_prefetch)

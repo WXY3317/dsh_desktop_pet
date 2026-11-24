@@ -676,15 +676,17 @@ def start_follow(config, *, on_costume=None, on_speech=None) -> CrossPetFollow |
     import inspect
 
     app = QApplication.instance()
+    reusing = _follow is not None
     if _follow is None:
         _follow = CrossPetFollow(config, parent=app)
     else:
         _follow.config = config
     if on_costume is not None:
-        try:
-            _follow.costume_changed.disconnect()
-        except (TypeError, RuntimeError):
-            pass
+        if reusing:
+            try:
+                _follow.costume_changed.disconnect()
+            except (TypeError, RuntimeError):
+                pass
 
         def _costume_wrap(character, pose, image, meta=None, _cb=on_costume):
             try:
@@ -698,10 +700,11 @@ def start_follow(config, *, on_costume=None, on_speech=None) -> CrossPetFollow |
 
         _follow.costume_changed.connect(_costume_wrap)
     if on_speech is not None:
-        try:
-            _follow.speech_changed.disconnect(on_speech)
-        except (TypeError, RuntimeError):
-            pass
+        if reusing:
+            try:
+                _follow.speech_changed.disconnect(on_speech)
+            except (TypeError, RuntimeError):
+                pass
         _follow.speech_changed.connect(on_speech)
     _follow.start()
     return _follow
