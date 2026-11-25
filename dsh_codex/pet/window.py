@@ -94,7 +94,6 @@ from .click_sound import (
     choose_sound, play_sound, resolve_click_sound_candidates, resolve_click_sound_pair,
     play_press_sound, play_release_sound,
 )
-from .proactive import effective_proactive_config
 from .window_optional_services import WindowFeatureGateMixin
 
 from . import platform_win
@@ -360,7 +359,7 @@ class PetWindow(QWidget, WindowFeatureGateMixin):
     _draw_delta = QPoint(0, 0)
 
     def __init__(self, lib: MovieLibrary, config: Config,
-                 broker_facade=None, *, clock=None, agent_link_manager=None, proactive_watcher=None) -> None:
+                 broker_facade=None, *, clock=None, agent_link_manager=None) -> None:
         super().__init__()
         self.lib = lib
         self.cfg = config
@@ -391,7 +390,6 @@ class PetWindow(QWidget, WindowFeatureGateMixin):
         self.on_open_quick_chat = None
         self.on_open_chat_settings = None
         self.on_show_balance = None
-        self.on_show_weather = None
         self.on_look_synced = None
         self.on_look_screen = None
         self.on_open_modern_settings = None
@@ -526,7 +524,6 @@ class PetWindow(QWidget, WindowFeatureGateMixin):
         # 打开后进入运行期）。
         # 批5.2a：单进程多窗 flag 开时，AppShell 在构造期注入进程级共享实例
         # ——共享语义必须构造期注入，不能等懒创建（懒创建会各窗自建、断共享）。
-        self.proactive_watcher = proactive_watcher
         self.agent_link_manager = agent_link_manager
 
         # ---- 全屏应用自动隐藏（Windows）----
@@ -1255,8 +1252,6 @@ class PetWindow(QWidget, WindowFeatureGateMixin):
         # 只有手动隐藏（托盘/右键，_auto_hidden 为 False）才停它。
         if not self._auto_hidden:
             self._stop_fs_watch()
-        if hasattr(self, 'proactive_watcher') and self.proactive_watcher is not None:
-            self.proactive_watcher.pause()
         if hasattr(self, 'agent_link_manager') and self.agent_link_manager is not None:
             self.pause_agent_link_for_hide()
         if hasattr(self, 'lib') and self.lib is not None and hasattr(self.lib, 'pause_warm'):
@@ -1288,8 +1283,6 @@ class PetWindow(QWidget, WindowFeatureGateMixin):
         self._schedule_self_talk()
         if self._music_sing_enabled:
             self._start_music_sing_polling()
-        if hasattr(self, 'proactive_watcher') and self.proactive_watcher is not None:
-            self.proactive_watcher.resume()
         if hasattr(self, 'agent_link_manager') and self.agent_link_manager is not None:
             self.agent_link_manager.resume()
         if hasattr(self, 'lib') and self.lib is not None and hasattr(self.lib, 'resume_warm'):
@@ -4064,49 +4057,6 @@ class PetWindow(QWidget, WindowFeatureGateMixin):
             pet_scale=self.scale,
         )
 
-
-    def _toggle_proactive_enabled(self, on: bool) -> None:
-        """右键菜单切换主动识屏总开关。"""
-        pro_data = dict(self.cfg.get('proactive_screen', {}))
-        pro_data['enabled'] = bool(on)
-        self.cfg.set('proactive_screen', pro_data)
-        self.cfg.save()
-        # Phase 1：开启时懒创建观察器；关闭时仅同步已存在实例。
-        # 模块停用时懒创建口返回 None（构造前挡），这里不再碰 apply_config。
-        if on:
-            watcher = self._ensure_proactive_watcher()
-            if watcher is not None:
-                watcher.apply_config()
-        elif self.proactive_watcher is not None:
-            self.proactive_watcher.apply_config()
-        if on:
-            eff = effective_proactive_config(self.cfg.get('proactive_screen', {}))
-            if eff['whitelist']:
-                self.show_bubble("主动识屏已开启～我会偶尔看看你正在用的软件", duration_ms=4000)
-            else:
-                self.show_bubble(
-                    "主动识屏已开启～但白名单还是空的，在 右键→主动识屏→打开设置 里添加要观察的应用后我才会开始工作",
-                    duration_ms=6000,
-                )
-
-    def toggle_proactive_enabled(self, on: bool) -> None:
-        """公开转发：切换主动识屏总开关（等价 _toggle_proactive_enabled）。"""
-        self._toggle_proactive_enabled(on)
-
-    def _set_proactive_option(self, key: str, value: Any) -> None:
-        """右键菜单修改主动识屏子项选项。"""
-        pro_data = dict(self.cfg.get('proactive_screen', {}))
-        pro_data[key] = value
-        self.cfg.set('proactive_screen', pro_data)
-        self.cfg.save()
-        if self._proactive_wanted():
-            self._ensure_proactive_watcher().apply_config()
-        elif self.proactive_watcher is not None:
-            self.proactive_watcher.apply_config()
-
-    def set_proactive_option(self, key: str, value: Any) -> None:
-        """公开转发：修改主动识屏子项选项（等价 _set_proactive_option）。"""
-        self._set_proactive_option(key, value)
 
     def _toggle_agent_link(self, agent_key: str, on: bool, action=None) -> None:
         """右键菜单切换 Agent 状态联动子项。

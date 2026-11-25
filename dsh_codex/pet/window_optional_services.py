@@ -23,7 +23,6 @@ class WindowFeatureGateMixin:
     """供 PetWindow 混入的可选服务/效果懒装配能力。"""
 
     cfg: Any
-    proactive_watcher: Any = None
     agent_link_manager: Any = None
     _file_eater: Any = None
     _file_interpret: Any = None
@@ -57,14 +56,6 @@ class WindowFeatureGateMixin:
     _music_lyric: Any = None
 
     # ------------------------------------------------------------ 判定
-    def _proactive_wanted(self) -> bool:
-        """行为开关 ∧ 模块激活：主动识屏停用后，即使 ``proactive_screen.enabled``
-        还开着也不建对象、不起 8s 心跳与两条 worker 线程。"""
-        if not feature_activation.is_active("proactive"):
-            return False
-        raw = self.cfg.get("proactive_screen", {})
-        return bool((raw or {}).get("enabled", False))
-
     def _agent_link_wanted(self) -> bool:
         if not feature_activation.is_active("agent_link"):
             # 模块未激活：legacy 懒创建路径一个管理器都不许建（构造即
@@ -79,19 +70,6 @@ class WindowFeatureGateMixin:
         return bool(raw.get("custom_agents"))
 
     # ------------------------------------------------------------ 懒创建
-    def _ensure_proactive_watcher(self):
-        """首次启用主动识屏时懒创建观察器；已存在则原样返回。
-
-        主动识屏模块停用：**构造前挡**，返回 None。构造即 ``apply_config``，
-        一旦建出来就是一条 8s 心跳 + 可能的 worker 线程——停用不能靠"建完再停"。
-        """
-        if not feature_activation.is_active("proactive"):
-            return None
-        if self.proactive_watcher is None:
-            from .proactive import ProactiveScreenWatcher
-            self.proactive_watcher = ProactiveScreenWatcher(self, self.cfg)
-        return self.proactive_watcher
-
     def _ensure_agent_link_manager(self):
         """首次启用 Agent 联动时懒创建管理器；已存在则原样返回。
 
@@ -392,11 +370,7 @@ class WindowFeatureGateMixin:
 
     # ------------------------------------------------------------ 同步
     def sync_optional_services(self) -> None:
-        """设置刷新公共入口：按配置懒装配/同步主动识屏、Agent 联动与效果控制器。"""
-        if self._proactive_wanted():
-            self._ensure_proactive_watcher().apply_config()
-        elif self.proactive_watcher is not None:
-            self.proactive_watcher.apply_config()
+        """设置刷新公共入口：按配置懒装配/同步 Agent 联动与效果控制器。"""
         if self._agent_link_wanted():
             self._ensure_agent_link_manager().apply_config()
         elif self.agent_link_manager is not None:

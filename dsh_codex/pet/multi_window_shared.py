@@ -32,9 +32,7 @@ from . import quiet_mode
 from . import vision as vision_mod
 from . import window_alerts
 from .agent_link import AgentLinkManager
-from .feature_activation import is_active
 from .overlay_settings_command import is_overlay_topology
-from .proactive import ProactiveScreenWatcher
 
 log = logging.getLogger("dsh-pet-standalone")
 
@@ -390,30 +388,6 @@ class SharedAgentLinkManager(AgentLinkManager):
             log.exception("关闭共享 Agent 管理器失败")
 
 
-class SharedProactiveWatcher(ProactiveScreenWatcher):
-    """进程级共享的 ``ProactiveScreenWatcher``：一份截屏/探测 → 广播到各窗。
-
-    ``MultiWindowProxy`` 作为其 ``win``：G1 守卫按「任一可见/未交互」聚合，
-    呈现经 ``show_bubble`` 扇出到全部可见窗。``pause`` / ``resume`` 为 no-op——
-    单窗隐藏/显示不动共享定时器（G1 守卫逐 tick 判定可见性），与「限流器保持
-    全局语义」一致。
-    """
-
-    def __init__(self, proxy: MultiWindowProxy, config, identity_provider=None) -> None:
-        super().__init__(proxy, config, identity_provider=identity_provider)
-
-    def pause(self) -> None:
-        pass
-
-    def resume(self) -> None:
-        pass
-
-    def stop_all(self) -> None:
-        """进程级收口：停掉共享定时器并作废在飞任务。"""
-        self._timer.stop()
-        self._generation += 1
-
-
 class SharedFullscreenWatcher(QObject):
     """进程级共享的全屏/光标 watcher：一份探测线程 → 广播到各窗。
 
@@ -538,18 +512,6 @@ class SharedSubsystems:
             SharedAgentLinkManager(self.proxy, shell.config)
             if feature_activation.is_active("agent_link") else None
         )
-        # 共享 watcher 的 cfg 是**进程级**配置（开关/白名单/额度/密钥都是全局面），
-        # 只有宠物名要跟随当前身份：角色身份由壳的每宠视图给（见 pet_name）。
-        #
-        # 主动识屏模块停用：**构造前挡**——``SharedProactiveWatcher`` 构造即
-        # ``apply_config``（8s 心跳 + worker 线程随 enabled/whitelist 起表），
-        # 所以这里不建对象，各窗/壳拿到的 ``proactive_watcher`` 为 None
-        # （窗口侧懒建口 ``_ensure_proactive_watcher`` 另有同源闸）。
-        self.proactive = (
-            SharedProactiveWatcher(
-                self.proxy, shell.config, identity_provider=shell._identity_config)
-            if is_active("proactive") else None
-        )
         self.fs = SharedFullscreenWatcher(shell)
         self.fs.fullscreen_changed.connect(shell._on_shared_fullscreen)
         self.fs.cursor_visibility_changed.connect(shell._on_shared_cursor)
@@ -607,8 +569,6 @@ class SharedSubsystems:
         不掉，解释器退出 GC 才最终化 → 原生访问违规（见 _LIVE_SHARED_SUBSYSTEMS
         注释）。
         """
-        if self.proactive is not None:  # 主动识屏模块停用：容器里没有 watcher
-            self.proactive.stop_all()
         if self.agent_link is not None:  # Agent 联动模块停用：容器里没有管理器
             self.agent_link.stop_all()
         self.fs.stop()
@@ -641,12 +601,7 @@ def _release_qt_lifetimes(subs: "SharedSubsystems") -> None:
         app = QCoreApplication.instance()
         if app is None:
             return
-        # 主动识屏模块停用时容器里没有 watcher（构造前挡），那两个对象一并缺席。
-        proactive_objects = (
-            (subs.proactive._bridge, subs.proactive._timer)
-            if subs.proactive is not None else ()
-        )
-        for obj in (*proactive_objects, subs.fs, subs.quiet):
+        for obj in (subs.fs, subs.quiet):
             try:
                 if obj.parent() is None and obj.thread() is app.thread():
                     obj.setParent(app)

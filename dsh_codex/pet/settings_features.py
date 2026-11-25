@@ -33,7 +33,7 @@ log = logging.getLogger(__name__)
 
 #: 「推荐套件」：一键勾上的模块（纯 UI 捷径，改的就是 pending 集）。
 RECOMMENDED_SUITE: tuple[str, ...] = (
-    "weather", "todo", "divination", "festival", "voice", "chat",
+    "divination", "festival", "voice", "chat",
 )
 
 #: 顶部说明条（如实写：本页改动重启才生效，本次运行不受影响）。

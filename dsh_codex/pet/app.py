@@ -598,8 +598,6 @@ class PetInstance:
         win.on_open_quick_chat = self._slot_wrap(self.open_quick_chat) if self.enable_chat else None
         win.on_open_chat_settings = self._slot_wrap(self.open_chat_settings) if self.enable_chat else None
         win.on_show_balance = self._slot_wrap(self.shell.show_balance) if self.enable_chat else None
-        # 天气：进程级服务（AppShell.show_weather），与聊天能力无关（独立外部数据源）
-        win.on_show_weather = self._slot_wrap(self.shell.show_weather)
         win.on_look_synced = self._slot_wrap(self.sync_look_to_chat) if self.enable_chat else None
         win.on_look_screen = win.look_at_screen if self.enable_chat and hasattr(win, "look_at_screen") else None
         # 截图（快速识屏 P0）：状态与短结果上灵动岛——岛归 AppShell 所有，窗口侧
@@ -622,7 +620,6 @@ class PetInstance:
         # 进程没有窗可依附，走 D12 指令通道 → AppShell._consume_settings_command）。
         win.on_settings_reset = self._slot_wrap(
             lambda: self.shell.apply_settings_reset(self))
-        win.on_open_todo_panel = self._slot_wrap(self.shell.open_todo_panel)
         # 网络信息（issue #172）：右键菜单入口 → 进程级弹窗（overlay 侧由
         # SpriteMenuFacade.on_network_info 走同一方法）。
         win.on_network_info = self._slot_wrap(self.shell.open_network_info)
@@ -667,8 +664,7 @@ class PetInstance:
         try:
             win = PetWindow(lib, self.config,
                             broker_facade=self.broker_facade,
-                            agent_link_manager=shared.agent_link if shared else None,
-                            proactive_watcher=shared.proactive if shared else None)
+                            agent_link_manager=shared.agent_link if shared else None)
         finally:
             _pet_log_slot.slot = _prev_slot
         token = getattr(self.config, "profile_generation", None)
@@ -748,7 +744,6 @@ class PetInstance:
         old_win = self.win
         old_win.detach_decode_sessions()
         old_win.agent_link_manager = None
-        old_win.proactive_watcher = None
         # 主窗热切换才换托盘（进程级单托盘）；非主窗热切换不动共享托盘。
         self._build_window(character_id, lib=lib, build_tray=(self is self.shell.instance))
         if self.enable_chat:
@@ -1149,8 +1144,6 @@ class PetInstance:
                 self.win.refresh_pet_settings()
             shell._sync_dynamic_island()
             shell._apply_balance_timer()
-            # Phase 1/2：设置保存后按配置同步可选服务（todo 懒启停）与动画预热
-            shell._sync_todo_service()
             shell._sync_chime_service()
             shell._sync_festival_service()
             shell._sync_divination_service()
@@ -1363,8 +1356,6 @@ class AppShell:
         self._quiet_balance_last: float | None = None
         self._balance_cache = None
         self._balance_bridge = None
-        # 天气服务（「查看天气」）：懒创建，进程级单例（多窗共用一份忙门与客户端）
-        self._weather_service = None
         self._on_about_to_quit_connected = False
         # overlay 拓扑产品壳（4.1a）：仅 overlay 拓扑构造；捕获模式与显式
         # PET_RENDER_TOPOLOGY=legacy 都走 legacy 单窗，恒为 None
@@ -1377,17 +1368,9 @@ class AppShell:
         self._balance_timer.timeout.connect(self.show_balance)
         self._update_bridge = None
         self._balance_cache_path = config.dir / 'balance_cache.json'  # 跨实例共享余额缓存（按 provider 绑定）
-        # 待办提醒：进程级单例（多窗共用一个调度器，避免每窗一个定时器重复通知），
-        # Phase 1 门控：默认懒创建——配置关闭时不构造、不跑 30s 定时器；关闭且
-        # 无面板打开时释放。win 引用在服务 tick 时经本类 win 属性动态读主窗，
-        # 角色热切换重建窗口后无需重绑（PR72 上游版挂 PetApp；本分支归 AppShell）。
-        self.todo_service = None
-        self.todo_panel = None
         # 网络信息弹窗（issue #172）：进程级单例、非模态。数据只在打开时取一次
         # （后台线程），故不需要常驻服务；窗口销毁即置空。
         self.network_info_dialog = None
-        if self._todo_wanted():
-            self._ensure_todo_service()
         # 语音报时：进程级单例（多窗共用调度器）。默认关闭（2026-09-19 起，
         # 主动打扰型功能改由用户显式开启）→ 启动不创建；开启后跑 20s tick，
         # 设置关闭后 stop 并释放。edge-tts 合成在后台线程，
@@ -1677,42 +1660,6 @@ class AppShell:
         inst = getattr(self, 'instance', None)
         return getattr(inst, 'chat_settings_dialog', None) if inst is not None else None
 
-    # ------------------------------------------------------------ 功能门控（待办提醒）
-    def _todo_wanted(self) -> bool:
-        # 模块闸在行为开关之上：todo 模块未激活时连总开关都不看。本方法是
-        # 「要不要有服务对象」的唯一判据（构造、启动同步、设置保存、外部变更
-        # 全部经过它），返回 False 即不建服务、不起 30s tick。
-        if not feature_activation_mod.is_active("todo"):
-            return False
-        return bool(self.config.get("todo_reminder_enabled", True))
-
-    def _ensure_todo_service(self):
-        """懒创建待办提醒服务（仅在使用待办/打开面板时创建）。"""
-        if getattr(self, "todo_service", None) is None:
-            from .todo.reminder import TodoReminderService
-
-            self.todo_service = TodoReminderService(self)
-        return self.todo_service
-
-    def _sync_todo_service(self) -> None:
-        """按配置启停待办提醒服务；关闭且无面板打开时释放服务对象。"""
-        if self._todo_wanted():
-            service = self._ensure_todo_service()
-            timer = getattr(service, "_timer", None)
-            if timer is not None and callable(getattr(timer, "isActive", None)) and timer.isActive():
-                # 已在运行：设置保存只刷新偏好/条目，不重置 30s tick。
-                service.apply_config()
-            elif callable(getattr(service, "start", None)):
-                service.start()
-        elif getattr(self, "todo_service", None) is not None:
-            try:
-                self.todo_service.stop()
-            except Exception:
-                logging.exception("停止待办提醒服务失败")
-            # 面板持有 app 引用并动态读取 todo_service；面板还开着时保留对象。
-            if getattr(self, "todo_panel", None) is None:
-                self.todo_service = None
-
     # ------------------------------------------------------------ 功能门控（语音报时）
     def _festival_speak_wanted(self) -> bool:
         """节日语音是否开启——它复用报时服务的音频通道，因此会连带影响通道生命周期。
@@ -1764,22 +1711,9 @@ class AppShell:
         cfg = normalize_divination_config(self.config)
         return bool(cfg["enabled"] and cfg["speak"])
 
-    def _todo_speak_wanted(self) -> bool:
-        """待办语音播报是否开启——它同样复用报时服务的音频通道。
-
-        与节日语音同族：通道随报时开关一起被释放时，待办提醒就变成"有气泡没声音"
-        （开关能存、点了没声的死开关）。总开关关掉时待办服务自己也不跑，故两者都要。
-        模块未激活同样算"不要"——否则模块停用后光凭一个 speak 键就能把
-        VoiceChimeService（20s tick + edge-tts 线程）拉起来（`_todo_wanted` 已含模块闸）。
-        """
-        return bool(
-            self._todo_wanted()
-            and self.config.get("todo_reminder_speak", False)
-        )
-
     def _chime_wanted(self) -> bool:
-        # 报时自身开启，或节日语音 / 点击自言自语朗读 / 抽签语音 / 待办语音播报 /
-        # 助手回复朗读需要这条音频通道（六者共用一套合成与播放，因此"通道是否存在"
+        # 报时自身开启，或节日语音 / 点击自言自语朗读 / 抽签语音 /
+        # 助手回复朗读需要这条音频通道（五者共用一套合成与播放，因此"通道是否存在"
         # 取决于其中之一是否需要）。
         # 语音模块未激活：整条通道不建——其它模块的「念出来」是语音提供的可选
         # 增强，模块没了增强自然失效（文字照出）。
@@ -1790,7 +1724,6 @@ class AppShell:
             or self._festival_speak_wanted()
             or self._self_talk_speak_wanted()
             or self._divination_speak_wanted()
-            or self._todo_speak_wanted()
             or self._chat_reply_voice_wanted()
         )
 
@@ -2128,8 +2061,6 @@ class AppShell:
             self._sync_shared_optional_services()
         self._sync_dynamic_island()
         self._apply_balance_timer()
-        # Phase 1/2：设置保存后按配置同步可选服务（todo 懒启停）与动画预热
-        self._sync_todo_service()
         self._sync_chime_service()
         self._sync_festival_service()
         # 抽签的预合成也随配置收敛：音色/语速一变，缓存键就变了，必须重合。
@@ -2177,9 +2108,7 @@ class AppShell:
         shared = getattr(self, "_shared", None)
         if shared is None:
             return
-        # 主动识屏/Agent 联动模块停用：共享容器里没有对应对象（构造前挡），跳过。
-        if shared.proactive is not None:
-            shared.proactive.apply_config()
+        # Agent 联动模块停用：共享容器里没有对应对象（构造前挡），跳过。
         if shared.agent_link is not None:
             shared.agent_link.apply_config()
 
@@ -2492,7 +2421,6 @@ class AppShell:
                     lib = inst._create_library(character)
                     old = win
                     old.agent_link_manager = None
-                    old.proactive_watcher = None
                     old.close()
                     inst._build_window(character, lib=lib)
                     win = inst.win
@@ -2678,8 +2606,7 @@ class AppShell:
             shared = getattr(self, "_shared", None)
             self._overlay_shell = OverlayShell(
                 self.app, self.instance,
-                agent_link_manager=getattr(shared, "agent_link", None),
-                proactive_watcher=getattr(shared, "proactive", None))
+                agent_link_manager=getattr(shared, "agent_link", None))
             # 点击自言自语的朗读走同一条音频通道（AppShell 持有，进程内唯一）；
             # overlay 拓扑没有 PetWindow 可注入（app.py:481 的 legacy 落点是
             # PetInstance._wire_window，那里用 self.shell），本类就是那个
@@ -2706,7 +2633,6 @@ class AppShell:
         self._sync_dynamic_island()
         self.instance._apply_spawn_offset()
         self._apply_balance_timer()
-        self._sync_todo_service()
         # 先同步节日服务：报时服务在 start() 里会立刻 tick 一次，那一刻就需要能问到
         # "本分钟是否让位"。顺序反了会出现"报时先响、节日后响"从而两者都出声。
         self._sync_festival_service()
@@ -3270,8 +3196,6 @@ class AppShell:
             self.island_chat = None
         # 会话异步写盘（B8）：全部会话已保存，再永久关闭写盘 worker
         #（关掉后迟到的 queued 回调提交会被明确拒绝）。
-        if self.todo_service is not None:
-            self.todo_service.stop()
         # 语音报时同为进程级懒服务，退出必须一并停：其无主 QTimer 的 timeout
         # 连接从 Qt C++ 侧强引用住整个对象图（理由同 todo_service，见
         # _shutdown_live_for_tests 注释）；不停则退出期仍在跑 20s tick，且
@@ -3366,13 +3290,6 @@ class AppShell:
             logging.debug("测试收口复位帧率退出闸门失败", exc_info=True)
         for shell in tuple(_LIVE_SHELLS):
             try:
-                service = getattr(shell, "todo_service", None)
-                if service is not None:
-                    try:
-                        service.stop()
-                    except Exception:
-                        logging.debug("测试收口待办服务失败", exc_info=True)
-                    shell.todo_service = None
                 if getattr(shell, "_shared", None) is not None:
                     shell._shared.stop_all()
                 # 全局热键是**系统级**注册：测试里直接 start() 过的壳不摘，注册会活到
@@ -4169,23 +4086,6 @@ class AppShell:
             error_message = f'余额查询失败：{exc}'
             QTimer.singleShot(0, lambda message=error_message: bridge.done.emit(False, message))
 
-    def show_weather(self, parent=None) -> None:
-        """「查看天气」：后台取当前城市天气并在桌宠气泡报出。
-
-        与 ``show_balance`` 同口径：``parent`` 是气泡宿主（旧版拓扑是 PetWindow、
-        overlay 拓扑是壳）；服务懒创建、进程级单例（多窗共用）。
-        """
-        if not feature_activation_mod.is_active("weather"):
-            # 模块未激活：菜单层已投影过滤，这里是绕过菜单直达回调的兜底
-            # （旧布局残留/外部触发），不建服务、不起网络线程。
-            logging.info("天气模块未激活，忽略「查看天气」请求")
-            return
-        from .weather.service import WeatherService
-
-        if self._weather_service is None:
-            self._weather_service = WeatherService(self)
-        self._weather_service.show_weather(parent)
-
     def _balance_worker(self, bridge, base_url: str, api_key: str, verify_ssl: bool, provider_key: str = '', *, quiet: bool = False) -> None:
         from .island import balance as balance_mod  # 按需导入（见 _show_balance_payload）
         try:
@@ -4463,7 +4363,6 @@ class AppShell:
                 return
             win.save_position()
             win.agent_link_manager = None
-            win.proactive_watcher = None
             win.close()
             instance.win = None
             self._active_pet_slots = [n for n in self._active_pet_slots if n != 0]
@@ -4772,40 +4671,6 @@ class AppShell:
         menu.setProperty("dockMenuInstalled", dock_menu_installed)
         self.dock_menu = menu
         return menu
-
-    def open_todo_panel(self) -> None:
-        """打开待办管理面板（非模态单例；条目增删改即时落盘）。"""
-        if not feature_activation_mod.is_active("todo"):
-            # 模块未激活：菜单层已投影过滤，这里是绕过菜单直达回调的兜底
-            # （旧布局残留 / 通知点击回跳 / 外部触发）。面板一开就会懒创建
-            # 服务并把 30s tick 跑起来，所以闸必须在懒创建之前。
-            logging.info("待办模块未激活，忽略「待办提醒」请求")
-            return
-        from .todo.panel import TodoPanelDialog
-
-        # Phase 1：即使总开关关闭，用户主动打开面板也需要服务对象（懒创建）。
-        self._ensure_todo_service()
-        if self.todo_panel is None:
-            # parent 必须是 QWidget：overlay 拓扑下 self.win 是 sprite 壳（QObject），
-            # 直接当 parent 会在 QDialog 构造期 TypeError。
-            parent = self.win
-            dialog = TodoPanelDialog(
-                self, parent=parent if isinstance(parent, QWidget) else None)
-            # 已是「关闭即销毁」形态（不必再改）：探针实测关窗后存活控件回到 0、
-            # 槽位清空、重开是新对象且不残留 pet 分配（
-            # .scratch/chat-window-close/probe_window_lifetime.py）。
-            dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
-            dialog.finished.connect(self._todo_panel_finished)
-            self.todo_panel = dialog
-        # 展示走主窗实例的 _present_dialog（复用其置顶/聚焦与防重入逻辑）
-        inst = self.instance
-        if inst is not None:
-            inst._present_dialog(self.todo_panel)
-        else:
-            self.todo_panel.show()
-
-    def _todo_panel_finished(self, _result: int) -> None:
-        self.todo_panel = None
 
     def open_network_info(self) -> None:
         """打开「网络信息」弹窗（非模态单例；数据只在打开时取一次，不轮询）。"""

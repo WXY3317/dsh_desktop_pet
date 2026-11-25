@@ -409,23 +409,6 @@ class SpriteMenuFacade:
         return lambda *_ignored: fn(host)
 
     @property
-    def on_show_weather(self):
-        """「查看天气」：``AppShell.show_weather``；父窗同样是发起 sprite 的呈现器。
-
-        与 ``on_show_balance`` 的差别只有一条：**不**受聊天能力门控——天气取的是
-        独立外部数据源，没有聊天/DSL 变体也不该消失。
-        """
-        fn = _first_callable(self._hosts(), ("show_weather",))
-        if fn is None:
-            return None
-        host = self._service_host()
-        return lambda *_ignored: fn(host)
-
-    @property
-    def on_open_todo_panel(self):
-        return _first_callable(self._hosts(), ("open_todo_panel",))
-
-    @property
     def on_network_info(self):
         """「网络信息」：``AppShell.open_network_info``（进程级弹窗，与窗口版同一方法）。
 
@@ -634,57 +617,6 @@ class SpriteMenuFacade:
     def on_screen_capture(self):
         """「截图 → 框选识屏」：转发到壳的入口。"""
         return getattr(self._shell, "on_screen_capture", None)
-
-    # ---------------------------------------------------------------- 主动识屏
-    def _proactive_watcher(self):
-        """共享识屏监视器：壳注入面优先，缺失时从 AppShell 的 SharedSubsystems
-        回填（等价 window.py ``_ensure_proactive_watcher`` 的懒创建）。"""
-        watcher = getattr(self._shell, "proactive_watcher", None)
-        if watcher is None:
-            shared = getattr(self._app_shell, "_shared", None)
-            watcher = getattr(shared, "proactive", None)
-            if watcher is not None:
-                try:
-                    self._shell.proactive_watcher = watcher
-                except Exception:
-                    log.debug("overlay: 回填 proactive 监视器失败", exc_info=True)
-        return watcher
-
-    def _apply_proactive(self) -> None:
-        apply_config = getattr(self._proactive_watcher(), "apply_config", None)
-        if callable(apply_config):
-            try:
-                apply_config()
-            except Exception:
-                log.debug("overlay: proactive apply_config 失败", exc_info=True)
-
-    def toggle_proactive_enabled(self, on: bool) -> None:
-        """主动识屏总开关（window.py ``_toggle_proactive_enabled`` 等价）。"""
-        pro_data = dict(self.cfg.get("proactive_screen", {}) or {})
-        pro_data["enabled"] = bool(on)
-        self.cfg.set("proactive_screen", pro_data)
-        self._save()
-        self._apply_proactive()
-        if on:
-            from .proactive import effective_proactive_config
-
-            eff = effective_proactive_config(self.cfg.get("proactive_screen", {}))
-            if eff["whitelist"]:
-                self._bubble("主动识屏已开启～我会偶尔看看你正在用的软件", 4000)
-            else:
-                self._bubble(
-                    "主动识屏已开启～但白名单还是空的，在 右键→主动识屏→打开设置 "
-                    "里添加要观察的应用后我才会开始工作",
-                    6000,
-                )
-
-    def set_proactive_option(self, key: str, value) -> None:
-        """主动识屏子项（window.py ``_set_proactive_option`` 等价）。"""
-        pro_data = dict(self.cfg.get("proactive_screen", {}) or {})
-        pro_data[key] = value
-        self.cfg.set("proactive_screen", pro_data)
-        self._save()
-        self._apply_proactive()
 
     # ---------------------------------------------------------------- Agent 联动
     def _agent_manager(self):

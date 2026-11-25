@@ -275,12 +275,8 @@ def _host_config(host):
     return None
 
 
-def _host_watcher(host):
-    watcher = getattr(host, "proactive_watcher", None)
-    if watcher is not None:
-        return watcher
-    shared = getattr(getattr(getattr(host, "_instance", None), "shell", None), "_shared", None)
-    return getattr(shared, "proactive", None)
+def _host_watcher(_host):
+    return None
 
 
 def _host_island(host):

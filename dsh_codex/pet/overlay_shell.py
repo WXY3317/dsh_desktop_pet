@@ -1086,7 +1086,7 @@ class OverlayShell(QObject):
     look_done = Signal(str, str, bool)
 
     def __init__(self, app, instance, *, screen=None, sprite_factory=None,
-                 agent_link_manager=None, proactive_watcher=None) -> None:
+                 agent_link_manager=None) -> None:
         super().__init__()
         _LIVE_OVERLAY_SHELLS.add(self)  # 测试收口登记（构造即登记，幂等弱引用）
         self.app = app
@@ -1181,7 +1181,6 @@ class OverlayShell(QObject):
         self._golden_spin_target = None
         # 4.3 后半：共享子系统注入（等价 PetWindow 的构造参数；None = 惰性空转）
         self.agent_link_manager = agent_link_manager
-        self.proactive_watcher = proactive_watcher
         # 呈现/提醒状态（PetWindow 同名私有面的 sprite 等价物；window_alerts 的
         # host 形函数与 agent_link/proactive 的聚合读取都直接读这些属性）
         self._alert_queue: deque = deque()
@@ -3905,18 +3904,7 @@ class OverlayShell(QObject):
 
     # ---- 显隐：共享子系统 pause/resume（window.py:1214-1250 语义）----
     def _pause_shared_subsystems(self) -> None:
-        """隐藏 → proactive.pause + agent_link.pause（岛反馈面可用时不停联动）。
-
-        共享实例（overlay 拓扑恒为 SharedSubsystems）的 ``pause`` 是刻意的
-        no-op——单窗显隐不该停进程级监视器，G1 守卫逐 tick 读 ``isVisible()``
-        拦下截图（限流器状态因此不丢）。本方法保留调用面与 legacy 逐条对齐。
-        """
-        proactive = getattr(self, "proactive_watcher", None)
-        if proactive is not None:
-            try:
-                proactive.pause()
-            except Exception:
-                logging.debug("overlay: 暂停主动识屏失败", exc_info=True)
+        """隐藏 → agent_link.pause（岛反馈面可用时不停联动）。"""
         manager = getattr(self, "agent_link_manager", None)
         if manager is None:
             return
@@ -3928,13 +3916,7 @@ class OverlayShell(QObject):
             logging.debug("overlay: 暂停联动监视器失败", exc_info=True)
 
     def _resume_shared_subsystems(self) -> None:
-        """恢复显示 → proactive.resume + agent_link.resume（按最新配置重评估）。"""
-        proactive = getattr(self, "proactive_watcher", None)
-        if proactive is not None:
-            try:
-                proactive.resume()
-            except Exception:
-                logging.debug("overlay: 恢复主动识屏失败", exc_info=True)
+        """恢复显示 → agent_link.resume（按最新配置重评估）。"""
         manager = getattr(self, "agent_link_manager", None)
         if manager is not None:
             try:

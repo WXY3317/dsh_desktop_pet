@@ -49,6 +49,7 @@ import tempfile
 import threading
 import time
 import uuid
+import weakref
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -57,13 +58,6 @@ from typing import Any, Callable
 from PySide6.QtCore import QLockFile
 
 from ..config import _is_replace_conflict, atomic_replace_with_retry
-from ..proactive.memory import (
-    DEFAULT_LOCK_TIMEOUT_MS,
-    _io_lock_for,
-    _lock_for,
-    _resolved,
-    lock_path_for,
-)
 from .memory_recall import (
     DEFAULT_LAYER,
     LAYERS,
@@ -80,6 +74,45 @@ from .memory_recall import (
 from .session_store import SessionStore
 
 log = logging.getLogger(__name__)
+
+DEFAULT_LOCK_TIMEOUT_MS = 1000
+_LOCKS: weakref.WeakValueDictionary[str, threading.RLock] = weakref.WeakValueDictionary()
+_LOCKS_GUARD = threading.Lock()
+_IO_LOCKS: weakref.WeakValueDictionary[str, threading.Lock] = weakref.WeakValueDictionary()
+_IO_LOCKS_GUARD = threading.Lock()
+
+
+def _resolved(path: Path | str) -> Path:
+    return Path(os.path.realpath(str(path)))
+
+
+def _lock_key(path: Path | str) -> str:
+    return os.path.normcase(str(_resolved(path)))
+
+
+def _lock_for(path: Path | str) -> threading.RLock:
+    key = _lock_key(path)
+    with _LOCKS_GUARD:
+        lock = _LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _LOCKS[key] = lock
+        return lock
+
+
+def _io_lock_for(path: Path | str) -> threading.Lock:
+    key = _lock_key(path)
+    with _IO_LOCKS_GUARD:
+        lock = _IO_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _IO_LOCKS[key] = lock
+        return lock
+
+
+def lock_path_for(path: Path | str) -> Path:
+    resolved = _resolved(path)
+    return resolved.with_name(resolved.name + ".lock")
 
 #: 条目数 / 总字符 / 单条字符上限（设计稿 §3：超限按 hits 少 + 最老淘汰）。
 MAX_ENTRIES = 100

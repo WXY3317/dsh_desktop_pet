@@ -113,30 +113,6 @@ MENU_LESS_FEATURES = frozenset({"file_interpret", "stream_capture", "cross_scree
 
 FEATURES: dict[str, FeatureSpec] = {
     # ============================================================ 第一批：生活
-    # 天气 weather —— ENTRY-INVENTORY §天气
-    #   菜单：registry.py:394-405（weather / weather_cities）
-    #   配置：config.py:1330-1336（4 键，全全局键）
-    "weather": FeatureSpec(
-        id="weather",
-        name="天气",
-        desc="按城市查看实时天气，右键菜单里切换城市。",
-        category=CATEGORY_LIFE,
-        search_aliases=("天气", "天气预报", "气温", "城市", "weather", "forecast"),
-        requires=(),
-        optional_deps=(),
-        menu_action_ids=("weather", "weather_cities"),
-        config_keys=(
-            "weather_enabled",
-            "weather_city",
-            "weather_city_list",
-            "weather_city_codes",
-        ),
-        needs_network=True,  # 中国天气网检索/实况 + open-meteo 兜底（pet/weather.py:75-83）
-        needs_paid=False,
-        needs_external_process=False,
-        batch=BATCH_FIRST,
-        entry_names=("「查看天气」「天气城市」",),
-    ),
     # 抽签 divination —— ENTRY-INVENTORY §抽签
     #   菜单：registry.py:389-391（divination_draw）
     #   配置：config.py:1313-1318（4 键；divination_state 是运行时状态，无设置行）
@@ -162,29 +138,6 @@ FEATURES: dict[str, FeatureSpec] = {
         needs_external_process=False,
         batch=BATCH_FIRST,
         entry_names=("「抽支签」",),
-    ),
-    # 待办 todo —— ENTRY-INVENTORY §待办
-    #   菜单：registry.py:374-376（todo_panel）
-    #   配置：config.py:1257-1261（3 键）；条目不落配置，在 todo_items-<slot>.json
-    "todo": FeatureSpec(
-        id="todo",
-        name="待办提醒",
-        desc="到点提醒待办事项，可提前几分钟通知并语音播报。",
-        category=CATEGORY_LIFE,
-        search_aliases=("待办", "提醒", "任务", "todo", "reminder"),
-        requires=(),
-        optional_deps=("voice",),
-        menu_action_ids=("todo_panel",),
-        config_keys=(
-            "todo_reminder_enabled",
-            "todo_reminder_lead_minutes",
-            "todo_reminder_speak",
-        ),
-        needs_network=False,
-        needs_paid=False,
-        needs_external_process=False,
-        batch=BATCH_FIRST,
-        entry_names=("「待办提醒」面板与到点通知",),
     ),
     # 节日 festival —— ENTRY-INVENTORY §节日
     #   菜单：registry.py:383-388（festival_now / festival_toggle，默认布局 visible:false）
@@ -406,40 +359,6 @@ FEATURES: dict[str, FeatureSpec] = {
         batch=BATCH_THIRD,
         entry_names=("「看看屏幕」「截图提问」及对应全局快捷键",),
     ),
-    # 主动识屏 proactive —— ENTRY-INVENTORY §主动识屏
-    #   菜单：registry.py:364-367（proactive_screen）
-    #   配置：config.py:234-250（`proactive_screen` 字典，14 键）
-    "proactive": FeatureSpec(
-        id="proactive",
-        name="主动识屏",
-        desc="你在某个窗口停留久了，它会主动看一眼并给出建议。",
-        category=CATEGORY_INTELLIGENCE,
-        search_aliases=("主动识屏", "主动", "看一眼", "建议", "proactive"),
-        requires=("chat",),
-        optional_deps=(),
-        menu_action_ids=("proactive_screen",),
-        config_keys=(
-            "proactive_screen.enabled",
-            "proactive_screen.dry_run",
-            "proactive_screen.preset",
-            "proactive_screen.allow_when_mouse_through",
-            "proactive_screen.whitelist",
-            "proactive_screen.dwell_seconds",
-            "proactive_screen.require_idle",
-            "proactive_screen.min_idle_seconds",
-            "proactive_screen.cooldown_minutes",
-            "proactive_screen.daily_cap",
-            "proactive_screen.min_request_interval_seconds",
-            "proactive_screen.change_threshold",
-            "proactive_screen.prefer_free_provider",
-            "proactive_screen.pre_cue",
-        ),
-        needs_network=True,
-        needs_paid=True,  # 视觉请求走 chat provider
-        needs_external_process=False,
-        batch=BATCH_THIRD,
-        entry_names=("「主动识屏」与停留建议气泡",),
-    ),
     # ============================================================ 第三批：联动
     # Agent 联动 agent_link —— ENTRY-INVENTORY §agent_link
     #   菜单：registry.py:363（agent_link）；消费统计 agent_cost 按清单归属本模块
@@ -528,25 +447,6 @@ FEATURES: dict[str, FeatureSpec] = {
         entry_names=("桌面胶囊（灵动岛）、「DeepSeek 余额」「网络信息」",),
     ),
     # ============================================================ 第四批：工具
-    # 快捷启动 quick_launch —— ENTRY-INVENTORY §快捷启动
-    #   菜单：registry.py:352-356（quick_launch）
-    #   配置：config.py:1137（quick_launch_apps，单键，上限 20 条）
-    "quick_launch": FeatureSpec(
-        id="quick_launch",
-        name="快捷启动",
-        desc="在右键菜单里一键打开常用程序。",
-        category=CATEGORY_SYSTEM,
-        search_aliases=("快捷启动", "启动器", "打开程序", "launcher", "quick launch"),
-        requires=(),
-        optional_deps=(),
-        menu_action_ids=("quick_launch",),
-        config_keys=("quick_launch_apps",),
-        needs_network=False,
-        needs_paid=False,
-        needs_external_process=True,  # os.startfile / QProcess.startDetached
-        batch=BATCH_TOOLS,
-        entry_names=("「快捷启动」子菜单",),
-    ),
     # 直播捕获 stream_capture —— 重启级渲染拓扑开关（legacy 单窗供 OBS 捕获）。
     #   不是服务，关闭无后台成本；模块化藏的是设置行与切换入口（设置页 clutter 治理）。
     #   现有捕获模式用户经迁移基线继承本模块，行为不变；停用后拓扑判定按未开启处理。
@@ -624,19 +524,15 @@ FEATURES: dict[str, FeatureSpec] = {
 #: 保留」去猜，又会误伤天气/抽签/待办这些本来就默认开的模块（没有「肯定没用」的
 #: 负证据）。所以这张表只增不改：新模块进来时**不动它**。
 MIGRATION_BASELINE: tuple[str, ...] = (
-    "weather",
     "divination",
-    "todo",
     "festival",
     "voice",
     "music",
     "chat",
     "file_interpret",
     "vision",
-    "proactive",
     "agent_link",
     "dynamic_island",
-    "quick_launch",
     # 直播捕获/跨屏是**既有**设置项不是新功能：升级用户必须继承（开着捕获
     # 模式/跨屏的老用户被静默关掉就是事故）；「新增模块默认关」只适用于
     # 老版本里不存在的能力。

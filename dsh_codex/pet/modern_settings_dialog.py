@@ -76,7 +76,6 @@ from .click_sound import warm_click_sound_effects
 from .config import (
     DEFAULT_CONTEXT_MENU_APPEARANCE,
     DEFAULT_MENU_EASTER_EGG,
-    DEFAULT_QUICK_LAUNCH_APPS,
     DEFAULT_SELF_TALK_BUBBLE_STYLE,
     DEFAULT_SELF_TALK_DURATION_SECONDS,
     DEFAULT_SELF_TALK_MAX_INTERVAL,
@@ -89,7 +88,6 @@ from .context_menus.icons import (
     custom_icon_file_error,
     vector_widget_icon,
 )
-from .context_menus.quick_launch import fitted_application_icon
 from .context_menus.registry import CUSTOM_ICON_CHOICES, MENU_ACTIONS
 from .fun_image_popup import oijingjing_image_path, resolve_fun_asset, store_fun_asset
 from .menu_layout import (
@@ -161,8 +159,6 @@ from .settings_widgets import (
     SettingsTabContainer,
     _SettingsPageShell,
     _line_edit,
-    QuickLaunchItemRow,
-    QuickLaunchEditor,
     _system_dark,
 )
 from .settings_theme_qss import _settings_stylesheet
@@ -181,7 +177,6 @@ from . import settings_network
 from . import settings_page_guide
 from .divination import settings as settings_divination
 from . import settings_hotkeys
-from .weather import settings as settings_weather
 from . import settings_pet_controls
 from . import settings_quiet
 from . import settings_reset_defaults
@@ -856,23 +851,6 @@ class ModernSettingsDialog(QDialog):
                 behavior_content,
             )
         )
-        behavior_layout.addWidget(
-            SettingsSection(
-                "待办提醒",
-                [
-                    SettingRow(
-                        "todo_reminder_enabled", "待办提醒", "到点通过气泡或桌面通知提醒；待办条目在右键菜单「待办提醒」面板中管理。", self.todo_reminder_check
-                    ),
-                    SettingRow(
-                        "todo_reminder_lead_minutes", "提前提醒", "到点前提前提醒的分钟数（0~60，0 = 不提前，仅准点提醒一次）。", self.todo_reminder_lead_spin
-                    ),
-                    SettingRow(
-                        "todo_reminder_speak", "语音播报", "到点时把提醒念出来；音色 / 语速 / 音量与「语音报时」共用同一套（设置 → 语音），本项只控制开与关。免打扰期间不出声，也不在结束后补播。", self.todo_reminder_speak_check
-                    ),
-                ],
-                behavior_content,
-            )
-        )
         behavior_layout.addStretch(1)
         self._add_page("桌宠行为", "play", self._page_shell("桌宠行为", behavior_content))
 
@@ -958,14 +936,10 @@ class ModernSettingsDialog(QDialog):
         menu_page_layout.setContentsMargins(0, 0, 0, 0)
         menu_page_layout.setSpacing(18)
         menu_available_actions = set(MENU_ACTIONS.ids)
-        if sys.platform != "win32":
-            menu_available_actions.discard("proactive_screen")
         if not self.include_ai:
-            menu_available_actions.difference_update({"chat", "look_screen", "balance", "proactive_screen"})
+            menu_available_actions.difference_update({"chat", "look_screen", "balance"})
         self.menu_available_actions = frozenset(menu_available_actions)
         menu_enabled_actions = set(menu_available_actions)
-        if not self.config.get("quick_launch_apps", DEFAULT_QUICK_LAUNCH_APPS):
-            menu_enabled_actions.discard("quick_launch")
         if not self.config.get("menu_easter_egg", DEFAULT_MENU_EASTER_EGG).get("enabled", True):
             menu_enabled_actions.discard("ojingjing")
         self.menu_layout_editor = MenuLayoutEditor(
@@ -985,35 +959,6 @@ class ModernSettingsDialog(QDialog):
         )
         menu_page_layout.addStretch(1)
         self._add_page("菜单", "application", self._page_shell("菜单", menu_content))
-
-        launcher_content = QWidget()
-        launcher_layout = QVBoxLayout(launcher_content)
-        launcher_layout.setContentsMargins(0, 0, 0, 0)
-        launcher_layout.setSpacing(18)
-        self.quick_launch_editor = QuickLaunchEditor(
-            self.config.get("quick_launch_apps", DEFAULT_QUICK_LAUNCH_APPS),
-            launcher_content,
-        )
-        launcher_layout.addWidget(
-            SettingsSection(
-                "已配置应用",
-                [
-                    SettingRow(
-                        "quick_launch_apps",
-                        "应用快捷启动",
-                        "这些应用将按图标和名称显示在新版右键菜单的“快捷启动”子菜单中。",
-                        self.quick_launch_editor,
-                        stacked=True,
-                    ),
-                ],
-                launcher_content,
-            )
-        )
-        launcher_layout.addStretch(1)
-        self._add_page("快捷启动", "application", self._page_shell("快捷启动", launcher_content))
-
-        if sys.platform == "win32" and self.include_ai:
-            self._add_page("主动识屏", "screen", self._page_shell("主动识屏", self._proactive_page_content()))
 
         # AI rows are composed directly into the final capability domain by
         # _rebuild_domain_navigation. Do not temporarily hand the controller
@@ -1065,12 +1010,8 @@ class ModernSettingsDialog(QDialog):
         self.egg_enabled_check.toggled.connect(self._update_egg_controls)
         self.egg_enabled_check.toggled.connect(self._sync_menu_action_states)
         self.network_info_menu_check.toggled.connect(self._sync_menu_action_states)
-        self.quick_launch_editor.changed.connect(self._sync_menu_action_states)
         self.collision_enabled_check.toggled.connect(self._update_collision_controls)
         self.collision_sound_check.toggled.connect(self._update_collision_sound_controls)
-        if hasattr(self, "pro_enabled_check"):
-            self.pro_enabled_check.toggled.connect(self._update_proactive_controls)
-            self.pro_idle_check.toggled.connect(self._update_proactive_idle_controls)
         self.spawn_inherit_size_check.toggled.connect(self._update_spawn_size_controls)
         self.golden_spin_click_check.toggled.connect(self._update_golden_spin_controls)
         self.click_self_talk_check.toggled.connect(self._update_click_self_talk_controls)
@@ -1081,8 +1022,6 @@ class ModernSettingsDialog(QDialog):
         self._update_egg_controls(self.egg_enabled_check.isChecked())
         self._sync_menu_action_states()
         self._update_collision_controls(self.collision_enabled_check.isChecked())
-        if hasattr(self, "pro_enabled_check"):
-            self._update_proactive_controls(self.pro_enabled_check.isChecked())
         self._update_spawn_size_controls(self.spawn_inherit_size_check.isChecked())
         # 初始同步须在全部 SettingRow 构建完成后执行，否则 findChild 找不到行
         self._update_click_sound_controls(self.click_sound_check.isChecked())
@@ -1108,8 +1047,6 @@ class ModernSettingsDialog(QDialog):
 
     def _sync_menu_action_states(self, *_args) -> None:
         enabled = set(self.menu_available_actions)
-        if not self.quick_launch_editor.apps():
-            enabled.discard("quick_launch")
         if not self.egg_enabled_check.isChecked():
             enabled.discard("ojingjing")
         if not self.network_info_menu_check.isChecked():
@@ -1123,253 +1060,6 @@ class ModernSettingsDialog(QDialog):
     def _build_file_interpret_controls(self) -> None:
         """「文件识别」域控件（settings_file_interpret 构建，行数预算原因不在本文件展开）。"""
         settings_file_interpret.create_file_interpret_controls(self)
-
-    def _build_proactive_controls(self) -> None:
-        """主动识屏页控件（仅 Windows + 有聊天能力时挂载）。"""
-        from .proactive import effective_proactive_config
-
-        pro = effective_proactive_config(self.config.get("proactive_screen", {}))
-
-        self.pro_enabled_check = ToggleSwitch(self)
-        self.pro_enabled_check.setChecked(bool(pro["enabled"]))
-        self.pro_dryrun_check = ToggleSwitch(self)
-        self.pro_dryrun_check.setChecked(bool(pro["dry_run"]))
-
-        self.pro_preset_select = ModernSelect(self, width=160)
-        for key, label in (
-            ("balanced", "平衡（推荐）"),
-            ("quiet", "安静"),
-            ("active", "活跃"),
-            ("custom", "自定义参数"),
-        ):
-            self.pro_preset_select.addItem(label, key)
-        idx = {"quiet": 1, "balanced": 0, "active": 2, "custom": 3}.get(pro["preset"], 0)
-        self.pro_preset_select.setCurrentIndex(idx)
-        self.pro_preset_select.currentIndexChanged.connect(self._on_pro_preset_changed)
-
-        self.pro_dwell_spin = BrowserSpinBox(self)
-        self.pro_dwell_spin.setRange(15, 600)
-        self.pro_dwell_spin.setValue(int(pro["dwell_seconds"]))
-
-        self.pro_cooldown_spin = BrowserDoubleSpinBox(self)
-        self.pro_cooldown_spin.setRange(0.5, 7200)
-        self.pro_cooldown_spin.setDecimals(2)
-        self.pro_cooldown_unit = ModernSelect(self, width=80)
-        self.pro_cooldown_unit.addItem("分钟", "min")
-        self.pro_cooldown_unit.addItem("秒", "sec")
-        self._pro_set_cooldown_display(float(pro["cooldown_minutes"]))
-        self.pro_cooldown_unit.currentIndexChanged.connect(self._on_pro_cooldown_unit_changed)
-
-        self.pro_min_interval_spin = BrowserSpinBox(self)
-        self.pro_min_interval_spin.setRange(30, 3600)
-        self.pro_min_interval_spin.setValue(int(pro["min_request_interval_seconds"]))
-
-        self.pro_cap_spin = BrowserSpinBox(self)
-        self.pro_cap_spin.setRange(1, 9999)
-        self.pro_cap_spin.setValue(int(pro["daily_cap"]))
-
-        self.pro_idle_check = ToggleSwitch(self)
-        self.pro_idle_check.setChecked(bool(pro["require_idle"]))
-        self.pro_idle_spin = BrowserSpinBox(self)
-        self.pro_idle_spin.setRange(5, 3600)
-        raw_idle = (self.config.get("proactive_screen", {}) or {}).get("min_idle_seconds", 30)
-        self.pro_idle_spin.setValue(int(raw_idle or 30))
-
-        self.pro_through_check = ToggleSwitch(self)
-        self.pro_through_check.setChecked(bool(pro["allow_when_mouse_through"]))
-        self.pro_precue_check = ToggleSwitch(self)
-        self.pro_precue_check.setChecked(bool(pro["pre_cue"]))
-        self.pro_free_check = ToggleSwitch(self)
-        self.pro_free_check.setChecked(bool(pro["prefer_free_provider"]))
-
-        self.pro_whitelist_edit = QPlainTextEdit(self)
-        self.pro_whitelist_edit.setPlaceholderText("msedge.exe\ntitle:*会议*")
-        self.pro_whitelist_edit.setPlainText("\n".join(str(x) for x in pro["whitelist"]))
-        self.pro_whitelist_edit.setMinimumHeight(72)
-
-        self.pro_add_btn = QPushButton("从当前前台窗口添加…", self)
-        self.pro_add_btn.setProperty("variant", "ghost")
-        self.pro_add_btn.clicked.connect(self._on_pro_add_foreground)
-        self._pro_add_timer = QTimer(self)
-        self._pro_add_timer.setSingleShot(True)
-        self._pro_add_timer.timeout.connect(self._do_pro_add_foreground)
-
-        self.pro_clear_mem_btn = QPushButton("清除陪伴记忆", self)
-        self.pro_clear_mem_btn.setProperty("variant", "ghost")
-        self.pro_clear_mem_btn.clicked.connect(self._on_pro_clear_memory)
-
-    def _pro_set_cooldown_display(self, minutes: float) -> None:
-        unit = "sec" if minutes < 1 else "min"
-        self._pro_apply_cooldown_unit(unit, minutes)
-
-    def _pro_apply_cooldown_unit(self, unit: str, minutes: float) -> None:
-        self.pro_cooldown_unit.blockSignals(True)
-        self.pro_cooldown_unit.setCurrentIndex(1 if unit == "sec" else 0)
-        if unit == "sec":
-            self.pro_cooldown_spin.setRange(30, 7200)
-            self.pro_cooldown_spin.setDecimals(0)
-            self.pro_cooldown_spin.setValue(min(7200, max(30, round(minutes * 60))))
-        else:
-            self.pro_cooldown_spin.setRange(0.5, 120)
-            self.pro_cooldown_spin.setDecimals(2)
-            self.pro_cooldown_spin.setValue(min(120.0, max(0.5, minutes)))
-        self._pro_cooldown_last_unit = unit
-        self.pro_cooldown_unit.blockSignals(False)
-
-    def _on_pro_cooldown_unit_changed(self) -> None:
-        old = getattr(self, "_pro_cooldown_last_unit", "min")
-        v = float(self.pro_cooldown_spin.value())
-        minutes = v / 60.0 if old == "sec" else v
-        self._pro_apply_cooldown_unit(self.pro_cooldown_unit.currentData(), minutes)
-
-    def _pro_cooldown_minutes(self) -> float:
-        v = float(self.pro_cooldown_spin.value())
-        return v / 60.0 if self.pro_cooldown_unit.currentData() == "sec" else v
-
-    def _on_pro_preset_changed(self, _index: int) -> None:
-        from .proactive import PRESET_DEFAULTS
-
-        vals = PRESET_DEFAULTS.get(self.pro_preset_select.currentData())
-        if vals:
-            self.pro_dwell_spin.setValue(vals["dwell_seconds"])
-            self._pro_set_cooldown_display(float(vals["cooldown_minutes"]))
-            self.pro_cap_spin.setValue(vals["daily_cap"])
-
-    def _on_pro_add_foreground(self) -> None:
-        self.pro_add_btn.setEnabled(False)
-        self.pro_add_btn.setText("请在 3 秒内切换到目标窗口…")
-        self._pro_add_timer.start(3000)
-
-    def _do_pro_add_foreground(self) -> None:
-        self.pro_add_btn.setEnabled(True)
-        self.pro_add_btn.setText("从当前前台窗口添加…")
-        from . import vision
-
-        info = vision.foreground_window_info()
-        if not info:
-            QMessageBox.information(self, "添加前台窗口", "未能检测到有效的前台窗口，请将目标软件置顶后再试。")
-            return
-        proc = str(info.get("process", "")).strip()
-        title = str(info.get("title", "")).strip()
-        box = QMessageBox(self)
-        box.setWindowTitle("添加到白名单")
-        box.setIcon(QMessageBox.Icon.Question)
-        box.setText(f"检测到前台窗口：\n进程：{proc or '（未知）'}\n标题：{title or '（空）'}\n\n要按哪种方式关注它？")
-        btn_proc = box.addButton("按软件（推荐）", QMessageBox.ButtonRole.AcceptRole)
-        btn_title = box.addButton("按标题关键词", QMessageBox.ButtonRole.ActionRole)
-        box.addButton(QMessageBox.StandardButton.Cancel)
-        box.exec()
-        lines = [x.strip() for x in self.pro_whitelist_edit.toPlainText().splitlines() if x.strip()]
-        if box.clickedButton() is btn_proc and proc and proc not in lines:
-            lines.append(proc)
-        elif box.clickedButton() is btn_title and title:
-            rule = f"title:*{title}*"
-            if rule not in lines:
-                lines.append(rule)
-        else:
-            return
-        self.pro_whitelist_edit.setPlainText("\n".join(lines))
-
-    def _on_pro_clear_memory(self) -> None:
-        from .proactive import ProactiveMemory
-
-        # clear() 返回本次是否真的清空：设置页是独立进程，主进程可能正在写同一
-        # 份记忆文件（拿不到跨进程锁 = 这次没清）。失败必须如实提示，不能无条件
-        # 报"已清空"——那正是用户看到的"清了还在"。
-        cleared = ProactiveMemory(self.config.dir / "proactive_screen_memory.json").clear()
-        if cleared is False:
-            QMessageBox.warning(
-                self,
-                "陪伴记忆清空失败",
-                "未能清空陪伴记忆：可能主程序正在写入它，或文件被安全软件占用。\n请稍后重试。",
-            )
-            return
-        QMessageBox.information(self, "陪伴记忆", "已清空主动识屏的短期陪伴记忆。")
-
-    def _proactive_page_content(self) -> QWidget:
-        content = QWidget(self)
-        layout = QVBoxLayout(content)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(18)
-        layout.addWidget(
-            SettingsSection(
-                "总开关与节奏",
-                [
-                    SettingRow(
-                        "proactive_enabled",
-                        "开启主动识屏",
-                        "她会偶尔看一眼你在用的软件并说句话。截图只在内存处理、不落盘、不写入会话。",
-                        self.pro_enabled_check,
-                    ),
-                    SettingRow("proactive_dry_run", "试运行（只记日志、不花钱）", "开启后满足条件只写日志、不调用模型、不消耗额度。", self.pro_dryrun_check),
-                    SettingRow(
-                        "proactive_preset",
-                        "陪伴节奏预设",
-                        "平衡 45s/5min/15次；安静 90s/10min/8次；活跃 20s/3min/25次（停留/冷却/每日上限）。",
-                        self.pro_preset_select,
-                    ),
-                ],
-                content,
-            )
-        )
-        layout.addWidget(
-            SettingsSection(
-                "频率参数（自定义预设时生效）",
-                [
-                    SettingRow("proactive_dwell", "在同一窗口停多久才看（秒）", "同一前台窗口持续停留该时长才可能触发。", self.pro_dwell_spin),
-                    SettingRow("proactive_cooldown", "两次搭话至少间隔", "两次关怀的最短间隔，支持秒/分钟。", self._pro_cooldown_row()),
-                    SettingRow("proactive_min_interval", "两次识屏最短间隔（秒）", "免费模型的硬保护，不建议调太小。", self.pro_min_interval_spin),
-                    SettingRow("proactive_daily_cap", "每日请求上限", "DeepSeek 视觉单次约 ¥0.003；上限 9999 约等于不限。", self.pro_cap_spin),
-                ],
-                content,
-            )
-        )
-        layout.addWidget(
-            SettingsSection(
-                "触发条件",
-                [
-                    SettingRow("proactive_require_idle", "仅当我闲置时触发", "勾选后，敲键盘/动鼠标时不打扰。", self.pro_idle_check),
-                    SettingRow("proactive_idle_seconds", "闲置判定秒数", "勾选上方后，闲置该秒数才触发。", self.pro_idle_spin),
-                    SettingRow("proactive_through", "鼠标穿透时仍识屏", "桌宠处于鼠标穿透状态时是否继续工作。", self.pro_through_check),
-                    SettingRow("proactive_pre_cue", "触发前先兆提示", "触发前先冒一句「让我看看……」。", self.pro_precue_check),
-                    SettingRow(
-                        "proactive_free",
-                        "识屏用单独的看图模型",
-                        "开：服务商配了独立视觉端点（如免费的智谱 GLM-4.6V-Flash）时识屏走它；关：始终跟随聊天模型。",
-                        self.pro_free_check,
-                    ),
-                ],
-                content,
-            )
-        )
-        layout.addWidget(
-            SettingsSection(
-                "白名单",
-                [
-                    SettingRow(
-                        "proactive_whitelist",
-                        "白名单（每行一条）",
-                        "进程名（如 msedge.exe）= 关注这个软件；title:关键词 = 只关注标题含该词的窗口。留空 = 不识屏。",
-                        self.pro_whitelist_edit,
-                        stacked=True,
-                    ),
-                    SettingRow("proactive_whitelist_add", "快捷添加", "点击后 3 秒内切换到目标窗口，自动采样进程名/标题。", self.pro_add_btn),
-                    SettingRow("proactive_memory_clear", "清空陪伴记忆", "只存进程名和活动分类（不落标题、不存截图），可随时清空。", self.pro_clear_mem_btn),
-                ],
-                content,
-            )
-        )
-        layout.addStretch(1)
-        return content
-
-    def _pro_cooldown_row(self) -> QWidget:
-        row = QWidget(self)
-        h = QHBoxLayout(row)
-        h.setContentsMargins(0, 0, 0, 0)
-        h.setSpacing(8)
-        h.addWidget(self.pro_cooldown_spin)
-        h.addWidget(self.pro_cooldown_unit)
-        return row
 
     def _update_self_talk_controls(self, enabled: bool) -> None:
         """周期气泡（``self_talk``）的细项显隐。
@@ -1463,36 +1153,6 @@ class ModernSettingsDialog(QDialog):
             ("collision_sound_volume",),
             enabled,
             dependency="collision_sound_enabled",
-        )
-
-    def _update_proactive_controls(self, enabled: bool) -> None:
-        self._set_setting_rows_visible(
-            (
-                "proactive_dry_run",
-                "proactive_preset",
-                "proactive_dwell",
-                "proactive_cooldown",
-                "proactive_min_interval",
-                "proactive_daily_cap",
-                "proactive_require_idle",
-                "proactive_idle_seconds",
-                "proactive_through",
-                "proactive_pre_cue",
-                "proactive_free",
-                "proactive_whitelist",
-                "proactive_whitelist_add",
-                "proactive_memory_clear",
-            ),
-            enabled,
-            dependency="proactive_enabled",
-        )
-        self._update_proactive_idle_controls(self.pro_idle_check.isChecked())
-
-    def _update_proactive_idle_controls(self, enabled: bool) -> None:
-        self._set_setting_rows_visible(
-            ("proactive_idle_seconds",),
-            enabled,
-            dependency="proactive_require_idle",
         )
 
     def _set_setting_rows_visible(
@@ -1956,9 +1616,6 @@ class ModernSettingsDialog(QDialog):
                 ]
             ),
         )
-        quick_launch_rows = claim("quick_launch_apps")  # 模块未激活也走这里：claim 防「待分类」
-        if _fa.is_active("quick_launch"):
-            menu.addTab("launcher", "快捷启动", page_content([("已配置应用", quick_launch_rows)]))
         menu.addTab(
             "appearance",
             "外观",
@@ -2085,18 +1742,6 @@ class ModernSettingsDialog(QDialog):
             self.ai_page.setParent(self)
             self.ai_page.hide()
 
-        # 「主动识屏」「语音报时」「节日提醒」的旧页分区在域装配时被压平成单张卡片，这里按行键重组（行键以代码实际为准，顺序同旧页）。
-        proactive_sections = [
-            ("主动识屏 · 开关与节奏", claim("proactive_enabled", "proactive_preset")),
-            ("主动识屏 · 什么时候看", claim("proactive_require_idle", "proactive_idle_seconds", "proactive_through", "proactive_pre_cue")),
-            ("主动识屏 · 看哪些软件", claim("proactive_whitelist", "proactive_whitelist_add", "proactive_memory_clear")),
-            ("主动识屏 · 细调（高级）", claim("proactive_dry_run", "proactive_dwell", "proactive_cooldown",
-                                       "proactive_min_interval", "proactive_daily_cap", "proactive_free"), True),
-        ]
-        if not _fa.is_active("proactive"):
-            # 主动识屏模块停用：四组照常 claim（防掉「待分类」并保有控件），但不挂进
-            # 域页、不写回配置——重新激活后原样回来。
-            proactive_sections = []
         voice_chime_rows = (
             list(self.voice_chime_page.findChildren(SettingRow))
             if self.voice_chime_page is not None else []
@@ -2146,15 +1791,10 @@ class ModernSettingsDialog(QDialog):
         # 不是某个事件的气泡文案，已被 claim_prefix("dialogue_") 认领（不再进
         # leftovers），若不显式放回本域就会从设置页里彻底消失。
         # 顶层顺序就是下表顺序（没有倒插）；折叠框是已构造好的 QWidget，直接作为表元素进布局。
-        # 待办模块未激活：行照常被 claim（防掉「待分类」并保有控件），但不挂进
-        # 域页、不写回配置——重新激活后原样回来。
-        todo_rows = claim("todo_reminder_enabled", "todo_reminder_lead_minutes", "todo_reminder_speak")
         automation = page_content(
             [
-                *([("待办提醒", todo_rows)] if _fa.is_active("todo") else []),
                 # 「免打扰」两行在本模块构建（settings_quiet，行数预算原因）。
                 ("免打扰", settings_quiet.build_quiet_rows(self)),
-                *proactive_sections,
                 ("文案风格与模板", ungated_dialogue_rows),
                 phrases_box,
             ]
@@ -2587,11 +2227,6 @@ class ModernSettingsDialog(QDialog):
         self.config.set("dialogue_last_scope", str(getattr(self, "_dialogue_scope", "") or ""))
         # CrossPet 换装 / AI 自动出现：由「接入 AI」页写回（不再经 Agent 联动折叠框）。
         settings_ai_integrate.save_ai_integrate_settings(self)
-        # 模块未激活的组未挂进页面（见 automation 装配），其键不写回
-        if _fa.is_active("todo"):
-            self.config.set("todo_reminder_enabled", self.todo_reminder_check.isChecked())
-            self.config.set("todo_reminder_lead_minutes", int(self.todo_reminder_lead_spin.value()))
-            self.config.set("todo_reminder_speak", self.todo_reminder_speak_check.isChecked())
         # 语音报时设置页写回（voice_chime_* 平铺键 + 各后端字段键）
         if self.voice_chime_page is not None:
             self.voice_chime_page.apply_to_config()
@@ -2632,9 +2267,6 @@ class ModernSettingsDialog(QDialog):
                 "image_dir": store_fun_asset(self.egg_image_dir_picker.text(), oijingjing_image_path().parent),
             },
         )
-        # 快捷启动模块未激活：「快捷启动」标签未挂出，编辑器值不写回
-        if _fa.is_active("quick_launch"):
-            self.config.set("quick_launch_apps", self.quick_launch_editor.apps())
         if self.ai_page is not None:
             self.ai_page.save()
         settings_file_interpret.save_file_interpret_settings(self)
@@ -2644,46 +2276,9 @@ class ModernSettingsDialog(QDialog):
             # 这条缓存早没人读）
             settings_music.save_music_player_settings(self)
         settings_quiet.save_quiet_settings(self)
-        # 模块未激活时对应标签页未构造（控件不存在），其 save 必须同步跳过：
-        # 既不是「藏起来继续全表保存」，也不能碰不存在的控件
-        if _fa.is_active("weather"):
-            settings_weather.save_weather_settings(self)
         if _fa.is_active("divination"):
             settings_divination.save_divination_settings(self)
         settings_hotkeys.save_hotkey_settings(self)
-        if sys.platform == "win32" and self.include_ai and hasattr(self, "pro_enabled_check") \
-                and _fa.is_active("proactive"):
-            from .proactive import PRESET_DEFAULTS
-
-            pro_data = dict(self.config.get("proactive_screen", {}) or {})
-            preset = self.pro_preset_select.currentData()
-            # 非 custom 预设下改了数值 → 自动落为 custom，否则运行时会被预设覆盖（gemini 审查发现）
-            if preset in PRESET_DEFAULTS:
-                pv = PRESET_DEFAULTS[preset]
-                if (
-                    self.pro_dwell_spin.value() != pv["dwell_seconds"]
-                    or abs(self._pro_cooldown_minutes() - pv["cooldown_minutes"]) > 1e-6
-                    or self.pro_cap_spin.value() != pv["daily_cap"]
-                ):
-                    preset = "custom"
-            pro_data.update(
-                {
-                    "enabled": self.pro_enabled_check.isChecked(),
-                    "dry_run": self.pro_dryrun_check.isChecked(),
-                    "preset": preset,
-                    "dwell_seconds": self.pro_dwell_spin.value(),
-                    "cooldown_minutes": self._pro_cooldown_minutes(),
-                    "min_request_interval_seconds": self.pro_min_interval_spin.value(),
-                    "daily_cap": self.pro_cap_spin.value(),
-                    "require_idle": self.pro_idle_check.isChecked(),
-                    "min_idle_seconds": self.pro_idle_spin.value(),
-                    "allow_when_mouse_through": self.pro_through_check.isChecked(),
-                    "pre_cue": self.pro_precue_check.isChecked(),
-                    "prefer_free_provider": self.pro_free_check.isChecked(),
-                    "whitelist": [x.strip() for x in self.pro_whitelist_edit.toPlainText().splitlines() if x.strip()],
-                }
-            )
-            self.config.set("proactive_screen", pro_data)
         self.config.set("autostart_wanted", self.autostart_check.isChecked())
         self.config.set("harness_autostart", self.harness_autostart_check.isChecked())
         # 最后一道门：本平台不支持桌面端时绝不把 desktop 落盘（下拉里那项已置灰，

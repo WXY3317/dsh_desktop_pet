@@ -671,20 +671,6 @@ def build_animation_categories(
         )
 
 
-def build_speed_menu(menu: QMenu, pet, *, icons: bool = True) -> QMenu:
-    submenu = add_submenu(menu, "播放速率", "speed" if icons else None)
-    group = QActionGroup(submenu)
-    group.setExclusive(True)
-    for i in range(10, 21):
-        value = i / 10.0
-        action = submenu.addAction(f"{value:.1f}x")
-        action.setCheckable(True)
-        action.setChecked(abs(pet.playback_speed - value) < 0.01)
-        group.addAction(action)
-        connect_action(action, lambda value=value: pet.set_playback_speed(value))
-    return submenu
-
-
 def build_character_menu(menu: QMenu, pet, *, icons: bool = True) -> QMenu:
     submenu = add_submenu(menu, "切换角色", "character" if icons else None)
     group = QActionGroup(submenu)
@@ -706,40 +692,6 @@ def build_character_menu(menu: QMenu, pet, *, icons: bool = True) -> QMenu:
         submenu.addSeparator()
         add_action(submenu, "重命名当前角色…", None, rename, close_on_trigger=True)
     return submenu
-
-
-def add_proactive_menu(menu: QMenu, pet) -> None:
-    """主动识屏二级菜单（仅 Windows 且有聊天/视觉能力时显示）。"""
-    import sys as _sys
-    if _sys.platform != 'win32':
-        return
-    if getattr(pet, 'on_open_chat', None) is None:
-        return
-    from ..proactive import effective_proactive_config
-
-    sub = add_submenu(menu, "主动识屏", None)
-    pro_cfg = effective_proactive_config(pet.cfg.get('proactive_screen', {}))
-
-    def _toggle(text, checked, handler):
-        act = sub.addAction(text)
-        act.setCheckable(True)
-        act.setChecked(bool(checked))
-        act.toggled.connect(handler)
-        return act
-
-    _toggle('开启主动识屏', pro_cfg.get('enabled', False), pet.toggle_proactive_enabled)
-    _toggle('鼠标穿透时仍允许主动识屏', pro_cfg.get('allow_when_mouse_through', True),
-            lambda on: pet.set_proactive_option('allow_when_mouse_through', on))
-    _toggle('触发前先兆提示', pro_cfg.get('pre_cue', True),
-            lambda on: pet.set_proactive_option('pre_cue', on))
-    _toggle('仅当我闲置时触发', pro_cfg.get('require_idle', False),
-            lambda on: pet.set_proactive_option('require_idle', on))
-    _toggle('dry-run 验证模式', pro_cfg.get('dry_run', False),
-            lambda on: pet.set_proactive_option('dry_run', on))
-    sub.addSeparator()
-    open_settings = getattr(pet, 'on_open_modern_settings', None)
-    if open_settings is not None:
-        add_action(sub, '打开设置…', None, open_settings, close_on_trigger=True)
 
 
 def add_quiet_mode_menu(menu: QMenu, pet, *, icons: bool = True) -> QMenu:
@@ -844,20 +796,6 @@ def add_agent_link_menu(menu: QMenu, pet) -> None:
         _open_ai_integrate,
         close_on_trigger=True,
     )
-
-
-def build_size_menu(menu: QMenu, pet, *, icons: bool = True) -> QMenu:
-    submenu = add_submenu(menu, "大小", "size" if icons else None)
-    group = QActionGroup(submenu)
-    group.setExclusive(True)
-    for scale in catalog.SCALE_STEPS:
-        px = int(round(catalog.CANVAS_W * scale))
-        action = submenu.addAction(f"{px}px")
-        action.setCheckable(True)
-        action.setChecked(abs(pet.scale - scale) < 0.02)
-        group.addAction(action)
-        connect_action(action, lambda scale=scale: pet.change_scale(scale))
-    return submenu
 
 
 def add_drag_physics(menu: QMenu, pet, *, icons: bool = True):

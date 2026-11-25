@@ -41,18 +41,6 @@ from .settings_widgets import ModernSelect, SettingRow, ToggleSwitch
 #: 表示控件与配置不同量纲（配置存 0~1、控件按百分比显示）。
 _ROW_DEFAULT_PATHS: dict[str, str | tuple[str, float]] = {
     "file_interpret_enabled": "file_interpret.enabled",
-    # 主动识屏（嵌套 dict；preset 会在保存时按数值自动落为 custom）
-    "proactive_enabled": "proactive_screen.enabled",
-    "proactive_dry_run": "proactive_screen.dry_run",
-    "proactive_preset": "proactive_screen.preset",
-    "proactive_dwell": "proactive_screen.dwell_seconds",
-    "proactive_min_interval": "proactive_screen.min_request_interval_seconds",
-    "proactive_daily_cap": "proactive_screen.daily_cap",
-    "proactive_require_idle": "proactive_screen.require_idle",
-    "proactive_idle_seconds": "proactive_screen.min_idle_seconds",
-    "proactive_through": "proactive_screen.allow_when_mouse_through",
-    "proactive_pre_cue": "proactive_screen.pre_cue",
-    "proactive_free": "proactive_screen.prefer_free_provider",
     # Agent 联动音效（嵌套 dict）
     "agent_sound_enabled": "agent_link.sound_enabled",
     "agent_sound_volume": ("agent_link.sound_volume", 100),

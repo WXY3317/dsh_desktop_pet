@@ -106,16 +106,20 @@ DEFAULT_MENU_EASTER_EGG = {
     "avatar": "assets/big_blue_fat_fish/ojingjing.jpg",
     "image_dir": "assets/big_blue_fat_fish",
 }
-DEFAULT_QUICK_LAUNCH_APPS = [
-    {"name": "默认浏览器", "path": "", "kind": "default_browser"},
-]
 
 
 # 2026-09-23：右键菜单去掉「鼠标穿透」（该开关的唯一入口收敛到桌宠设置 + 托盘菜单），
-# 用户旧布局里残留的该节点在此一次性剔除——否则菜单编辑器会把它一直回存成「此平台
-# 不可用」，旧入口就没有干净去向（docs/SETTINGS-CHANGE-GATES.md「旧 key/旧入口有去向」）。
-# 同名 action id 若将来重新引入，删掉这里即可。
-_MENU_LAYOUT_DROPPED_ACTIONS = frozenset({"mouse_through"})
+# 以及后续删除的菜单项：用户旧布局里残留的节点在此一次性剔除。
+_MENU_LAYOUT_DROPPED_ACTIONS = frozenset({
+    "mouse_through",
+    "proactive_screen",
+    "todo_panel",
+    "weather",
+    "weather_cities",
+    "playback_speed",
+    "size",
+    "quick_launch",
+})
 
 
 def _drop_removed_menu_actions(nodes):
@@ -217,42 +221,6 @@ def _clean_menu_easter_egg(value):
         "hint": str(value.get("hint") or defaults["hint"]).strip()[:20],
         "avatar": avatar,
         "image_dir": image_dir,
-    }
-
-
-def _clean_quick_launch_apps(value):
-    if not isinstance(value, list):
-        return [dict(item) for item in DEFAULT_QUICK_LAUNCH_APPS]
-    cleaned = []
-    for item in value[:20]:
-        if not isinstance(item, dict):
-            continue
-        kind = str(item.get("kind") or "application")
-        path = str(item.get("path") or "").strip()
-        name = str(item.get("name") or "").strip()[:60]
-        if kind == "default_browser":
-            cleaned.append({"name": name or "默认浏览器", "path": "", "kind": "default_browser"})
-        elif path and name:
-            cleaned.append({"name": name, "path": path, "kind": "application"})
-    return cleaned
-
-
-def _default_proactive_screen_data() -> dict:
-    return {
-        "enabled": False,
-        "dry_run": False,
-        "preset": "balanced",
-        "allow_when_mouse_through": True,
-        "whitelist": [],
-        "dwell_seconds": 45,
-        "require_idle": False,
-        "min_idle_seconds": 30,
-        "cooldown_minutes": 5,
-        "daily_cap": 15,
-        "min_request_interval_seconds": 60,
-        "change_threshold": 8,
-        "prefer_free_provider": True,
-        "pre_cue": True,
     }
 
 
@@ -408,13 +376,6 @@ def _clean_agent_link_data(raw: Any) -> dict:
     # 布尔/百分比前身）：读入即丢弃，保存时不再写回，配置里不留死键。
     for dead_key in _AGENT_LINK_REMOVED_KEYS:
         result.pop(dead_key, None)
-    return result
-
-
-def _merge_proactive_screen_data(raw: Any) -> dict:
-    result = _default_proactive_screen_data()
-    if isinstance(raw, dict):
-        result.update(raw)
     return result
 
 
@@ -1190,7 +1151,6 @@ class Config:
             # 菜单不再挡住桌宠。想连点多个动作连播的用户手改成 true（菜单行为类
             # 偏好，与 mem_* 同口径：不进设置页，config.json 里改）。
             "anim_menu_stay_open": False,
-            "quick_launch_apps": [dict(item) for item in DEFAULT_QUICK_LAUNCH_APPS],
             "auto_hide_fullscreen": True,  # 全屏应用自动隐藏（Windows）
             # 允许桌宠跨屏（全局键、重启级）：开启后每块有桌宠的屏各一张合成窗，
             # 拖动可以跨显示器；关闭时全部桌宠只留在启动时那块屏。默认关 =
@@ -1305,17 +1265,11 @@ class Config:
             "network_probe_interval_seconds": 1.0,
             # 右键菜单「网络信息」入口显隐（弹窗只在打开时取一次数据，不轮询）。
             "network_info_menu_enabled": True,
-            "proactive_screen": _default_proactive_screen_data(),
             "agent_link": _default_agent_link_data(),
             "file_interpret": _default_file_interpret_data(),
             "chat_ui_style": "modern",  # modern / classic（仅聊天窗口保留双实现）
             "chat_follow_pet": False,  # 聊天窗口是否跟随桌宠移动
             "system_notifications_enabled": True,  # 对话完成/失败/需要授权时弹桌面系统通知
-            "todo_reminder_enabled": True,  # 待办提醒总开关
-            "todo_reminder_lead_minutes": 5,  # 待办提前提醒分钟数（0~60，0=不提前）
-            # 待办语音播报：复用语音报时服务的音频通道（音色/语速/音调/音量同报时），
-            # 故不新增独立的语音参数键。默认关闭（主动打扰型能力）。
-            "todo_reminder_speak": False,  # 待办提醒是否语音播报
             # 语音报时（edge-tts 在线 TTS + 台词/歌词每天整套换新、日内顺序轮换）
             "voice_chime_enabled": False,  # 语音报时总开关（默认关闭：主动打扰型功能，用户显式开启）
             "voice_chime_schedule": "hourly",  # hourly / every_30 / every_15 / every_5 / every_minute / custom
@@ -1377,25 +1331,13 @@ class Config:
             # 运行时状态：今天抽到几号 / 本轮抽过哪些 / 签册。放一个键里，
             # 免得为"今天抽了什么"新增四个顶层键。
             "divination_state": {},
-            # 天气（右键菜单「查看天气」/「天气城市」，issue #209）。**默认开**：
-            # 与报时/节日不同，它是纯拉取型——不点不发请求、不主动冒泡，默认关掉
-            # 只会让第一次点击撞上一句"功能已关闭"。默认**不猜城市**：气泡永远会
-            # 把城市名报出来，与其猜一个大概率不对的城市，不如给一句可执行的引导
-            # （"还没选天气城市：右键菜单 → 天气城市 → 添加城市…"）。
             # 全局快捷键（进程级，不随每宠不同）：空串 = 未绑定。
-            # 三个动作见 pet/hotkeys.py 的 ACTIONS；写进来时按 hotkey_spec 收成
+            # 动作见 pet/hotkeys.py 的 ACTIONS；写进来时按 hotkey_spec 收成
             # 规范形式，不认识的一律清空（配置里不存脏值）。
             "hotkey_open_settings": "",
             "hotkey_open_chat": "",
             "hotkey_look_screen": "",
             "hotkey_screen_capture": "",
-            "weather_enabled": True,  # 天气功能总开关
-            "weather_city": "",  # 当前城市（空 = 还没选，菜单会引导去添加）
-            "weather_city_list": [],  # 城市清单（全局，上限 12，见 weather.MAX_CITIES）
-            # 城市 → 中国天气网地区码。存在的意义是**同名城市**（朝阳 北京 / 辽宁）
-            # 的身份：只有名字时每次查询都会命中检索接口的第一条，用户选了第二项
-            # 也白选。机器维护（添加城市时写入），手改无害。
-            "weather_city_codes": {},
             **DEFAULT_COLLISION_SETTINGS,
             "media_prewarm": "balanced",  # full / balanced / minimal 素材首帧预热力度
             # 批10-A3：默认 32→8MB。预测式预热（批10-A1）落地后，首帧 LRU 只需
@@ -1576,7 +1518,6 @@ class Config:
             "shift_drag",
             "pet_opacity",
             "context_menu_appearance",
-            "quick_launch_apps",
             "menu_easter_egg",
             "anim_menu_stay_open",
             "auto_hide_fullscreen",
@@ -1631,9 +1572,6 @@ class Config:
             "chat_ui_style",
             "chat_follow_pet",
             "system_notifications_enabled",
-            "todo_reminder_enabled",
-            "todo_reminder_lead_minutes",
-            "todo_reminder_speak",
             "voice_chime_enabled",
             "chat_reply_voice_enabled",
             "chat_memory_enabled",
@@ -1675,10 +1613,6 @@ class Config:
             "divination_speak",
             "divination_hint",
             "divination_state",
-            "weather_enabled",
-            "weather_city",
-            "weather_city_list",
-            "weather_city_codes",
             "character_aliases",
             "character_profiles",
             "chat_always_on_top",
@@ -1716,8 +1650,6 @@ class Config:
                 # 默认（只对 _NULL_ACCEPTING_KEYS 生效，口径见该常量）。
                 continue
             self.data[key] = value
-        if "proactive_screen" in raw:
-            self.data["proactive_screen"] = _merge_proactive_screen_data(raw["proactive_screen"])
         if "agent_link" in raw:
             self.data["agent_link"] = _merge_agent_link_data(raw["agent_link"])
         if "file_interpret" in raw:
@@ -2024,7 +1956,6 @@ class Config:
         # 动画菜单连播（#221）：布尔走 _bool_or_default（防手写 "false" 被当开）
         self.data["anim_menu_stay_open"] = _bool_or_default(
             self.data.get("anim_menu_stay_open"), False)
-        self.data["quick_launch_apps"] = _clean_quick_launch_apps(self.data.get("quick_launch_apps"))
         # 全局快捷键：收成规范形式（顺序/大小写统一），不认识/残缺 → 空串。
         # 归一化放在这里而不是只靠设置页，是因为配置文件可能被手改。
         from . import hotkey_spec as _hotkey_spec
@@ -2087,10 +2018,6 @@ class Config:
         self.data["idle_low_fps_threshold"] = _float_or_default(self.data.get("idle_low_fps_threshold"), 30.0, 1.0, 3600.0)
         # 上游 #60 系统通知开关：同规防字符串布尔误开（bool("false") is True）。
         self.data["system_notifications_enabled"] = _bool_or_default(self.data.get("system_notifications_enabled"), True)
-        # 待办提醒：开关同规防字符串布尔误开；提前量钳到 [0, 60] 分钟（0=不提前）。
-        self.data["todo_reminder_enabled"] = _bool_or_default(self.data.get("todo_reminder_enabled"), True)
-        self.data["todo_reminder_lead_minutes"] = int(_float_or_default(self.data.get("todo_reminder_lead_minutes"), 5.0, 0.0, 60.0))
-        self.data["todo_reminder_speak"] = _bool_or_default(self.data.get("todo_reminder_speak"), False)
         # 免打扰（issue #208）：默认时长归一到一个合法档位（手改成 7 分钟不该让
         # 菜单里一个勾选项都对不上）；布尔键同族同规，防手改字符串布尔误开。
         self.data["quiet_minutes_default"] = normalize_quiet_minutes(
@@ -2110,21 +2037,6 @@ class Config:
         # 负值则会退化成"连 0 字节进程都要折腾"。
         self.data["mem_skip_foreground"] = _bool_or_default(self.data.get("mem_skip_foreground"), True)
         self.data["mem_min_size_mb"] = _float_or_default(self.data.get("mem_min_size_mb"), 50.0, 0.0, 8192.0)
-        # 天气四键（issue #209 + 终审 M1）：布尔走 _bool_or_default（防字符串
-        # "false" 被 bool() 误开）；城市名/清单只做**幂等**的存储归一化（宽窄字符、
-        # 空白、长度），**不剥行政区后缀**——剥离不幂等，每次保存别的设置都会再剥
-        # 一层（景德镇市 → 景德镇 → 景德），「新乡」「景德镇」这类真名也会被裁掉。
-        # 后缀容错只在查询侧做（weather.city_name_variants）。
-        from .weather import (
-            normalize_city_codes,
-            normalize_city_list,
-            normalize_city_name,
-        )
-
-        self.data["weather_enabled"] = _bool_or_default(self.data.get("weather_enabled"), True)
-        self.data["weather_city"] = normalize_city_name(self.data.get("weather_city"))
-        self.data["weather_city_list"] = normalize_city_list(self.data.get("weather_city_list"))
-        self.data["weather_city_codes"] = normalize_city_codes(self.data.get("weather_city_codes"))
         self.data["agent_link"] = _clean_agent_link_data(self.data.get("agent_link"))
         # 音乐关联 / 消费统计（#129 新增的 5 键）：此前只在默认值与 reload 白名单
         # 里登记、没进归一化——手改成脏值后数值键会让设置页构造直接抛
@@ -2289,7 +2201,6 @@ class Config:
             "self_talk_voice_precache_enabled",
             "context_menu_appearance",
             "context_menu_layout",
-            "quick_launch_apps",
             "menu_easter_egg",
             "anim_menu_stay_open",
             "click_sound_enabled",
@@ -2311,9 +2222,6 @@ class Config:
             "spawn_inherit_size",
             "spawn_scale",
             "spawn_inherit_dynamic_island",
-            "todo_reminder_enabled",
-            "todo_reminder_lead_minutes",
-            "todo_reminder_speak",
             "quiet_minutes_default",
             "quiet_also_on_fullscreen",
             "music_sing_enabled",
@@ -2331,10 +2239,6 @@ class Config:
             "character_profiles",
             "chat_always_on_top",
             "dynamic_island",
-            "weather_enabled",
-            "weather_city",
-            "weather_city_list",
-            "weather_city_codes",
             "island_metrics",
             "game_fps_target_mode",
             "game_fps_process",

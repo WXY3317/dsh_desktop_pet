@@ -12,15 +12,8 @@ from PySide6.QtWidgets import QMenu, QWidgetAction
 
 from ..config import DEFAULT_MENU_EASTER_EGG
 from .. import features as features_mod
-from ..weather.menu import (
-    WEATHER_DISABLED_REASON,
-    add_show_weather,
-    add_weather_cities,
-    weather_menu_enabled,
-)
 from .fun_entry import add_ojingjing_entry
 from .icons import custom_file_menu_icon, vector_menu_icon
-from .quick_launch import add_quick_launch_menu, configured_quick_apps
 from .shared import (
     MUSIC_ALIGN_DISABLED_REASON,
     NETWORK_INFO_DISABLED_REASON,
@@ -52,7 +45,6 @@ from .shared import (
     add_music_quit,
     add_no_move,
     add_on_top,
-    add_proactive_menu,
     add_quiet_mode_menu,
     add_quit,
     add_return_corner,
@@ -63,8 +55,6 @@ from .shared import (
     network_info_menu_enabled,
     build_animation_categories,
     build_character_menu,
-    build_size_menu,
-    build_speed_menu,
     codex_app_installed,
     CODEX_APP_MISSING_REASON,
 )
@@ -73,8 +63,8 @@ from .shared import (
 ACTION_LABELS = {
     "ojingjing": "厉害了我的鲸", "chat": "AI 对话", "look_screen": "看看屏幕",
     "screen_capture": "截图提问",
-    "animations_hub": "播放动画", "character": "切换角色", "playback_speed": "播放速率",
-    "size": "大小", "drag_physics": "拖动物理", "no_move": "不移动",
+    "animations_hub": "播放动画", "character": "切换角色",
+    "drag_physics": "拖动物理", "no_move": "不移动",
     "on_top": "窗口置顶", "autostart": "开机自启",
     "return_corner": "回到右下角", "hide_pet": "隐藏桌宠",
     "spawn_pet": "生小肥鱼", "clear_spawned_pets": "退出子肥鱼",
@@ -87,14 +77,12 @@ ACTION_LABELS = {
     "music_open_soda": "打开汽水音乐并播放",
     "music_lyric_align": "歌词对齐",
     "agent_cost": "显示本轮消费",
-    "quick_launch": "快捷启动", "balance": "DeepSeek 余额",
+    "balance": "DeepSeek 余额",
     "memory_trim": "回收内存",
     "harness": "启动 DeepSeek Harness", "deepseek_web": "打开网页版 DeepSeek",
     "chatgpt_web": "打开网页版 ChatGPT", "codex_app": "打开 Codex 应用",
     "github_project": "GitHub 项目页", "agent_link": "接入 AI…",
-    "proactive_screen": "主动识屏", "todo_panel": "待办提醒",
     "quiet_mode": "免打扰",
-    "weather": "查看天气", "weather_cities": "天气城市",
     "network_info": "网络信息",
     "modern_settings": "桌宠设置", "quit": "退出",
 }
@@ -108,8 +96,8 @@ Enablement = Callable[[object], bool]
 ACTION_ICONS = {
     "ojingjing": "pet", "chat": "chat", "look_screen": "screen",
     "screen_capture": "size",
-    "animations_hub": "play", "character": "character", "playback_speed": "speed",
-    "size": "size", "drag_physics": "physics", "no_move": "pause",
+    "animations_hub": "play", "character": "character",
+    "drag_physics": "physics", "no_move": "pause",
     "on_top": "pin", "autostart": "autostart",
     "return_corner": "corner", "hide_pet": "hide",
     "spawn_pet": "spawn", "clear_spawned_pets": "clear",
@@ -118,13 +106,11 @@ ACTION_ICONS = {
     "music": "play", "music_pause": "pause", "music_open_netease": "play",
     "music_open_qqmusic": "play", "music_open_kugou": "play",
     "music_open_soda": "play", "music_lyric_align": "play",
-    "quick_launch": "application", "balance": "balance", "harness": "harness",
+    "balance": "balance", "harness": "harness",
     "memory_trim": "clear",
     "deepseek_web": "web", "chatgpt_web": "web", "codex_app": "application",
     "github_project": "web", "agent_link": "automation",
-    "proactive_screen": "screen", "todo_panel": "todo",
     "quiet_mode": "pause",
-    "weather": "weather", "weather_cities": "weather",
     "network_info": "web",
     "modern_settings": "settings", "quit": "quit",
     "voice_chime_now": "chat", "voice_chime_toggle": "chat",
@@ -175,14 +161,6 @@ def _memory_trim_available(_pet) -> bool:
     return memory_trim.is_supported()
 
 
-# 「查看天气 / 天气城市」的判据与原因文案收在共享建造器模块（`weather_menu`），
-# 这里只做转发：开关真值只有一份，注册表的 enabled 与建造器写的 tooltip 同源。
-# （历史背景：旧版扁平菜单曾直调建造器绕过注册表，门只写在注册表上就会漏；
-# 旧版菜单已于 2026-10-08 退役，但"判定收在建造器里"的口径保持不动。）
-_WEATHER_DISABLED_REASON = WEATHER_DISABLED_REASON
-_weather_enabled = weather_menu_enabled
-
-
 def _music_align_ready(pet) -> bool:
     """「歌词对齐」判据的转发（实现与原因文案在 ``shared.music_align_ready``）。
 
@@ -206,10 +184,6 @@ def _build_animations(menu, pet):
 
 def _build_settings(menu, pet):
     return add_action(menu, "桌宠设置", "settings", pet.on_open_modern_settings, close_on_trigger=True)
-
-
-def _build_todo_panel(menu, pet):
-    return add_action(menu, "待办提醒", "todo", pet.on_open_todo_panel, close_on_trigger=True)
 
 
 def _build_voice_chime_now(menu, pet):
@@ -299,8 +273,6 @@ class MenuActionRegistry:
             ),
             "animations_hub": MenuActionSpec(_build_animations),
             "character": MenuActionSpec(lambda menu, pet: build_character_menu(menu, pet)),
-            "playback_speed": MenuActionSpec(lambda menu, pet: build_speed_menu(menu, pet)),
-            "size": MenuActionSpec(lambda menu, pet: build_size_menu(menu, pet)),
             "drag_physics": MenuActionSpec(add_drag_physics),
             "no_move": MenuActionSpec(add_no_move),
             "on_top": MenuActionSpec(add_on_top),
@@ -339,11 +311,6 @@ class MenuActionRegistry:
                 _callback_available("trigger_golden_spin"),
             ),
             "edge_probe": MenuActionSpec(add_edge_probe),
-            "quick_launch": MenuActionSpec(
-                lambda menu, pet: add_quick_launch_menu(menu, pet.cfg),
-                enabled=lambda pet: bool(configured_quick_apps(pet.cfg)),
-                disabled_reason="尚未配置快捷启动应用",
-            ),
             "balance": MenuActionSpec(add_balance, _callback_available("on_show_balance")),
             # harness 属系统工具模块：可用性按**构建变体能力**判（no-chat 变体
             # 不出场是既有语义，test_sprite_menu_parity 钉着），不再误绑 chat 的
@@ -363,18 +330,11 @@ class MenuActionRegistry:
             ),
             "github_project": MenuActionSpec(_build_github, lambda _pet: False),
             "agent_link": MenuActionSpec(add_agent_link_menu),
-            "proactive_screen": MenuActionSpec(
-                add_proactive_menu,
-                lambda pet: sys.platform == "win32" and callable(getattr(pet, "on_open_chat", None)),
-            ),
             # 免打扰：进程级状态，任何宿主（PetWindow / SpriteMenuFacade）都可用，
             # 不做能力判定——菜单里永远给得出入口，用户不必先找开关。
             "quiet_mode": MenuActionSpec(add_quiet_mode_menu),
             "modern_settings": MenuActionSpec(
                 _build_settings, _callback_available("on_open_modern_settings")
-            ),
-            "todo_panel": MenuActionSpec(
-                _build_todo_panel, _callback_available("on_open_todo_panel")
             ),
             "voice_chime_now": MenuActionSpec(
                 _build_voice_chime_now, _callback_available("on_voice_chime_now")
@@ -390,20 +350,6 @@ class MenuActionRegistry:
             ),
             "divination_draw": MenuActionSpec(
                 _build_divination_draw, _callback_available("on_divination_draw")
-            ),
-            # 天气：回调缺失 = 能力不可用（隐藏）；开关关掉 = 运行时置灰、位置保留
-            # （CONTEXT.md 的 Capability Unavailable / Runtime Disabled 口径）。
-            "weather": MenuActionSpec(
-                add_show_weather,
-                _callback_available("on_show_weather"),
-                enabled=_weather_enabled,
-                disabled_reason=_WEATHER_DISABLED_REASON,
-            ),
-            "weather_cities": MenuActionSpec(
-                add_weather_cities,
-                _callback_available("on_show_weather"),
-                enabled=_weather_enabled,
-                disabled_reason=_WEATHER_DISABLED_REASON,
             ),
             "network_info": MenuActionSpec(
                 add_network_info,
