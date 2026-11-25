@@ -37,34 +37,10 @@ DEFAULT_SELF_TALK_BUBBLE_STYLE = "classic_top"
 # 抽一条。默认 30%——图片目录常有几十张图，若与文本等权随机会让图片彻底压过文本
 # （实测某配置 24 图 + 5 句 → 出图 82.8%，点击几乎总是弹图）。
 DEFAULT_SELF_TALK_IMAGE_CHANCE = 30
-# 免打扰（issue #208）时长档位（分钟）：右键菜单四档与设置页「默认时长」共用这
-# 一份列表——**唯一来源**，两处各抄一份迟早漂移。
-QUIET_MINUTE_CHOICES = (15, 30, 60, 120)
-DEFAULT_QUIET_MINUTES = 30
-DEFAULT_QUIET_ALSO_ON_FULLSCREEN = True
-# 免打扰暂存队列上限：溢出丢最旧（规格硬要求）。
-QUIET_QUEUE_LIMIT = 20
 # 场景卡字段上限（spec：场景描述 ≤500 字符、在场人物 ≤600 字符）。
 # 配置清洗与设置页编辑窗共用这一份，避免两处各写一个数字。
 ROLEPLAY_SCENE_MAX_CHARS = 500
 ROLEPLAY_CAST_MAX_CHARS = 600
-
-
-def normalize_quiet_minutes(value) -> int:
-    """把任意输入归一到一个合法档位（手改 config / 陈旧值都不至于让菜单空掉）。
-
-    非法值回落默认档；合法整数取**最近的档**（60 → 60，45 → 30/60 取近者），
-    保证消费方（菜单/设置页/倒计时）永远拿到 ``QUIET_MINUTE_CHOICES`` 里的值。
-    OverflowError 与 ``_float_or_default`` 同规：json 里 400 位数字串会解析成
-    Python 大整数，``float()`` 直接抛——不接住就是 Config() 构造失败、启动崩。
-    """
-    try:
-        minutes = float(value)
-    except (TypeError, ValueError, OverflowError):
-        return DEFAULT_QUIET_MINUTES
-    if minutes != minutes or minutes <= 0:  # NaN / 非正数
-        return DEFAULT_QUIET_MINUTES
-    return int(min(QUIET_MINUTE_CHOICES, key=lambda choice: (abs(choice - minutes), choice)))
 
 
 DEFAULT_DIALOGUE_PHRASES = {}
@@ -625,7 +601,6 @@ def _default_dynamic_island_data() -> dict:
         "icon": "auto",
         "click_action": "expand",  # expand（展开卡片）/ toggle_pet（切换显隐，旧行为）
         "hidden_chat": True,  # 桌宠隐藏时：单击岛弹对话气泡；AI 回复到达时岛上弹预览
-        "event_effects": True,  # 事件动效：AI 回复/余额刷新/峰谷切换弹跳
         "edge_dock": True,  # 拖到屏幕边缘收成细条，鼠标靠近滑出
         "dock_edge": "none",  # none / top / bottom / left / right（拖拽落点写入）
         "collision_enabled": True,  # 果冻墙：岛注册为静态碰撞体，肥鱼撞到会弹开
@@ -698,7 +673,8 @@ def _clean_dynamic_island_data(value) -> dict:
     result["click_action"] = click_action if click_action in {"expand", "toggle_pet"} else "expand"
     # 布尔键必须用 _bool_or_default：bool("false") is True，字符串/None
     # 会被误翻（同文件既有规则）；int 0/1 是旧配置的合法布尔编码，先归一
-    for _key in ("event_effects", "edge_dock", "collision_enabled", "hidden_chat"):
+    result.pop("event_effects", None)
+    for _key in ("edge_dock", "collision_enabled", "hidden_chat"):
         _v = result[_key]
         if isinstance(_v, int) and not isinstance(_v, bool):
             _v = bool(_v)
@@ -1111,13 +1087,9 @@ class Config:
             "screen_name": None,
             "facing": "left",
             "scale": catalog.DEFAULT_SCALE,
-            "spawn_inherit_size": True,  # 生小肥鱼继承主肥鱼大小（False 用 spawn_scale）
-            "spawn_scale": catalog.DEFAULT_SCALE,  # 关闭继承时生小肥鱼使用的尺寸
-            "spawn_inherit_dynamic_island": False,  # 生小肥鱼继承主肥鱼灵动岛（默认关=不开灵动岛）
             "user_customized": False,  # 批 C：仅当用户在该子肥鱼自己的设置界面保存过才置真
             "on_top": True,
             "show_dock_icon": True,
-            "no_move": False,
             "character": catalog.DEFAULT_CHARACTER,
             "playback_speed": 1.0,
             "animation_gap_seconds": DEFAULT_ANIMATION_GAP_SECONDS,
@@ -1158,10 +1130,6 @@ class Config:
             # 拖动可以跨显示器；关闭时全部桌宠只留在启动时那块屏。默认关 =
             # 单显示器用户与旧行为逐位相同（见 overlay_shell._cross_screen_allowed）。
             "allow_cross_screen": False,
-            # 免打扰（issue #208）：右键菜单四档时长的默认档 + 全屏应用时自动等效
-            # 免打扰。二者只描述**偏好**，当前是否在免打扰是运行态、不落盘。
-            "quiet_minutes_default": DEFAULT_QUIET_MINUTES,
-            "quiet_also_on_fullscreen": DEFAULT_QUIET_ALSO_ON_FULLSCREEN,
             "click_sound_enabled": True,  # 点击 Q 弹音效
             "click_sound_pack": _default_click_sound_pack(),
             "click_sound_volume": 0.70,
@@ -1169,7 +1137,6 @@ class Config:
             "throw_strength": "standard",  # gentle / standard / strong / crazy
             "idle_low_fps_enabled": False,  # 闲置降帧（灰度默认关）：长时间无交互时动画隔帧呈现
             "idle_low_fps_threshold": 30.0,  # 闲置阈值（秒）：超过该时长无交互且窗口可见才降帧
-            "click_show_balance": False,  # 点击显示 DeepSeek 余额
             "click_show_self_talk": False,  # 点击随机显示自定义自言自语
             "self_talk_speak_enabled": False,  # 点击自言自语同句朗读（复用语音报时音频通道，默认关）
             "self_talk_voice_precache_enabled": False,  # 台词/点击绑定本地语音预缓存（需本机 TTS 服务，默认关）
@@ -1485,11 +1452,7 @@ class Config:
             "scale",
             "on_top",
             "show_dock_icon",
-            "no_move",
             "character",
-            "spawn_inherit_size",
-            "spawn_scale",
-            "spawn_inherit_dynamic_island",
             "user_customized",
             "playback_speed",
             "animation_gap_seconds",
@@ -1521,8 +1484,6 @@ class Config:
             "menu_easter_egg",
             "anim_menu_stay_open",
             "auto_hide_fullscreen",
-            "quiet_minutes_default",
-            "quiet_also_on_fullscreen",
             "click_sound_enabled",
             "click_sound_pack",
             "click_sound_volume",
@@ -1530,7 +1491,6 @@ class Config:
             "throw_strength",
             "idle_low_fps_enabled",
             "idle_low_fps_threshold",
-            "click_show_balance",
             "click_show_self_talk",
             "self_talk_speak_enabled",
             "self_talk_voice_precache_enabled",
@@ -1944,9 +1904,6 @@ class Config:
         self.data["self_talk_voice_precache_enabled"] = _bool_or_default(self.data.get("self_talk_voice_precache_enabled"), False)
         self.data["cursor_hidden_passthrough"] = _bool_or_default(self.data.get("cursor_hidden_passthrough"), True)
         self.data["allow_cross_screen"] = _bool_or_default(self.data.get("allow_cross_screen"), False)
-        self.data["spawn_inherit_size"] = _bool_or_default(self.data.get("spawn_inherit_size"), True)
-        self.data["spawn_scale"] = _float_or_default(self.data.get("spawn_scale"), catalog.DEFAULT_SCALE, 0.1, 4.0)
-        self.data["spawn_inherit_dynamic_island"] = _bool_or_default(self.data.get("spawn_inherit_dynamic_island"), False)
         self.data["show_dock_icon"] = bool(self.data.get("show_dock_icon", True))
         self.data["context_menu_layout"] = _clean_menu_layout_override(self.data.get("context_menu_layout"))
         self.data["context_menu_appearance"] = _clean_menu_appearance(self.data.get("context_menu_appearance"))
@@ -2015,14 +1972,6 @@ class Config:
         self.data["idle_low_fps_threshold"] = _float_or_default(self.data.get("idle_low_fps_threshold"), 30.0, 1.0, 3600.0)
         # 上游 #60 系统通知开关：同规防字符串布尔误开（bool("false") is True）。
         self.data["system_notifications_enabled"] = _bool_or_default(self.data.get("system_notifications_enabled"), True)
-        # 免打扰（issue #208）：默认时长归一到一个合法档位（手改成 7 分钟不该让
-        # 菜单里一个勾选项都对不上）；布尔键同族同规，防手改字符串布尔误开。
-        self.data["quiet_minutes_default"] = normalize_quiet_minutes(
-            self.data.get("quiet_minutes_default", DEFAULT_QUIET_MINUTES)
-        )
-        self.data["quiet_also_on_fullscreen"] = _bool_or_default(
-            self.data.get("quiet_also_on_fullscreen"), DEFAULT_QUIET_ALSO_ON_FULLSCREEN
-        )
         # 黄金回旋 / 边缘探头：与其它布尔键同规，防手改字符串布尔误开。
         self.data["golden_spin_on_click"] = _bool_or_default(self.data.get("golden_spin_on_click"), False)
         self.data["golden_spin_direct"] = _bool_or_default(self.data.get("golden_spin_direct"), False)
@@ -2216,11 +2165,6 @@ class Config:
             "first_frame_cache_max_mb",
             "predict_prewarm_lead_ms",
             "ffmpeg_recycle_minutes",
-            "spawn_inherit_size",
-            "spawn_scale",
-            "spawn_inherit_dynamic_island",
-            "quiet_minutes_default",
-            "quiet_also_on_fullscreen",
             "music_sing_enabled",
             "music_sing_grace_seconds",
             "music_lyric_enabled",

@@ -116,26 +116,9 @@ _CAPTURE_SNAPSHOT: dict[Path, bool] = {}
 COMMAND_FILENAME = "overlay-settings-command.json"
 COMMAND_VERSION = 1
 
-# 已知指令：设置页「一键退出子肥鱼」（全部子肥鱼 / 指定 slot 身份）、
-# 「恢复默认设置」后的运行态对齐（issue #220 M10：位置回默认落位等，
-# 见 pet/settings_reset_defaults.py）、以及 G1b 新增的**每宠档案恢复默认**
-# （``profile_reset``：偏好/尺寸/角色的运行态同步，**保留位置**）。
-CMD_EXIT_SPAWNED_PETS = "exit_spawned_pets"
 CMD_APPLY_SETTINGS_RESET = "apply_settings_reset"
-#: G1b：**每宠档案**（slot 作用域）的「恢复默认」运行态同步。
-#:
-#: 为什么必须是**独立**指令而不是复用 ``apply_settings_reset``：后者的语义就是
-#: "位置回默认落位"（消费者按它重摆窗口），而本宠 reset 的口径是**保留位置**
-#: （``docs/PRODUCT-NEXT-STEPS-SPEC-2026-10-09.md`` §五：位置不属"恢复默认"，"回到
-#: 默认落位"是独立操作）。复用会当场把这只宠搬走，与档案里保留下来的位置键矛盾；
-#: 给旧指令加 ``preserve_position`` 之类的开关同样不行——过渡期在跑的老消费者会
-#: **忽略**未知字段而照旧重定位（最坏情况：用户没要求却被搬家）。
-#:
-#: OverlayShell 已接子 slot；slot0 明确失败结束而非无限阻塞队列。
-#: AppShell 的档案 reset 消费仍属后续整合，不把新命令误当旧 reset。
 CMD_PROFILE_RESET = "profile_reset"
-KNOWN_COMMANDS = frozenset(
-    {CMD_EXIT_SPAWNED_PETS, CMD_APPLY_SETTINGS_RESET, CMD_PROFILE_RESET})
+KNOWN_COMMANDS = frozenset({CMD_APPLY_SETTINGS_RESET, CMD_PROFILE_RESET})
 
 
 # 指令保鲜窗口：超过即视为"写下时主进程不在跑"。

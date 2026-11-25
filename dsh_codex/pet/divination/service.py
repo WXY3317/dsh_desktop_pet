@@ -242,15 +242,12 @@ class DivinationService:
 
     # ------------------------------------------------------------ 输出
     def _bubble(self, text: str) -> None:
-        """桌宠气泡。门禁与降级口径照抄节日提醒（免打扰判定必须在可见性之前）。"""
+        """桌宠气泡。"""
         if not text:
             return
         from .. import window_alerts
         app = self._app
         win = getattr(app, "win", None)
-        if win is not None and window_alerts.quiet_blocked(win):
-            window_alerts.defer_quiet(text)
-            return
         if win is not None and win.isVisible():
             if window_alerts.sprite_in_flight(win):
                 return

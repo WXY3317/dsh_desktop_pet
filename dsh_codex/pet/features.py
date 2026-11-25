@@ -397,8 +397,6 @@ FEATURES: dict[str, FeatureSpec] = {
             "island_metrics",
             "network_probe_interval_seconds",
             "network_info_menu_enabled",
-            "spawn_inherit_dynamic_island",
-            "click_show_balance",
             "game_fps_target_mode",
             "game_fps_process",
             "balance_refresh_minutes",

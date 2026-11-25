@@ -308,11 +308,6 @@ class BehaviorController:
         self.margin = margin
         self.min_distance = min_distance
         self.max_distance = max_distance
-        # 不移动开关（菜单/config 写入口）：移动桶并入动作池（window.py
-        # _pick_next 的 no_move 语义）
-        self.no_move = False
-        # 动画间隔（config animation_gap_seconds，壳 _sync_sprite_settings 注入）：
-        # 动作/移动播完后强制插入一段待机/转向氛围步（M5d，window.py:2561-2576）
         self._animation_gap_seconds = 0.0
         # 预测式预热（批10-A1 语义移植）：每 sprite 一个 PredictivePrewarm
         # （预测是按 sprite 的素材池掷的，控制器级共享会跨池串名）。
@@ -1392,8 +1387,8 @@ class BehaviorController:
         else:
             action = STATE_MOVE
         if action == STATE_MOVE:
-            if self.no_move or not self._plan_move(sprite, st, cats):
-                # 不移动/移动失败回退动作池（window.py:2735 语义，acts 空回待机）
+            if not self._plan_move(sprite, st, cats):
+                # 移动失败回退动作池（window.py:2735 语义，acts 空回待机）
                 self._enter_acts(sprite, st, cats)
             return
         # 朝向闸门（window.py:2735-2745）：需要纠正朝向时一律播转向；
@@ -1443,7 +1438,7 @@ class BehaviorController:
         """执行预测产物（window.py _play_roll 语义）：move 名走移动计划
         （失败回退动作池）；其余按归属池进入对应状态。"""
         if name in cats["moves"]:
-            if self.no_move or not self._plan_move(sprite, st, cats, anim_override=name):
+            if not self._plan_move(sprite, st, cats, anim_override=name):
                 self._enter_acts(sprite, st, cats)
             return
         if name in cats["turns"] and cats["turns"]:

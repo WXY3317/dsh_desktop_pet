@@ -105,6 +105,9 @@ ROW_ALIASES: dict[str, tuple[str, ...]] = {
     #    「屏」在不收之列（会把「屏幕」类行全灌进来），两个词都指向唯一那张跨屏开关。
     "副屏": ("cross_screen",),
     "多屏": ("cross_screen",),
+    "切换角色": ("character",),
+    "重命名": ("character",),
+    "改名": ("character",),
     # ③ **域名的搜索**：侧栏域的名字不进索引（`SETTINGS_DOMAIN_NAV` 是导航标签，
     #    不是行文案），于是照着侧栏念域名的人 0 命中。每个域名指到该域里最有代表性的
     #    那一行，理由逐条写：
@@ -115,7 +118,7 @@ ROW_ALIASES: dict[str, tuple[str, ...]] = {
     #    同时避开已由「密钥」占着的 `api_key`）；域名里的「对话」半边由「对话窗口」行兜住。
     #    键写小写：查询在 ``find_matches`` 里已 lowered，别名表按小写比对（同 ``dry-run``）。
     "ai 与对话": ("provider_list", "chat_ui_style"),
-    "自动化与联动": ("quiet_minutes_default",),
+    "自动化与联动": ("dialogue_mode",),
     #    文件识别 = 「拖文件后询问解读」（该域只有 2 行，它就是整个域的功能本体，
     #    「进度汇报间隔」是它的从属参数）。
     "文件识别": ("file_interpret_enabled",),

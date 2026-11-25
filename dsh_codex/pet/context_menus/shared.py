@@ -671,107 +671,6 @@ def build_animation_categories(
         )
 
 
-def build_character_menu(menu: QMenu, pet, *, icons: bool = True) -> QMenu:
-    submenu = add_submenu(menu, "切换角色", "character" if icons else None)
-    group = QActionGroup(submenu)
-    group.setExclusive(True)
-    current = str(pet.cfg.get("character", catalog.DEFAULT_CHARACTER))
-    for character_id in catalog.list_available_characters():
-        alias_fn = getattr(pet.cfg, 'character_alias', None)
-        alias = alias_fn(character_id) if callable(alias_fn) else ''
-        label = alias or catalog.character_display_name(character_id)
-        action = submenu.addAction(label)
-        action.setCheckable(True)
-        action.setChecked(character_id == current)
-        group.addAction(action)
-        action.setProperty("closeOnTrigger", True)
-        connect_action(action, lambda character_id=character_id: pet.request_switch_character(character_id))
-    # 角色显示名别名（空名恢复默认）
-    rename = getattr(pet, "rename_character", None)
-    if callable(rename):
-        submenu.addSeparator()
-        add_action(submenu, "重命名当前角色…", None, rename, close_on_trigger=True)
-    return submenu
-
-
-def add_quiet_mode_menu(menu: QMenu, pet, *, icons: bool = True) -> QMenu:
-    """「免打扰」子菜单：四档时长 + 提前结束，开启期间显示剩余时间。
-
-    为什么是一个 id 挂子菜单（同 ``add_harness`` / ``add_music_lyric_align``）：
-    菜单模板与用户自己编排过的布局里只会出现 ``quiet_mode`` 这一个 id，新增 id
-    对老布局不生效。
-
-    状态是**进程级**的（``quiet_mode.shared_quiet_state()``）：多宠共享一份，
-    任何一只的菜单开/关都作用于全部窗口——抑制本就是进程级的（issue #208）。
-    时长档位取自 ``config.QUIET_MINUTE_CHOICES``，"默认"那一档由
-    ``quiet_minutes_default`` 决定（设置页可改，这里只读不写）。
-    """
-    from .. import quiet_mode
-    from ..config import QUIET_MINUTE_CHOICES
-
-    state = quiet_mode.shared_quiet_state()
-    active = state.manual_active()
-    remaining = state.remaining_label()
-    default_minutes = quiet_mode.normalize_quiet_minutes(
-        pet.cfg.get("quiet_minutes_default", quiet_mode.DEFAULT_QUIET_MINUTES)
-    )
-    submenu = add_submenu(
-        menu,
-        f"免打扰 · 剩余 {remaining}" if active else "免打扰",
-        "pause" if icons else None,
-    )
-    for minutes in QUIET_MINUTE_CHOICES:
-        label = quiet_mode.quiet_duration_label(minutes)
-        if minutes == default_minutes:
-            label += "（默认）"
-        if active and minutes == state.started_minutes():
-            label += " · 进行中"
-        add_action(
-            submenu, label, None,
-            lambda minutes=minutes: quiet_mode.shared_quiet_state().start(minutes),
-            close_on_trigger=True,
-        )
-    submenu.addSeparator()
-    end_action = add_action(
-        submenu,
-        f"提前结束（剩余 {remaining}）" if active else "提前结束",
-        None,
-        lambda: end_quiet_mode(pet),
-        close_on_trigger=True,
-    )
-    # 未在免打扰中时置灰而不是整条隐藏：菜单结构不随状态变形（同
-    # registry._music_lyric_configured 的取舍），用户也能一眼看到入口在哪。
-    end_action.setEnabled(bool(active))
-    return submenu
-
-
-def end_quiet_mode(pet) -> list[str]:
-    """提前结束免打扰并汇报暂存提醒（返回本轮待汇报的提醒文案）。
-
-    与到期、退出全屏走**同一条交付链**：``end_now``（只停止计时）→
-    ``take_report``（取快照）→ 汇报成功才 ``ack_report``（排空）。交付失败时
-    暂存原样保留，交给进程级轮询表在目标可用时重试——先排空再丢弃是不允许的。
-
-    走 ``pet`` 的宿主面汇报：菜单建造器的 pet 既可能是 PetWindow 也可能是
-    overlay 的 SpriteMenuFacade，两者都有气泡/提醒面（由 window_alerts 择优）。
-    """
-    from .. import quiet_mode
-    from .. import window_alerts
-
-    state = quiet_mode.shared_quiet_state()
-    state.end_now()
-    items = state.take_report()
-    if items is None:
-        # 仍处于（全屏等效）免打扰：此刻不该汇报，退出全屏时由轮询表接手。
-        return []
-    if not items:
-        state.ack_report()
-        return []
-    if window_alerts.report_quiet_summary(pet, items):
-        state.ack_report()
-    return list(items)
-
-
 def add_agent_link_menu(menu: QMenu, pet) -> None:
     """原「Agent 联动」菜单入口：改为打开设置「接入 AI」（CrossPet 钩子接入）。
 
@@ -796,23 +695,6 @@ def add_agent_link_menu(menu: QMenu, pet) -> None:
         _open_ai_integrate,
         close_on_trigger=True,
     )
-
-
-def add_drag_physics(menu: QMenu, pet, *, icons: bool = True):
-    action = add_action(menu, "拖动物理", "physics" if icons else None)
-    action.setCheckable(True)
-    action.setChecked(pet.drag_physics)
-    action.toggled.connect(lambda enabled, pet=pet: pet.set_drag_physics(enabled))
-    return action
-
-
-def add_return_corner(menu: QMenu, pet, *, icons: bool = True):
-    return add_action(menu, "回到右下角", "corner" if icons else None, pet.go_default_corner)
-
-
-def add_hide_pet(menu: QMenu, pet, *, icons: bool = True):
-    # close_on_trigger：隐藏后菜单随之关闭，避免菜单悬空无法找回桌宠
-    return add_action(menu, "隐藏桌宠", "hide" if icons else None, pet.hide, close_on_trigger=True)
 
 
 def network_info_menu_enabled(pet) -> bool:
@@ -856,104 +738,6 @@ def add_balance(menu: QMenu, pet, *, icons: bool = True):
     if callback is None:
         return None
     return add_action(menu, "DeepSeek 余额", "balance" if icons else None, lambda: callback(pet), close_on_trigger=True)
-
-
-def add_no_move(menu: QMenu, pet, *, icons: bool = True):
-    action = add_action(menu, "不移动", "pause" if icons else None)
-    action.setCheckable(True)
-    action.setChecked(pet.no_move)
-    action.toggled.connect(lambda enabled, pet=pet: pet.set_no_move(enabled))
-    return action
-
-
-def add_on_top(menu: QMenu, pet, *, icons: bool = True):
-    action = add_action(menu, "窗口置顶", "pin" if icons else None)
-    action.setCheckable(True)
-    action.setChecked(bool(pet.cfg.get("on_top", True)))
-    action.toggled.connect(lambda enabled, pet=pet: pet.set_on_top(enabled))
-    return action
-
-
-def add_autostart(menu: QMenu, pet=None, *, icons: bool = True):
-    action = add_action(menu, "开机自启", "autostart" if icons else None)
-    action.setCheckable(True)
-    action.setChecked(autostart_mod.is_enabled())
-    def toggle(enabled: bool) -> None:
-        autostart_mod.set_enabled(enabled)
-        if pet is not None:
-            pet.cfg.set("autostart_wanted", bool(enabled))
-            pet.cfg.save()
-
-    action.toggled.connect(toggle)
-    return action
-
-
-def add_spawn_pet(menu: QMenu, pet):
-    callback = getattr(pet, "on_spawn_pet", None)
-    if callback is None:
-        return None
-    if str(menu.property("menuStyle") or "") == "modern":
-        icon = pet_avatar_menu_icon(menu, pet)
-    else:
-        icon = QIcon()
-    action = menu.addAction(icon, "生小肥鱼")
-    action.setProperty("closeOnTrigger", True)
-    connect_action(action, callback)
-    return action
-
-
-def add_clear_spawned_pets(menu: QMenu, pet, *, icons: bool = True):
-    """右键菜单快捷入口：退出所有小肥鱼（slot-N），设置与数据保留。"""
-    callback = getattr(pet, "on_clear_spawned_pets", None)
-    if callback is None:
-        return None
-    return add_action(
-        menu,
-        "退出子肥鱼",
-        "clear" if icons else None,
-        callback,
-        close_on_trigger=True,
-    )
-
-
-def add_golden_spin(menu: QMenu, pet, *, icons: bool = True):
-    """右键菜单快捷入口：让桌宠原地逆时针旋转一圈。"""
-    callback = getattr(pet, "trigger_golden_spin", None)
-    return add_action(
-        menu,
-        "黄金回旋",
-        "play" if icons else None,
-        callback,
-        close_on_trigger=True,
-    )
-
-
-def add_edge_probe(menu: QMenu, pet, *, icons: bool = True):
-    """右键菜单开关：CrossPet 贴边（拖到左右边缘缩半身）。"""
-    action = add_action(menu, "贴边", "corner" if icons else None)
-    action.setCheckable(True)
-    action.setChecked(bool(pet.cfg.get("crosspet_edge_dock", True)))
-
-    def _toggle(enabled, pet=pet):
-        setter = getattr(pet, "set_crosspet_edge_dock_enabled", None)
-        if callable(setter):
-            setter(bool(enabled))
-            return
-        pet.cfg.set("crosspet_edge_dock", bool(enabled))
-        try:
-            from ..crosspet_dock import get_dock
-
-            dock = get_dock()
-            if dock is not None:
-                dock.set_enabled(bool(enabled))
-        except Exception:
-            pass
-        save = getattr(pet, "_save", None) or getattr(pet, "save", None)
-        if callable(save):
-            save()
-
-    action.toggled.connect(_toggle)
-    return action
 
 
 def _dialog_parent(pet):
@@ -1396,31 +1180,6 @@ def add_music_open_kugou(menu: QMenu, pet, *, icons: bool = True):
 
 def add_music_open_soda(menu: QMenu, pet, *, icons: bool = True):
     return _music_player_builder("soda")(menu, pet, icons=icons)
-
-
-def add_agent_cost(menu: QMenu, pet, *, icons: bool = True):
-    """右键菜单开关：本轮结束时显示消费金额。
-
-    与设置页开关同一份配置（``agent_cost_enabled``），两边实时联动。
-    """
-    action = add_action(menu, "显示本轮消费", "balance" if icons else None)
-    action.setCheckable(True)
-    action.setChecked(bool(pet.cfg.get("agent_cost_enabled", False)))
-
-    def _on_toggled(on: bool) -> None:
-        pet.cfg.set("agent_cost_enabled", bool(on))
-        pet.cfg.save()
-        # 让窗口按新配置同步控制器（与设置页走同一条刷新路径）。
-        for name in ("refresh_pet_settings", "sync_optional_services"):
-            fn = getattr(pet, name, None)
-            if callable(fn):
-                try:
-                    fn()
-                except Exception:
-                    pass
-
-    action.toggled.connect(_on_toggled)
-    return action
 
 
 class _MemoryTrimBridge(QObject):

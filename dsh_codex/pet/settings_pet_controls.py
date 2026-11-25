@@ -255,8 +255,106 @@ def _apply_window_scope_rows(host) -> None:
         row.set_scope_note(ALL_PETS_SCOPE_NOTE)
 
 
+def _character_option_label(character_id: str, alias: str = "") -> str:
+    cleaned = (alias or "").strip()[:24]
+    return cleaned or catalog.character_display_name(character_id)
+
+
+def _build_character_controls(host) -> None:
+    from PySide6.QtWidgets import QInputDialog
+
+    raw_aliases = host.config.get("character_aliases", {})
+    drafts: dict[str, str] = {}
+    if isinstance(raw_aliases, dict):
+        for k, v in raw_aliases.items():
+            name = str(v or "").strip()[:24]
+            if name:
+                drafts[str(k)] = name
+    host._character_alias_drafts = drafts
+
+    characters = list(catalog.list_available_characters())
+    current_cid = str(host.config.get("character", catalog.DEFAULT_CHARACTER) or catalog.DEFAULT_CHARACTER)
+    if current_cid not in characters:
+        characters.insert(0, current_cid)
+
+    host.character_control_widget = QWidget(host)
+    row_layout = QHBoxLayout(host.character_control_widget)
+    row_layout.setContentsMargins(0, 0, 0, 0)
+    row_layout.setSpacing(8)
+
+    host.character_combo = ModernSelect(host.character_control_widget, width=168)
+    for cid in characters:
+        host.character_combo.addItem(_character_option_label(cid, drafts.get(cid, "")), cid)
+    idx = host.character_combo.findData(current_cid)
+    host.character_combo.setCurrentIndex(idx if idx >= 0 else 0)
+    row_layout.addWidget(host.character_combo)
+
+    host.character_rename_btn = QPushButton("重命名…", host.character_control_widget)
+    host.character_rename_btn.setFixedHeight(host.character_combo.height())
+    row_layout.addWidget(host.character_rename_btn)
+
+    def _on_rename_clicked() -> None:
+        cid = str(host.character_combo.currentData() or catalog.DEFAULT_CHARACTER)
+        base = catalog.character_display_name(cid)
+        current_name = host._character_alias_drafts.get(cid, "")
+        text, ok = QInputDialog.getText(
+            host,
+            "重命名当前角色",
+            f"输入自定义名称（留空恢复默认名「{base}」）：",
+            text=current_name,
+        )
+        if not ok:
+            return
+        cleaned = (text or "").strip()[:24]
+        if cleaned:
+            host._character_alias_drafts[cid] = cleaned
+        else:
+            host._character_alias_drafts.pop(cid, None)
+        item_index = host.character_combo.findData(cid)
+        if item_index >= 0:
+            host.character_combo.setItemText(item_index, _character_option_label(cid, cleaned))
+
+    host.character_rename_btn.clicked.connect(_on_rename_clicked)
+
+
+def build_character_rows(host) -> list[SettingRow]:
+    if getattr(host, "character_control_widget", None) is None:
+        _build_character_controls(host)
+    return [
+        SettingRow(
+            "character",
+            "当前角色",
+            "切换桌宠当前使用的角色形象，或点击右侧「重命名…」自定义角色名称；保存后立即生效。",
+            host.character_control_widget,
+        ),
+    ]
+
+
+def save_character_settings(host) -> None:
+    combo = getattr(host, "character_combo", None)
+    if combo is not None:
+        selected_cid = str(combo.currentData() or catalog.DEFAULT_CHARACTER)
+        host.config.set("character", selected_cid)
+    drafts = getattr(host, "_character_alias_drafts", None)
+    if isinstance(drafts, dict):
+        raw_existing = host.config.get("character_aliases", {})
+        existing = {
+            str(k): str(v).strip()[:24]
+            for k, v in (raw_existing.items() if isinstance(raw_existing, dict) else ())
+            if str(v or "").strip()
+        }
+        cleaned = {
+            str(k): str(v).strip()[:24]
+            for k, v in drafts.items()
+            if str(v or "").strip()
+        }
+        if cleaned != existing:
+            host.config.set("character_aliases", cleaned)
+
+
 def build_pet_controls(host) -> None:
     from .modern_settings_dialog import dialogue_params_hint
+    _build_character_controls(host)
     host.scale_combo = ModernSelect(host, width=132)
     current_scale = float(host.config.get("scale", catalog.DEFAULT_SCALE))
     scales = list(catalog.SCALE_STEPS)
@@ -266,31 +364,6 @@ def build_pet_controls(host) -> None:
     for scale in scales:
         host.scale_combo.addItem(f"{int(round(catalog.CANVAS_W * scale))} px", scale)
     host.scale_combo.setCurrentIndex(host.scale_combo.findData(current_scale))
-
-    # 生小肥鱼尺寸策略：默认继承主肥鱼大小；关闭后使用 spawn_scale 独立选择。
-    host.spawn_inherit_size_check = ToggleSwitch(host)
-    host.spawn_inherit_size_check.setChecked(bool(host.config.get("spawn_inherit_size", True)))
-    host.spawn_scale_combo = ModernSelect(host, width=132)
-    current_spawn_scale = float(host.config.get("spawn_scale", catalog.DEFAULT_SCALE))
-    spawn_scales = list(catalog.SCALE_STEPS)
-    if not any(abs(current_spawn_scale - value) < 0.001 for value in spawn_scales):
-        spawn_scales.append(current_spawn_scale)
-        spawn_scales.sort()
-    for scale in spawn_scales:
-        host.spawn_scale_combo.addItem(f"{int(round(catalog.CANVAS_W * scale))} px", scale)
-    host.spawn_scale_combo.setCurrentIndex(host.spawn_scale_combo.findData(current_spawn_scale))
-    host.clear_spawned_pets_btn = QPushButton("一键退出…", host)
-    host.clear_spawned_pets_btn.clicked.connect(host._on_clear_spawned_pets)
-    from .settings_slot_config import is_main_identity
-
-    if not is_main_identity(host.config.instance_id):
-        # 这个动作是**全局**的「退出全部子肥鱼」：只有主身份页能发（子宠页里没有
-        # "子肥鱼"这个对象可管）。判据必须是"主身份"而不是"身份非空"——slot0 从
-        # G1 起有显式 `slot-0` 身份，按非空判会把**主宠自己的页面**也置灰，而
-        # tooltip 让用户"去主肥鱼设置"，用户就在那儿。子宠页的提示必须指向真实
-        # 可达的入口（托盘/右键菜单里有同一条动作），不能指向不存在的地方。
-        host.clear_spawned_pets_btn.setEnabled(False)
-        host.clear_spawned_pets_btn.setToolTip("这是全局操作：请在主肥鱼的设置或托盘菜单里操作")
 
     host.on_top_check = ToggleSwitch(host)
     host.on_top_check.setChecked(bool(host.config.get("on_top", True)))
@@ -303,8 +376,6 @@ def build_pet_controls(host) -> None:
     if not _is_overlay_topology():
         host.cross_screen_check.setEnabled(False)
         host.cross_screen_check.setToolTip("仅单合成窗（overlay）拓扑生效")
-    host.no_move_check = ToggleSwitch(host)
-    host.no_move_check.setChecked(bool(host.config.get("no_move", False)))
     host.mouse_through_check = ToggleSwitch(host)
     host.mouse_through_check.setChecked(bool(host.config.get("mouse_through", False)))
     # Windows 专属的光标隐藏穿透仅在 Windows 创建，避免非 Windows 未入布局时游离到窗口左上角。
@@ -414,10 +485,6 @@ def build_pet_controls(host) -> None:
     # 音效开关即时生效：对话框的批量写回发生在关闭时，但声音开关是即时
     # 听觉反馈——用户关掉后期望立刻静音，而不是等关对话框。
     host.click_sound_check.toggled.connect(host._apply_click_sound_enabled_now)
-    host.click_balance_check = None
-    if host.include_ai:
-        host.click_balance_check = ToggleSwitch(host)
-        host.click_balance_check.setChecked(bool(host.config.get("click_show_balance", False)))
     host.click_self_talk_check = ToggleSwitch(host)
     host.click_self_talk_check.setChecked(bool(host.config.get("click_show_self_talk", False)))
     host.click_self_talk_speak_check = ToggleSwitch(host)
@@ -811,7 +878,7 @@ def _update_island_controls(host, enabled: bool) -> None:
         "dynamic_island_style", "dynamic_island_opacity", "dynamic_island_accent",
         "dynamic_island_icon_value",
         "dynamic_island_custom_text", "dynamic_island_click_action",
-        "dynamic_island_event_effects", "dynamic_island_edge_dock",
+        "dynamic_island_edge_dock",
         "dynamic_island_collision", "dynamic_island_hidden_chat",
     ), enabled, dependency="island_enabled")
     _update_island_icon_controls(host, host.island_icon_check.isChecked())

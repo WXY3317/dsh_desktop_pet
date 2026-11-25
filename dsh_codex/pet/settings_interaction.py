@@ -52,21 +52,8 @@ def build_click_rows(dialog) -> list[SettingRow]:
         SettingRow("click_sound_volume", "音效音量", "调整点击音效播放音量。", dialog.click_sound_volume_spin),
         SettingRow("click_sound_preview", "试听音效", "测试当前选择的点击音效。", dialog.click_sound_preview_btn),
     ]
-    # 「点击显示余额」是灵动岛模块的子能力（余额查询链）：岛未激活时不出现
-    # （控件保留、配置不丢；运行时入口已被 show_balance 挡住）。
     from . import feature_activation as _fa
 
-    if (getattr(dialog, "click_balance_check", None) is not None
-            and _fa.is_active("dynamic_island")):
-        # 余额能力可用时才出现（与控件创建口径一致），位置保持在「试听音效」之后。
-        rows.append(
-            SettingRow(
-                "click_balance",
-                "点击显示余额",
-                "点击桌宠时查询并用气泡展示模型服务余额。",
-                dialog.click_balance_check,
-            )
-        )
     # 「点击触发自言自语」（文字气泡）是核心交互；「读出来」两行是语音模块的
     # 增强——语音未激活时不出现（控件保留、配置不丢，重新激活原样回来）。
     rows.append(

@@ -64,7 +64,6 @@ _ROW_DEFAULT_PATHS: dict[str, str | tuple[str, float]] = {
     "dynamic_island_custom_text": "dynamic_island.custom_text",
     "dynamic_island_click_action": "dynamic_island.click_action",
     "dynamic_island_hidden_chat": "dynamic_island.hidden_chat",
-    "dynamic_island_event_effects": "dynamic_island.event_effects",
     "dynamic_island_edge_dock": "dynamic_island.edge_dock",
     "dynamic_island_collision": "dynamic_island.collision_enabled",
     # 菜单外观 / 彩蛋（嵌套 dict）
@@ -82,7 +81,6 @@ _ROW_DEFAULT_PATHS: dict[str, str | tuple[str, float]] = {
     "self_talk": "self_talk_enabled",
     "click_sound": "click_sound_enabled",
     "click_sound_volume": ("click_sound_volume", 100),
-    "click_balance": "click_show_balance",
     "click_self_talk": "click_show_self_talk",
     "click_self_talk_speak": "self_talk_speak_enabled",
     "click_self_talk_precache": "self_talk_voice_precache_enabled",

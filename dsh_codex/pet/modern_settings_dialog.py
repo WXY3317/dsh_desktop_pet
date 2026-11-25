@@ -178,7 +178,6 @@ from . import settings_page_guide
 from .divination import settings as settings_divination
 from . import settings_hotkeys
 from . import settings_pet_controls
-from . import settings_quiet
 from . import settings_reset_defaults
 from . import settings_search
 
@@ -495,8 +494,6 @@ class ModernSettingsDialog(QDialog):
         ):
             self.island_click_action_select.addItem(label, value)
         self.island_click_action_select.setCurrentData(str(island_cfg.get("click_action") or "expand"))
-        self.island_event_effects_check = ToggleSwitch(self)
-        self.island_event_effects_check.setChecked(bool(island_cfg.get("event_effects", True)))
         self.island_hidden_chat_check = ToggleSwitch(self)
         self.island_hidden_chat_check.setChecked(bool(island_cfg.get("hidden_chat", True)))
         self.island_edge_dock_check = ToggleSwitch(self)
@@ -654,12 +651,6 @@ class ModernSettingsDialog(QDialog):
                     # 纯桌宠版（无 pet.chat 打包变体）或 chat 模块停用时不展示该开关：
                     # 开了也没有气泡可弹——运行时岛侧已由 chat_available 回退展开卡片
                     SettingRow(
-                        "dynamic_island_event_effects",
-                        "事件动效",
-                        "AI 回复到达、余额刷新、峰谷切换时果冻弹跳提示；dsh 工作时状态灯变蓝。静止时零额外开销。",
-                        self.island_event_effects_check,
-                    ),
-                    SettingRow(
                         "dynamic_island_edge_dock",
                         "靠边半隐藏",
                         "拖到屏幕任意边缘（上下左右）收成细条，鼠标靠近自动滑出；顶部被占时可停靠侧边。",
@@ -699,7 +690,6 @@ class ModernSettingsDialog(QDialog):
                         settings_pet_controls.idle_low_fps_hint(),
                         self.idle_low_fps_check,
                     ),
-                    SettingRow("no_move", "不移动", "暂停桌宠在桌面上的自动移动。", self.no_move_check),
                     # 鼠标穿透行归「互动 · 输入」（settings_interaction 构建）。
                 ],
                 behavior_content,
@@ -740,24 +730,6 @@ class ModernSettingsDialog(QDialog):
                         "拖到屏幕左右边缘松手，她就缩到边上只露半个身子；"
                         "AI 干活时自己跑出来，干完缩回去。（CrossPet 同款；替代旧边缘探头）",
                         self.crosspet_edge_dock_check,
-                    ),
-                ],
-                behavior_content,
-            )
-        )
-        behavior_layout.addWidget(
-            SettingsSection(
-                "生小肥鱼",
-                [
-                    SettingRow(
-                        "spawn_inherit_size",
-                        "生小肥鱼继承大小",
-                        "开启后生成的小肥鱼与主肥鱼大小一致；关闭后使用下方为小肥鱼单独选择的大小。",
-                        self.spawn_inherit_size_check,
-                    ),
-                    SettingRow("spawn_scale", "小肥鱼大小", "关闭“继承大小”时，新生成小肥鱼使用的桌面尺寸。", self.spawn_scale_combo, stacked=True),
-                    SettingRow(
-                        "clear_spawned_pets", "一键退出子肥鱼", "关闭所有已生成的小肥鱼。它们的档案、设置、会话与待办数据全部保留，随时可以再生成。", self.clear_spawned_pets_btn
                     ),
                 ],
                 behavior_content,
@@ -1012,7 +984,6 @@ class ModernSettingsDialog(QDialog):
         self.network_info_menu_check.toggled.connect(self._sync_menu_action_states)
         self.collision_enabled_check.toggled.connect(self._update_collision_controls)
         self.collision_sound_check.toggled.connect(self._update_collision_sound_controls)
-        self.spawn_inherit_size_check.toggled.connect(self._update_spawn_size_controls)
         self.golden_spin_click_check.toggled.connect(self._update_golden_spin_controls)
         self.click_self_talk_check.toggled.connect(self._update_click_self_talk_controls)
         self._update_self_talk_controls(self.self_talk_check.isChecked())
@@ -1022,7 +993,6 @@ class ModernSettingsDialog(QDialog):
         self._update_egg_controls(self.egg_enabled_check.isChecked())
         self._sync_menu_action_states()
         self._update_collision_controls(self.collision_enabled_check.isChecked())
-        self._update_spawn_size_controls(self.spawn_inherit_size_check.isChecked())
         # 初始同步须在全部 SettingRow 构建完成后执行，否则 findChild 找不到行
         self._update_click_sound_controls(self.click_sound_check.isChecked())
         self._update_golden_spin_controls(self.golden_spin_click_check.isChecked())
@@ -1315,51 +1285,6 @@ class ModernSettingsDialog(QDialog):
     def _update_translucency_controls(self, enabled: bool) -> None:
         self._set_setting_rows_visible(("menu_opacity",), enabled)
 
-    def _update_spawn_size_controls(self, inherit_size: bool) -> None:
-        """“生小肥鱼继承大小”关闭时才显示独立小肥鱼大小选择。"""
-        self._set_setting_rows_visible(
-            ("spawn_scale",),
-            not bool(inherit_size),
-            dependency="spawn_inherit_size",
-        )
-
-    def _on_clear_spawned_pets(self) -> None:
-        """一键静默退出所有小肥鱼（slot-N）；它们的设置与数据保留。
-
-        优先走 PetWindow 上已接线的 ``on_clear_spawned_pets``（= AppShell 路径，
-        含进程内子窗前置于关闭）；拿不到回调（独立设置进程：本进程既无桌宠壳也
-        无 sprite 世界）时统一走 **D12 指令通道**：写指令文件，由主进程
-        （OverlayShell / AppShell）经 config 目录 watcher + 轮询消费。
-
-        **这是全局动作，target 由"身份是不是主宠"决定，不由身份字符串真值决定**（判据与
-        ``settings_slot_config.is_main_identity`` 同源 = slot 号，不是字符串）：主身份 →
-        ``target=None``（= 退全部子肥鱼，两个消费者的"No target"分支），子宠身份 → 该子槽。
-        旧写法回填 ``slot_from_instance_id(instance_id)``，而 slot0 从 G1 起有显式
-        ``slot-0`` 身份 ⇒ 主宠页写出 ``target=0``，消费者把它当**子槽**去 ``_spawned`` 里找
-        （主 sprite 不在其中）→ 静默 no-op。
-
-        4.4a：legacy 的跨进程 taskkill 回退（child_pet_cleanup / runtime 标记 / slot 锁）
-        随多进程多宠退役层停用——两个拓扑现在共用同一条指令通道，不再有拓扑分叉。
-
-        批 I：无确认框无结果框（操作不删数据可重新生成，子肥鱼消失即反馈）。
-        """
-        callback = getattr(self.parentWidget(), "on_clear_spawned_pets", None)
-        if callable(callback):
-            callback()
-            return
-        from .overlay_settings_command import (
-            CMD_EXIT_SPAWNED_PETS,
-            slot_from_instance_id,
-            write_command,
-        )
-        from .settings_slot_config import is_main_identity
-        target = (None if is_main_identity(self.config.instance_id)
-                  else slot_from_instance_id(self.config.instance_id))
-        if write_command(self.config.dir, CMD_EXIT_SPAWNED_PETS, target=target):
-            logging.info("退出子肥鱼：已写下指令（target=%s，主进程消费）", target)
-        else:
-            logging.warning("退出子肥鱼：写指令文件失败，本次未执行")
-
     def _apply_agent_sound_enabled_now(self, checked: bool) -> None:
         """音效总开关即时生效，不等对话框关闭（合并写回，不动其他 agent_link 键）。
 
@@ -1573,6 +1498,7 @@ class ModernSettingsDialog(QDialog):
             "显示与音乐",
             page_content(
                 [
+                    ("角色", settings_pet_controls.build_character_rows(self)),
                     ("显示", claim("scale", "bubble_text_scale", "pet_opacity")),
                     # 音乐模块未激活：两组的行已 claim（上面），这里不挂出
                     *([("音乐关联", music_rows)] if music_on else []),
@@ -1586,10 +1512,9 @@ class ModernSettingsDialog(QDialog):
             "动作与碰撞",
             page_content(
                 [
-                    ("动画与移动", claim("playback_speed", "animation_gap", "idle_low_fps", "no_move")),
+                    ("动画与移动", claim("playback_speed", "animation_gap", "idle_low_fps")),
                     ("拖拽与弹射", claim("drag_physics", "drop_gravity", "throw_strength", "slingshot_enabled", "lock_position", "shift_drag")),
                     ("贴边", claim("crosspet_edge_dock")),
-                    ("生小肥鱼", claim("spawn_inherit_size", "spawn_scale", "clear_spawned_pets")),
                     ("多开碰撞", collision_primary),
                     ("碰撞参数（高级）", collision_advanced, True),
                 ]
@@ -1779,7 +1704,6 @@ class ModernSettingsDialog(QDialog):
         agent_box = CollapsibleGroup("Agent 联动", self)
         agent_sound_rows = claim_prefix("agent_sound_")
         agent_box.add_group("提示音效", agent_sound_rows)
-        agent_box.add_group("消费统计", agent_cost_rows)
         agent_box.set_expanded(False)
         agent_box.setVisible(False)
         self.agent_link_box = agent_box
@@ -1791,8 +1715,7 @@ class ModernSettingsDialog(QDialog):
         # 顶层顺序就是下表顺序（没有倒插）；折叠框是已构造好的 QWidget，直接作为表元素进布局。
         automation = page_content(
             [
-                # 「免打扰」两行在本模块构建（settings_quiet，行数预算原因）。
-                ("免打扰", settings_quiet.build_quiet_rows(self)),
+                ("消费统计", agent_cost_rows),
                 ("文案风格与模板", ungated_dialogue_rows),
                 phrases_box,
             ]
@@ -1843,6 +1766,11 @@ class ModernSettingsDialog(QDialog):
 
         self._features_page = settings_features.build_content(self)
 
+        # 独立设置进程也能编辑 ClashOne 的订阅；主进程按文件变更重载代理。
+        from .clash_integration import build_proxy_settings_content
+
+        self._proxy_panel = build_proxy_settings_content(self)
+
         # Preserve any newly added row until it receives an explicit domain decision.
         leftovers = [row for row in all_rows if row not in claimed and (self.ai_page is None or not self.ai_page.isAncestorOf(row))]
         if leftovers:
@@ -1858,6 +1786,7 @@ class ModernSettingsDialog(QDialog):
             "互动": interaction,
             "菜单": menu,
             "桌面组件": desktop_components,
+            "代理": self._proxy_panel,
             "功能": self._features_page,
             "AI 与对话": ai_sections,
             "接入 AI": ai_integrate,
@@ -2069,13 +1998,11 @@ class ModernSettingsDialog(QDialog):
         minimum = min(self.min_spin.value(), self.max_spin.value())
         maximum = max(self.min_spin.value(), self.max_spin.value())
         texts = [line.strip()[:120] for line in self.texts_edit.toPlainText().splitlines() if line.strip()]
+        settings_pet_controls.save_character_settings(self)
         self.config.set("scale", float(self.scale_combo.currentData()))
-        self.config.set("spawn_inherit_size", self.spawn_inherit_size_check.isChecked())
-        self.config.set("spawn_scale", float(self.spawn_scale_combo.currentData()))
         self.config.set("on_top", self.on_top_check.isChecked())
         if self.dock_icon_check is not None:
             self.config.set("show_dock_icon", self.dock_icon_check.isChecked())
-        self.config.set("no_move", self.no_move_check.isChecked())
         self.config.set("mouse_through", self.mouse_through_check.isChecked())
         self.config.set("drag_physics", self.drag_physics_check.isChecked())
         self.config.set("drop_gravity", self.drop_gravity_check.isChecked())
@@ -2128,7 +2055,6 @@ class ModernSettingsDialog(QDialog):
             "icon": str(self.island_icon_select.currentData() or "auto"),
             "click_action": str(self.island_click_action_select.currentData() or "expand"),
             "hidden_chat": self.island_hidden_chat_check.isChecked(),
-            "event_effects": self.island_event_effects_check.isChecked(),
             "edge_dock": self.island_edge_dock_check.isChecked(),
             "collision_enabled": self.island_collision_check.isChecked(),
             # 拖拽落点写入的停靠边与位置：设置页不回写，原样保留。
@@ -2136,8 +2062,6 @@ class ModernSettingsDialog(QDialog):
                 "x": existing_island.get("x"),
                 "y": existing_island.get("y"),
             })
-        if self.click_balance_check is not None and _fa.is_active("dynamic_island"):
-            self.config.set("click_show_balance", self.click_balance_check.isChecked())
         self.config.set("click_show_self_talk", self.click_self_talk_check.isChecked())
         if _fa.is_active("voice"):
             # 「读出来」两键是语音模块的增强：模块未激活时不写回（行未挂出）
@@ -2273,7 +2197,6 @@ class ModernSettingsDialog(QDialog):
             # 播放器路径组未挂出时不写回（路径变更还会顺带 clear_cache，模块停用后
             # 这条缓存早没人读）
             settings_music.save_music_player_settings(self)
-        settings_quiet.save_quiet_settings(self)
         if _fa.is_active("divination"):
             settings_divination.save_divination_settings(self)
         settings_hotkeys.save_hotkey_settings(self)
@@ -2293,6 +2216,12 @@ class ModernSettingsDialog(QDialog):
         # 不同才 set（未改动不碰，避免无谓写盘触发主进程 watcher）；不自己 save。
         if self._features_page is not None:
             self._features_page.write_to_config(self.config)
+        if self._proxy_panel is not None and hasattr(self._proxy_panel, "save"):
+            try:
+                self._proxy_panel.save()
+            except (OSError, ValueError) as exc:
+                self._write_failure = f"代理设置保存失败：{exc}"
+                return False
         ok = self.config.save()
         if not ok:
             self._write_failure = settings_close_flow.failure_of(self)

@@ -150,10 +150,6 @@ class SpriteMenuFacade:
         return bool(self._shell._user_mouse_through)
 
     @property
-    def no_move(self) -> bool:
-        return bool(getattr(self._behavior(), "no_move", False))
-
-    @property
     def drag_physics(self) -> bool:
         return bool(getattr(self.sprite, "drag_physics", True))
 
@@ -482,23 +478,11 @@ class SpriteMenuFacade:
         self.sprite.drag_physics = bool(on)
         return True
 
-    def set_no_move(self, on: bool) -> None:
-        # 全局开关：所有宿主都要同步，否则副屏那只照旧乱走
-        for host in getattr(self._shell, "hosts", lambda: [])():
-            host.behavior.no_move = bool(on)
-        self.cfg.set("no_move", bool(on))
-        self._save()
-
     def set_mouse_through(self, on: bool) -> None:
         self._shell.overlay.set_mouse_through(bool(on))
 
     def set_on_top(self, on: bool) -> None:
         self._shell.set_on_top(bool(on))
-
-    def go_default_corner(self) -> None:
-        # 收敛到壳的同名方法：那里在落位前取消探头会话（会话残留会让角色斜着
-        # 停在角落、下一次点击被拉直过渡瞬移回旧屏缘）。
-        self._shell._go_default_corner(self.sprite)
 
     def hide(self) -> None:
         """「隐藏桌宠」：只隐藏被点的那一只（旧版一窗一宠 = 隐藏本窗）。
@@ -567,12 +551,6 @@ class SpriteMenuFacade:
             return
         self.cfg.set_character_alias(cid, name)
         self._bubble(f"角色名：{self.cfg.character_display_name(cid)}")
-
-    def on_spawn_pet(self) -> None:
-        self._shell.spawn_pet()
-
-    def on_clear_spawned_pets(self) -> None:
-        self._shell.clear_spawned_pets()
 
     def on_open_settings(self) -> None:
         """打开设置页（D13：按被点 sprite 的 config 身份传给独立设置进程）。"""

@@ -391,8 +391,6 @@ class PetWindow(QWidget, WindowFeatureGateMixin):
         self.on_show_balance = None
         self.on_open_modern_settings = None
         self.on_restore_fun_windows = None
-        self.on_spawn_pet = None
-        self.on_clear_spawned_pets = None
         # 由 app 注入：「恢复默认设置」后的运行态对齐（位置回默认落位，issue #220）
         self.on_settings_reset = None
         self.on_hidden = None  # 由 app 注入：用户主动隐藏时弹托盘提示
@@ -416,13 +414,11 @@ class PetWindow(QWidget, WindowFeatureGateMixin):
 
         # 批10-A1 预测式预热（控制器在 predictive_prewarm.py）；提前量默认 350ms，可配 200-600。
         self.predict_prewarm_lead_ms = max(200, min(600, int(config.get('predict_prewarm_lead_ms', 350))))
-        # should_predict 只闸「预热」不闸「预测」（P1-1 语义）；no_move 时不预热移动（P2-4）。
-        # 批10-A3：idles 移出 pinned 后，idle-return 的首帧由预测预热覆盖 → idles 纳入预热。
         self.predictive_prewarm = PredictivePrewarm(
             roll=self._roll_next,
             warm=lambda name: getattr(self.lib, 'warm_predicted', lambda n: None)(name),
             should_predict=lambda name: name in self.acts or name in self.idles
-            or (name in self.moves and not self.no_move),
+            or name in self.moves,
         )
 
         # 预载拖拽动画首帧，避免第一次进入拖拽状态时同步解码卡顿
@@ -443,7 +439,6 @@ class PetWindow(QWidget, WindowFeatureGateMixin):
         self.shift_drag: bool = bool(config.get('shift_drag', False))
         self.pet_opacity: int = int(_float_or_default(config.get('pet_opacity', 100), 100, 10, 100))
         self._applied_opacity: float | None = None  # 已应用到窗口的不透明度
-        self.click_show_balance: bool = bool(config.get('click_show_balance', False))
         self.click_show_self_talk: bool = bool(config.get('click_show_self_talk', False))
         self.animation_gap_seconds: float = max(0.0, min(3600.0, float(config.get('animation_gap_seconds', 0.0))))
         self._animation_gap_active = False
@@ -569,7 +564,6 @@ class PetWindow(QWidget, WindowFeatureGateMixin):
         self.anim: str = self.idle
         self.facing: str = config.get('facing', 'left')  # left | right
         self.scale: float = float(config.get('scale', catalog.DEFAULT_SCALE))
-        self.no_move: bool = bool(config.get('no_move', False))  # 不移动：禁用自动移动
         self.movie = None
         # 动画启动被拒（start() 返回 False）时的回退与重试状态（B7 审查 P1-1）：
         # _pending_switch 记录被拒动画名，_switch_retry_timer 稍后重试；
@@ -1094,26 +1088,6 @@ class PetWindow(QWidget, WindowFeatureGateMixin):
         """公开转发：以窗口中心相对屏幕可用区的比例持久化位置（等价 _save_position）。"""
         self._save_position()
 
-    def _go_default_corner(self) -> None:
-        # 用户明确要求回右下角 = 手动位置决策，撤销"等副屏上线自动恢复"
-        _disarm = getattr(self, '_disarm_screen_restore_retry', None)
-        if callable(_disarm):
-            _disarm()
-        # 探头会话若未退出，宠物会保持 ±45° 倾斜姿态出现在右下角；显式“回右下角”
-        # 是普通位置命令，应先取消探头（不恢复原 off-screen 位置）。
-        edge = getattr(self, "_edge_probe", None)
-        if edge is not None and getattr(edge, "active", False):
-            cancel = getattr(edge, "cancel", None)
-            if callable(cancel):
-                cancel("return_corner", restore=False)
-        # 落位实现收敛在 window_placement.go_default_corner（停移动/物理 →
-        # 角色语义右下角 → 统一出口落窗 → 保存位置），此处不再复制一份。
-        window_placement.go_default_corner(self)
-
-    def go_default_corner(self) -> None:
-        """公开转发：手动回到右下角（等价 _go_default_corner）。"""
-        self._go_default_corner()
-
     def _schedule_macos_window_level(self, on: bool) -> None:
         if sys.platform != 'darwin':
             return
@@ -1496,15 +1470,6 @@ class PetWindow(QWidget, WindowFeatureGateMixin):
             return
         self._dock_reactivate_armed = False
         self.show()
-
-    def set_no_move(self, on: bool) -> None:
-        """切换「不移动」：禁用自动移动；勾选瞬间若正在移动则立即停下回待机。"""
-        self.no_move = bool(on)
-        self.cfg.set('no_move', self.no_move)
-        self.cfg.save()
-        if self.no_move and self._move_plan is not None:
-            if self.idles:
-                self._switch(self._pick(self.idles))  # 打断进行中的移动
 
     # ================================================================ 播放
     def _connect_movie(self, name: str, movie) -> None:
@@ -2738,7 +2703,7 @@ class PetWindow(QWidget, WindowFeatureGateMixin):
         不换）；无需纠正（中线滞回带内或已朝内）掷中转向 → 降级为待机。
         """
         if name in self.moves:
-            if self.no_move or not self._try_move(name):
+            if not self._try_move(name):
                 self._switch(self._pick(self.acts, exclude=self.anim))
             return
         sp = self._move_space() if (name in self.idles or name in self.turns) else None
@@ -3484,9 +3449,7 @@ class PetWindow(QWidget, WindowFeatureGateMixin):
         self._switch(click_name)
         if resolve_click_sound_pair(self.cfg.get("click_sound_pack"), data_dir=self.cfg.dir) is None:
             self._schedule_click_sound()
-        if self.click_show_balance and callable(self.on_show_balance):
-            self.on_show_balance(self)
-        elif self.click_show_self_talk:
+        if self.click_show_self_talk:
             # 点击自言自语是**独立开关**：只认 ``click_show_self_talk``，不再搭
             # 「气泡自言自语」总开关（那是周期气泡的开关；两者绑在一起会让"只想
             # 点击听声"的用户无从开启——设置页里这三行也因此曾被一起隐藏）。
@@ -3840,9 +3803,6 @@ class PetWindow(QWidget, WindowFeatureGateMixin):
         current_on_top = bool(self.windowFlags() & Qt.WindowType.WindowStaysOnTopHint)
         if desired_on_top != current_on_top:
             self.set_on_top(desired_on_top)
-        desired_no_move = bool(self.cfg.get('no_move', False))
-        if desired_no_move != self.no_move:
-            self.set_no_move(desired_no_move)
         # 窗口类开关也要立即生效（否则用户保存后得重启或再去菜单切一次）
         desired_mouse_through = bool(self.cfg.get('mouse_through', False))
         if desired_mouse_through != self._user_mouse_through:
@@ -3938,7 +3898,6 @@ class PetWindow(QWidget, WindowFeatureGateMixin):
         self._self_talk_min_interval = max(5.0, float(self.cfg.get('self_talk_min_interval', DEFAULT_SELF_TALK_MIN_INTERVAL)))
         self._self_talk_max_interval = max(self._self_talk_min_interval, float(self.cfg.get('self_talk_max_interval', DEFAULT_SELF_TALK_MAX_INTERVAL)))
         self._throw_speed_cap = physics_mod.throw_speed_cap(self.cfg.get('throw_strength'))
-        self.click_show_balance = bool(self.cfg.get('click_show_balance', False))
         self.click_show_self_talk = bool(self.cfg.get('click_show_self_talk', False))
         self._schedule_self_talk()
         # Phase 1：主动识屏/Agent 联动按配置懒装配或同步。

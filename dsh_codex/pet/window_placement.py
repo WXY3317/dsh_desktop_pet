@@ -616,24 +616,3 @@ def save_position(host) -> None:
     _marker_fn = getattr(host, '_write_runtime_marker', None)
     if callable(_marker_fn):
         _marker_fn()
-
-
-def go_default_corner(host) -> None:
-    # 用户明确要求回右下角 = 手动位置决策，撤销"等副屏上线自动恢复"
-    _disarm = getattr(host, '_disarm_screen_restore_retry', None)
-    if callable(_disarm):
-        _disarm()
-    # Position can still be written by the animation interpolation timer or
-    # drag-physics timer after a direct move. Stop both first, otherwise the
-    # pet briefly reaches the corner and is immediately snapped back.
-    host._cancel_move()
-    host._stop_physics()
-    host._drag_target = None
-    scr = host._screen_available()
-    avail = scr.availableGeometry()
-    x, y = _default_corner_pos(host, avail)
-    logging.info('回到右下角 screen=%s avail=(%d,%d,%d,%d) dpr=%s -> (%d,%d)',
-                 scr.name(), avail.left(), avail.top(), avail.right(),
-                 avail.bottom(), scr.devicePixelRatio(), x, y)
-    _move_towards(host, x, y)
-    host._save_position()

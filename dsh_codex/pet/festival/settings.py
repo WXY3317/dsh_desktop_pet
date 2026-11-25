@@ -286,7 +286,7 @@ class FestivalSettingsPage(QWidget):
                         "festival_reminder_speak",
                         "语音播报",
                         "念出声；音色等沿用语音报时。与报时共用一条音频通道，"
-                        "同一分钟时由报时先念。免打扰期间不出声，气泡照旧。",
+                        "同一分钟时由报时先念。",
                         self.speak_check,
                     ),
                     SettingRow(

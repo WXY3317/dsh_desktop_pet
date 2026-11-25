@@ -327,16 +327,6 @@ def vector_menu_icon(menu: QMenu, name: str, size: int | None = None) -> QIcon:
         painter.drawLine(QPointF(3.5, 10.0), QPointF(12.5, 10.0)); painter.drawLine(QPointF(8.0, 10.0), QPointF(8.0, 14.0))
     elif name == "pause":
         painter.drawRoundedRect(QRectF(3.5, 2.5, 3.2, 11.0), 0.7, 0.7); painter.drawRoundedRect(QRectF(9.3, 2.5, 3.2, 11.0), 0.7, 0.7)
-    elif name == "spawn":
-        # A small fish is more semantic than a coloured avatar and keeps the
-        # modern menu's monochrome outline language coherent.
-        body = QPainterPath()
-        body.moveTo(3.0, 8.0)
-        body.cubicTo(5.2, 3.9, 10.8, 3.9, 13.0, 8.0)
-        body.cubicTo(10.8, 12.1, 5.2, 12.1, 3.0, 8.0)
-        painter.drawPath(body)
-        painter.drawPolygon(QPolygonF([QPointF(3.2, 8.0), QPointF(1.2, 4.8), QPointF(1.2, 11.2)]))
-        painter.drawPoint(QPointF(10.5, 7.0))
     elif name == "autostart":
         painter.drawArc(QRectF(2.0, 2.0, 12.0, 12.0), 38 * 16, 282 * 16)
         painter.setBrush(QBrush(color)); painter.drawPolygon(QPolygonF([QPointF(10.7, 1.9), QPointF(14.0, 2.5), QPointF(12.1, 5.3)])); painter.setBrush(Qt.BrushStyle.NoBrush)

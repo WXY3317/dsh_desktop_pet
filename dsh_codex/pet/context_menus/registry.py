@@ -22,17 +22,10 @@ from .shared import (
     add_agent_link_menu,
     add_chatgpt_web,
     add_codex_app,
-    add_autostart,
     add_balance,
-    add_clear_spawned_pets,
     add_deepseek_web,
-    add_drag_physics,
-    add_edge_probe,
-    add_golden_spin,
     add_harness,
-    add_hide_pet,
     add_memory_trim,
-    add_agent_cost,
     add_music_lyric_align,
     add_music_next,
     add_music_open_kugou,
@@ -42,17 +35,11 @@ from .shared import (
     add_music_pause,
     add_music_prev,
     add_music_quit,
-    add_no_move,
-    add_on_top,
-    add_quiet_mode_menu,
     add_quit,
-    add_return_corner,
-    add_spawn_pet,
     add_submenu,
     add_network_info,
     network_info_menu_enabled,
     build_animation_categories,
-    build_character_menu,
     codex_app_installed,
     CODEX_APP_MISSING_REASON,
 )
@@ -60,12 +47,7 @@ from .shared import (
 
 ACTION_LABELS = {
     "ojingjing": "厉害了我的鲸", "chat": "AI 对话",
-    "animations_hub": "播放动画", "character": "切换角色",
-    "drag_physics": "拖动物理", "no_move": "不移动",
-    "on_top": "窗口置顶", "autostart": "开机自启",
-    "return_corner": "回到右下角", "hide_pet": "隐藏桌宠",
-    "spawn_pet": "生小肥鱼", "clear_spawned_pets": "退出子肥鱼",
-    "golden_spin": "黄金回旋", "edge_probe": "贴边",
+    "animations_hub": "播放动画",
     "music": "音乐", "music_pause": "暂停 / 播放", "music_next": "切歌",
     "music_prev": "上一首",
     "music_quit": "退出音乐模式", "music_open_netease": "打开网易云并播放",
@@ -73,14 +55,13 @@ ACTION_LABELS = {
     "music_open_kugou": "打开酷狗音乐并播放",
     "music_open_soda": "打开汽水音乐并播放",
     "music_lyric_align": "歌词对齐",
-    "agent_cost": "显示本轮消费",
     "balance": "DeepSeek 余额",
     "memory_trim": "回收内存",
     "harness": "启动 DeepSeek Harness", "deepseek_web": "打开网页版 DeepSeek",
     "chatgpt_web": "打开网页版 ChatGPT", "codex_app": "打开 Codex 应用",
     "github_project": "GitHub 项目页", "agent_link": "接入 AI…",
-    "quiet_mode": "免打扰",
     "network_info": "网络信息",
+    "clash_proxy": "代理",
     "modern_settings": "桌宠设置", "quit": "退出",
 }
 
@@ -92,13 +73,8 @@ Enablement = Callable[[object], bool]
 
 ACTION_ICONS = {
     "ojingjing": "pet", "chat": "chat",
-    "animations_hub": "play", "character": "character",
-    "drag_physics": "physics", "no_move": "pause",
-    "on_top": "pin", "autostart": "autostart",
-    "return_corner": "corner", "hide_pet": "hide",
-    "spawn_pet": "spawn", "clear_spawned_pets": "clear",
-    "golden_spin": "play", "edge_probe": "corner",
-    "music_next": "play", "music_prev": "play", "music_quit": "stop", "agent_cost": "balance",
+    "animations_hub": "play",
+    "music_next": "play", "music_prev": "play", "music_quit": "stop",
     "music": "play", "music_pause": "pause", "music_open_netease": "play",
     "music_open_qqmusic": "play", "music_open_kugou": "play",
     "music_open_soda": "play", "music_lyric_align": "play",
@@ -106,8 +82,8 @@ ACTION_ICONS = {
     "memory_trim": "clear",
     "deepseek_web": "web", "chatgpt_web": "web", "codex_app": "application",
     "github_project": "web", "agent_link": "automation",
-    "quiet_mode": "pause",
     "network_info": "web",
+    "clash_proxy": "web",
     "modern_settings": "settings", "quit": "quit",
     "voice_chime_now": "chat", "voice_chime_toggle": "chat",
     "divination_draw": "todo",
@@ -182,6 +158,12 @@ def _build_settings(menu, pet):
     return add_action(menu, "桌宠设置", "settings", pet.on_open_modern_settings, close_on_trigger=True)
 
 
+def _build_clash_proxy(menu, _pet):
+    from ..clash_integration import add_proxy_menu
+
+    return add_proxy_menu(menu)
+
+
 def _build_voice_chime_now(menu, pet):
     return add_action(menu, "立即报时", "chat", pet.on_voice_chime_now, close_on_trigger=True)
 
@@ -246,15 +228,34 @@ def _build_github(menu, _pet):
     )
 
 
+def _build_ojingjing(menu, pet):
+    cfg = getattr(pet, "cfg", None)
+    raw = cfg.get("menu_easter_egg", DEFAULT_MENU_EASTER_EGG) if cfg is not None else DEFAULT_MENU_EASTER_EGG
+    egg = dict(raw) if isinstance(raw, dict) else dict(DEFAULT_MENU_EASTER_EGG)
+    if cfg is not None:
+        from .. import catalog
+
+        cid = str(cfg.get("character", catalog.DEFAULT_CHARACTER) or catalog.DEFAULT_CHARACTER)
+        alias = ""
+        alias_fn = getattr(cfg, "character_alias", None)
+        if callable(alias_fn):
+            alias = str(alias_fn(cid) or "").strip()
+        else:
+            aliases = cfg.get("character_aliases", {})
+            if isinstance(aliases, dict):
+                alias = str(aliases.get(cid, "") or "").strip()
+        if alias:
+            egg["title"] = alias
+    return add_ojingjing_entry(menu, egg)
+
+
 class MenuActionRegistry:
     """Resolve capability-aware action IDs and render a resolved menu tree."""
 
     def __init__(self) -> None:
         self._specs = {
             "ojingjing": MenuActionSpec(
-                lambda menu, pet: add_ojingjing_entry(
-                    menu, pet.cfg.get("menu_easter_egg", DEFAULT_MENU_EASTER_EGG)
-                ),
+                _build_ojingjing,
                 enabled=lambda pet: bool(
                     pet.cfg.get("menu_easter_egg", DEFAULT_MENU_EASTER_EGG).get("enabled", True)
                 ),
@@ -262,20 +263,6 @@ class MenuActionRegistry:
             ),
             "chat": MenuActionSpec(_build_chat, _callback_available("on_open_chat")),
             "animations_hub": MenuActionSpec(_build_animations),
-            "character": MenuActionSpec(lambda menu, pet: build_character_menu(menu, pet)),
-            "drag_physics": MenuActionSpec(add_drag_physics),
-            "no_move": MenuActionSpec(add_no_move),
-            "on_top": MenuActionSpec(add_on_top),
-            "autostart": MenuActionSpec(lambda menu, pet: add_autostart(menu, pet)),
-            "return_corner": MenuActionSpec(add_return_corner),
-            "hide_pet": MenuActionSpec(add_hide_pet),
-            "spawn_pet": MenuActionSpec(add_spawn_pet, _callback_available("on_spawn_pet")),
-            "clear_spawned_pets": MenuActionSpec(
-                add_clear_spawned_pets,
-                _callback_available("on_clear_spawned_pets"),
-            ),
-            # 始终可用：消费统计与歌词无关，不该被歌词开关卡住。
-            "agent_cost": MenuActionSpec(add_agent_cost),
             "music_pause": MenuActionSpec(add_music_pause, _music_lyric_configured),
             "music_next": MenuActionSpec(add_music_next, _music_lyric_configured),
             "music_prev": MenuActionSpec(add_music_prev, _music_lyric_configured),
@@ -296,11 +283,6 @@ class MenuActionRegistry:
             # 平台门在 menu_layout 的 available_actions 过滤里生效（非 Windows
             # 整条不出现）；builder 自身也有同一道门，legacy 扁平布局直接调它。
             "memory_trim": MenuActionSpec(add_memory_trim, _memory_trim_available),
-            "golden_spin": MenuActionSpec(
-                add_golden_spin,
-                _callback_available("trigger_golden_spin"),
-            ),
-            "edge_probe": MenuActionSpec(add_edge_probe),
             "balance": MenuActionSpec(add_balance, _callback_available("on_show_balance")),
             # harness 属系统工具模块：可用性按**构建变体能力**判（no-chat 变体
             # 不出场是既有语义，test_sprite_menu_parity 钉着），不再误绑 chat 的
@@ -320,9 +302,9 @@ class MenuActionRegistry:
             ),
             "github_project": MenuActionSpec(_build_github, lambda _pet: False),
             "agent_link": MenuActionSpec(add_agent_link_menu),
-            # 免打扰：进程级状态，任何宿主（PetWindow / SpriteMenuFacade）都可用，
-            # 不做能力判定——菜单里永远给得出入口，用户不必先找开关。
-            "quiet_mode": MenuActionSpec(add_quiet_mode_menu),
+            "clash_proxy": MenuActionSpec(
+                _build_clash_proxy, lambda _pet: sys.platform == "win32"
+            ),
             "modern_settings": MenuActionSpec(
                 _build_settings, _callback_available("on_open_modern_settings")
             ),

@@ -136,7 +136,7 @@ class _QuietBalanceBridge(_BackgroundResult):
         if island is None or not shiboken6.isValid(island):
             return
         if ok:
-            owner._update_island_balance(payload, animate=False)
+            owner._update_island_balance(payload)
         else:
             island.set_balance_info(owner._island_tier_hint(), "余额查询失败")
 
@@ -600,13 +600,6 @@ class PetInstance:
         win.hidden_bubble_redirect = self.shell._island_feedback_bubble
         # 反馈面可用性探针：隐藏期联动监视器是否跳过低功耗暂停（mixin 消费）。
         win.island_feedback_available = self.shell._island_feedback_available
-        win.on_spawn_pet = self._slot_wrap(self.shell.spawn_pet)
-        # 「退出子肥鱼」只挂给主肥鱼（instance_id 为空）：子肥鱼进程里该入口的
-        # pid==os.getpid() 自我保护会跳过子鱼自己、把主鱼当子鱼 taskkill 掉
-        #（实机事故：从子鱼触发清除 → 主鱼被杀、触发的那只子鱼存活）。
-        win.on_clear_spawned_pets = (
-            self._slot_wrap(self.shell.clear_spawned_pets)
-            if self.slot_id in (None, 0) else None)
         # 「恢复默认设置」后的重置级运行态对齐：进程内设置页直接调这里（独立设置
         # 进程没有窗可依附，走 D12 指令通道 → AppShell._consume_settings_command）。
         win.on_settings_reset = self._slot_wrap(
@@ -1298,7 +1291,6 @@ class AppShell:
         self.island = None
         self.island_collision = None  # 果冻墙：岛的静态碰撞体（island_collision.py）
         self.island_chat = None  # 岛对话气泡：桌宠隐藏时的交互面（island_chat.py）
-        self._spawned_pet_count = 0
         self._balance_busy = False
         # 静默余额查询（岛卡片展开）独立忙标志与节流时间戳；
         # None = 从未查询过（不用 monotonic 绝对值做回拨算术）
@@ -1360,8 +1352,6 @@ class AppShell:
         # 每窗容器：批5.1 单进程单窗仅一个；批5.2 spike 扩成多窗集合
         #（self.instance 指主窗 = instances[0]，兼容既有调用面）。
         self._instances: list[PetInstance] = []
-        # 批 E：清除子肥鱼链式关闭进行中标记（重复点击忽略，保持幂等）。
-        self._clear_spawned_pending = False
         # 设置进程隔离：独立设置进程存活标记 + config 目录 watcher/定时器
         #（懒安装，见 _install_config_watcher）。默认关的键下完全不用它们。
         self._settings_child_active = False
@@ -1749,15 +1739,11 @@ class AppShell:
             return True
 
     def _speak_chat_reply(self, sentence: str) -> bool:
-        """把一句回复送进音频通道。
-
-        口径与「点击自言自语朗读」一致：``respect_quiet=False``——这是对用户刚发出
-        那条消息的回应，属于交互应答，不该在免打扰期间被静默丢弃。
-        """
+        """把一句回复送进音频通道。"""
         service = self.ensure_audio_channel()
         if service is None:
             return False
-        return bool(service.speak(sentence, log_tag="回复朗读", respect_quiet=False))
+        return bool(service.speak(sentence, log_tag="回复朗读"))
 
     def ensure_audio_channel(self):
         """对外暴露的音频通道（节日提醒语音 / 每日一签复用报时服务的合成与播放）。
@@ -1834,9 +1820,7 @@ class AppShell:
             # 运行中的通道配置由 _sync_chime_service 在保存时刷新；未运行才需补读。
             if not channel.is_running():
                 channel.apply_config()
-            # 交互应答显式豁免免打扰（issue #208：点了就要有回应，与点击台词气泡
-            # 同口径）；提醒类播报用 speak() 的默认值，免打扰期间静音。
-            channel.speak(stripped, log_tag="点击自言自语", respect_quiet=False)
+            channel.speak(stripped, log_tag="点击自言自语")
         except Exception:
             logging.exception("点击自言自语语音播报失败")
             return False
@@ -1993,6 +1977,7 @@ class AppShell:
         只看主窗——外部改配置的那个实例不一定是主窗。
         """
         self._apply_global_hotkeys()
+        self._refresh_legacy_profile_if_changed()
         for inst in getattr(self, "_instances", []):
             win = getattr(inst, "win", None)
             if win is not None:
@@ -2316,23 +2301,6 @@ class AppShell:
                     return
             logging.info("收到设置进程指令 → slot-%s 已不在活跃清单，跳过", target)
             return
-        if command.get("command") != overlay_settings_command.CMD_EXIT_SPAWNED_PETS:
-            return  # consume 已按白名单过滤，这里只是防御
-        target = command.get("target")
-        if target is None:
-            logging.info("收到设置进程指令 → 退出全部子肥鱼")
-            self.clear_spawned_pets()
-            return
-        for inst in list(self._instances):
-            if inst is self.instance:
-                continue
-            slot = overlay_settings_command.slot_from_instance_id(
-                str(getattr(inst.config, "instance_id", "") or ""))
-            if slot == int(target):
-                logging.info("收到设置进程指令 → 退出子肥鱼 slot-%s", target)
-                self._on_window_exit_requested(inst, defer_heavy_teardown=True)
-                return
-        logging.info("收到设置进程指令 → slot-%s 已不在活跃清单，跳过", target)
 
     def _refresh_legacy_profile_if_changed(self):
         if getattr(self, "_overlay_shell", None) is not None:
@@ -3268,33 +3236,16 @@ class AppShell:
         """
         if getattr(self, "_shared", None) is None:
             return
-        # 免打扰（issue #208）：全屏 = 等效免打扰的唯一来源（不另起探测）。
-        # **入场先立闸、退场后结算**，两个落点都不能挪：
-        # - 入场（hit=True）在隐藏各窗之前立闸，隐藏动作自身带出的呈现不会漏过门控；
-        # - 退场（hit=False）必须等各窗**恢复显示之后**再结算——结束汇报经
-        #   ``MultiWindowProxy`` 只投向可见窗，窗口还没回来就结算等于把攒下的
-        #   提醒汇报给空气（交付确认兜底会让它下一拍重试，但正序才是常态路径）。
-        # 也刻意不走下面那个按 auto_hide_fullscreen 的逐窗过滤：那是自动隐藏的
-        # 开关，与 quiet_also_on_fullscreen 是两个独立偏好。
-        from . import quiet_mode
-
-        if hit:
-            quiet_mode.note_fullscreen(True)
         for inst in self._instances:
             win = inst.win
             if win is None or not shiboken6.isValid(win):
                 continue
-            # 复审 P1-2：全屏广播按每窗配置过滤——关掉「全屏自动隐藏」的窗
-            # 不得被无关广播隐藏/恢复（光标路径的每窗 gate 在窗内已有，
-            # 该窗的 _on_cursor_visibility_changed 首行自过滤，无需重复）。
             if not getattr(win, "auto_hide_fullscreen", False):
                 continue
             try:
                 win.fullscreen_changed.emit(hit)
             except (AttributeError, RuntimeError):
                 logging.exception("扇出全屏状态到窗口失败")
-        if not hit:
-            quiet_mode.note_fullscreen(False)
 
     def _on_shared_cursor(self, visibility: str) -> None:
         """批5.2a：共享光标可见性广播 → 扇出到各窗的 _on_cursor_visibility_changed。"""
@@ -3705,12 +3656,11 @@ class AppShell:
             inst.open_modern_settings()
 
     def _on_global_chat_finished(self, text: str) -> None:
-        """ChatService 全局完成回调（GUI 线程）：驱动灵动岛事件动效。"""
+        """ChatService 全局完成回调（GUI 线程）：更新灵动岛最近消息。"""
         island = getattr(self, "island", None)
         if island is None or not shiboken6.isValid(island):
             return
         island.set_last_message(text)
-        island.notify_event("reply")
         # 桌宠隐藏时岛是唯一常驻交互面：回复到达在岛上弹预览气泡（不抢焦点，
         # 超时自动收回）。岛气泡在场时跳过——多半是气泡自己刚回完话，别再弹。
         if not self._aggregate_pet_visible() and self._island_chat_available():
@@ -3859,20 +3809,14 @@ class AppShell:
             peak_label=peak_label, idle_label=idle_label,
         )
 
-    def _update_island_balance(self, payload, *, animate: bool = True) -> None:
-        """把余额文本/峰谷提示同步给灵动岛（若有）。
-
-        animate=False 用于静默刷新路径（卡片展开后的缓存命中/后台查询）：
-        只更新文本不播余额弹跳动画——弹跳会把展开卡片顶出窗口截边。
-        """
+    def _update_island_balance(self, payload) -> None:
+        """把余额文本/峰谷提示同步给灵动岛（若有）。"""
         if getattr(self, "island", None) is None:
             return
         text = "余额 --"
         if isinstance(payload, dict):
             text = str(payload.get("text") or "余额 --")
         self.island.set_balance_info(self._island_tier_hint(), text)
-        if animate:
-            self.island.notify_event("balance")
 
     def _quiet_balance_refresh(self, *, force: bool = False) -> None:
         """灵动岛卡片展开时的静默余额刷新：不冒泡、不播动画，只更新岛卡片。
@@ -3907,12 +3851,12 @@ class AppShell:
         ])
         if self._balance_cache is not None and now - self._balance_cache[0] < 30.0 \
                 and self._balance_cache[2] == provider_key:
-            self._update_island_balance(self._balance_cache[1], animate=False)
+            self._update_island_balance(self._balance_cache[1])
             return
         file_payload = self._read_balance_file_cache(provider_key)
         if file_payload is not None:
             self._balance_cache = (now, file_payload, provider_key)
-            self._update_island_balance(file_payload, animate=False)
+            self._update_island_balance(file_payload)
             return
         last = getattr(self, "_quiet_balance_last", None)
         if not force and last is not None and now - last < 60.0:
@@ -4057,183 +4001,32 @@ class AppShell:
         except OSError:
             pass
 
-    # ------------------------------------------------------------ 生小肥鱼 / 多窗
-    def spawn_pet(self) -> None:
-        """生小肥鱼：统一走进程内新窗，不再拉起独立桌宠进程。
-
-        4.4b：多进程多宠退役层删除后，多宠的唯一形态是进程内多窗/多 sprite。
-        ``--slot`` / ``DSH_PET_SPAWN_OFFSET_INDEX`` 兼容解析保留（T5），
-        落点错峰仍按 spawn 序号计算。
-
-        T4 Phase A：捕获模式（``stream_capture_mode``）重启后走 legacy **单窗**
-        形态，多宠已收拢为主宠物；此时再手工生一只，在用户看来就是"又冒出一只
-        完整桌宠"，与单窗口径冲突（且 OBS 源列表会出现两个同标题窗口）。显式
-        ``PET_RENDER_TOPOLOGY=legacy``（dev 逃生门）同拓扑同语义，一并拒绝。
-
-        slot0 档案**不可用**（``target-corrupt`` 降级）时这条"恢复 slot0"也要拒绝
-        （2026-10-10 ops D2-新）：旧链会 ``begin_slot_generation`` → 用**默认视图**
-        建一只看着正常的宠 → 把 0 记回活跃集合，而档案层所有写都是 ``refused-corrupt``
-        （坏文件确实没被覆盖）。用户拿到一只永远存不住设置的宠，且全程零提示。
-        两个拓扑对同一次事故必须同源处置（overlay 侧本来就会失败），故这里改为
-        **同样失败 + 说清路径**，坏文件仍一个字节不动。
-        """
-        from .overlay_shell import is_overlay_topology
-        if not is_overlay_topology():
-            if 0 not in self._active_pet_slots:
-                if getattr(self, "_slot0_profile_unusable", False):
-                    logging.warning("slot0 恢复被拒（档案不可用）：%s",
-                                    self.slot0_profile_diagnosis())
-                    self._notify_slot0_profile_unusable("恢复 slot0")
-                    return
-                from . import pet_profiles
-
-                generation = pet_profiles.begin_slot_generation(self.config.dir, 0)
-                if not generation.ok:
-                    logging.warning("slot0 恢复失败: %s", generation)
-                    return
-                self.instance.config.reload()
-                self._create_ui_with_character_fallback(str(self.instance.config.get(
-                    "character", catalog.DEFAULT_CHARACTER)))
-                self._active_pet_slots.append(0)
-                self._save_active_set(action="恢复 slot0")
-                self._refresh_tray_menu()
-                return
-            logging.info("直播捕获兼容（单窗形态）下不生小肥鱼：仅主宠物")
-            win = getattr(getattr(self, "instance", None), "win", None)
-            if win is not None:
-                win.show_bubble("直播捕获兼容模式仅主宠物", duration_ms=4000)
-            return
+    # ------------------------------------------------------------ slot0 恢复
+    def recover_slot0(self) -> None:
+        """恢复主宠物（slot0）。"""
         overlay = getattr(self, "_overlay_shell", None)
         if overlay is not None:
-            overlay.spawn_pet()
+            overlay.recover_slot0()
             return
-        try:
-            self._spawned_pet_count += 1
-            self.spawn_in_process_window(self._spawned_pet_count)
-        except Exception as exc:
-            self._spawned_pet_count = max(0, self._spawned_pet_count - 1)
-            logging.exception('进程内生成小肥鱼失败')
-            _show_startup_error('生小肥鱼失败', str(exc))
-
-    def clear_spawned_pets(self) -> None:
-        """右键菜单快捷入口：一键静默退出所有小肥鱼（设置与数据保留）。
-
-        批 I：按用户要求去掉确认框与结果框——操作本身不删数据、子肥鱼可
-        随时重新生成，无需确认；子肥鱼消失本身就是反馈，结果写日志。
-        4.4a：跨进程文件级清理（``child_pet_cleanup``：runtime 标记 + taskkill）
-        停用——退役层删除后不存在跨进程子宠，进程内链式关闭即全部。
-        关闭走 QTimer.singleShot(0) 逐只链式执行（每只之间让出事件循环），
-        每窗的重资源回收（writer 关闭/agent shutdown）挪到后台 reaper 线程
-        （批 G，_on_window_exit_requested 的 defer_heavy_teardown 路径），
-         UI 线程只留关窗/摘标记等毫秒级必做步骤。
-        """
-        if self._clear_spawned_pending:
-            # 链式关闭进行中：重复点击直接忽略（同一任务会清干净，保持幂等）。
+        if 0 in self._active_pet_slots:
             return
-        refs = [weakref.ref(inst) for inst in self._instances
-                if inst is not self.instance]
-        if not refs:
+        if getattr(self, "_slot0_profile_unusable", False):
+            logging.warning("slot0 恢复被拒（档案不可用）：%s",
+                            self.slot0_profile_diagnosis())
+            self._notify_slot0_profile_unusable("恢复 slot0")
             return
-        # 设置页闸门**整批前置**（2026-10-11 ops P3-c）：任一目标窗的设置页里用户选了
-        # 「继续编辑」，就整次取消、一只都不退（中途才发现的话，前面的宠已经退出去了，
-        # "取消"就名不副实）。没有被拒时所有设置页都已经过完闸门，链里再逐只关都是走
-        # 既有路径。
-        for target in [ref() for ref in refs]:
-            if target is not None and not self._settings_window_releasable(target):
-                logging.info("一键清除：用户留在设置页里继续改，本次取消")
-                return
-        self._clear_spawned_pending = True
-        QTimer.singleShot(0, lambda: self._clear_spawned_chain(refs, 0))
-
-    def _clear_spawned_chain(self, refs, index: int) -> None:
-        """逐只异步关闭进程内子窗（每只之间让出事件循环，UI 不冻结）。
-
-        窗口已销毁（弱引用失效）或已被关闭（不在登记表）则跳过；链尾复位
-        进行中标记。异常只记录不中断，保证标记一定复位。
-        """
-        if index >= len(refs):
-            self._clear_spawned_pending = False
-            return
-        inst = refs[index]()
-        if inst is not None and inst in self._instances:
-            try:
-                # 批 G：链式路径重资源回收后台化（writer/agent 的有界 join
-                # 移出 UI 线程），每窗 UI 线程单步阻塞压到毫秒级。
-                self._on_window_exit_requested(inst, defer_heavy_teardown=True)
-            except Exception:
-                logging.exception(
-                    "清除子肥鱼：关闭进程内小肥鱼失败 (slot=%s)",
-                    getattr(inst, "slot_id", None))
-        QTimer.singleShot(
-            0, lambda: self._clear_spawned_chain(refs, index + 1))
-
-    def spawn_in_process_window(self, offset_index: int = 1) -> PetInstance:
-        """进程内创建第二个 PetInstance（不共享库/Config/SessionStore）。
-
-        - 新 slot 身份：4.4a 起走 **D6 无锁分配器**（``overlay_spawn_state.
-          allocate_slot``，与 overlay 拓扑同一套口径），不再抢 slot-N.lock
-          ——多进程多宠退役层的文件锁不再被任何路径使用；
-        - 独立 Config(instance_id=slot-N)，显式传 instance_id（不再依赖进程级
-          DSH_PET_INSTANCE），独立 MovieLibrary / PetWindow / SessionStore 目录；
-        - 碰撞不再经 QLocal 回环：多宠碰撞归 overlay 拓扑的 sprite 世界；
-          legacy 的多窗是渲染面（捕获模式收窄），窗间不做跨进程冲量交换。
-        """
-        overlay = getattr(self, "_overlay_shell", None)
-        if overlay is not None:
-            overlay.spawn_pet()
-            return self.instance
-        from .overlay_shell import is_overlay_topology
-
-        if not is_overlay_topology():
-            raise RuntimeError("捕获模式仅允许恢复slot0，不创建额外多宠窗口")
-        config_dir = self.config.dir
-        from . import overlay_spawn_state as overlay_spawn_state_mod
-
-        # 进程内 slot 语义 = 窗身份分配：已占用 = 目录内既有 config-slot-N.json
-        # 身份 ∪ 本进程活跃窗身份；分配单调增长，永不与保留身份相撞。
-        used = {inst.slot_id for inst in self._instances if inst.slot_id is not None}
-        slot_id = overlay_spawn_state_mod.allocate_slot(config_dir, active_slots=used)
-        instance_id = slot_manager_mod.slot_to_instance_id(slot_id)
-        # 新 slot 落种：走共享落种函数。无存档 slot 按主设置落种；存在但未在该
-        # 子肥鱼设置界面自定义过的 slot 按主设置刷新；已自定义（user_customized）
-        # 的 slot 一个键都不碰。落种/刷新永不写位置键。
         from . import pet_profiles
-        from .settings_slot_config import route_settings_config
 
-        if not pet_profiles.slot_profile_exists(config_dir, slot_id):
-            from .config import normalize_pet_profile_snapshot
-
-            source = normalize_pet_profile_snapshot(pet_profiles.read_slot_profile(config_dir, 0).data)
-            seeded = pet_profiles.write_profile_settings(config_dir, slot_id,
-                {key: source[key] for key in pet_profiles.PER_PET_SETTING_KEYS})
-            if not seeded.ok:
-                raise RuntimeError(str(seeded))
-        # 复用主窗同一配置根目录（AppShell.config.dir 的父目录），使所有窗的
-        # config-slot-N.json / sessions-slot-N 落在同一 APP_DIR_NAME 下，仅按
-        # instance_id 区分；显式传 instance_id，不再依赖进程级 DSH_PET_INSTANCE。
-        new_config = route_settings_config(Config(base=self.config.dir.parent, instance_id=instance_id))
-        character_id = str(new_config.get('character', catalog.DEFAULT_CHARACTER))
-        inst = PetInstance(
-            self, new_config, enable_chat=self.enable_chat,
-            slot_id=slot_id, spawn_offset=offset_index,
-        )
-        # 批5.3：P1-6 移除——进程内多窗不再停用任何窗的共享解码；新窗与主窗
-        # 共用同一进程级 DecodeFanoutHub（同素材首窗发布、同速窗进食）。
-        # build_tray=False：非主窗不再新建/替换进程级托盘，改由 _refresh_tray_menu 聚合。
-        inst._build_window(character_id, build_tray=False)
-        self._instances.append(inst)
-        # 硬墙钩子只在碰撞体 start 时挂过一轮：新窗补挂，否则新鱼会穿过岛。
-        island_body = getattr(self, "island_collision", None)
-        if island_body is not None:
-            island_body.refresh_hooks()
-        inst._apply_spawn_offset()
+        generation = pet_profiles.begin_slot_generation(self.config.dir, 0)
+        if not generation.ok:
+            logging.warning("slot0 恢复失败: %s", generation)
+            return
+        self.instance.config.reload()
+        self._create_ui_with_character_fallback(str(self.instance.config.get(
+            "character", catalog.DEFAULT_CHARACTER)))
+        self._active_pet_slots.append(0)
+        self._save_active_set(action="恢复 slot0")
         self._refresh_tray_menu()
-        # 批5.2a §③.4：_check_autostart_wanted 逐窗（读各自 config），新窗入列后补一次。
-        QTimer.singleShot(3500, inst._check_autostart_wanted)
-        # N-5：msg 不手写 [slot-N] 前缀——_slot_wrap/_SlotLogFilter 会加调用方
-        # 槽位前缀，叠加成双前缀纯噪音；新窗身份保留在正文里。
-        logging.info("进程内新窗已创建 (slot=%s, instance=%s)", slot_id, instance_id)
-        return inst
 
     def _on_window_exit_requested(self, instance: PetInstance,
                                   *, defer_heavy_teardown: bool = False) -> None:
@@ -4492,7 +4285,7 @@ class AppShell:
             self.tray = tray
         menu = QMenu()
         menu.addAction("slot0 未活跃：没有捕获窗").setEnabled(False)
-        menu.addAction("生成 / 恢复 slot0", self.spawn_pet)
+        menu.addAction("生成 / 恢复 slot0", self.recover_slot0)
         menu.addAction("slot0 设置", self.instance.open_modern_settings)
         menu.addAction("退出应用", self.request_app_quit)
         self._install_tray_menu(menu, [menu])
@@ -4509,7 +4302,7 @@ class AppShell:
                 recovery = QWidget()
                 recovery.setWindowTitle("桌宠恢复")
                 layout = QVBoxLayout(recovery)
-                for label, callback in (("生成 / 恢复 slot0", self.spawn_pet),
+                for label, callback in (("生成 / 恢复 slot0", self.recover_slot0),
                                         ("slot0 设置", self.instance.open_modern_settings),
                                         ("退出应用", self.request_app_quit)):
                     button = QPushButton(label)
@@ -4820,7 +4613,6 @@ class AppShell:
         # 会话中做这些会被 AppKit 抑制（首次点击无反应，issue #4 家族），故一律
         # 走 add_tray_action——菜单先关，回调延到菜单真的不在之后再执行。
         add_tray_action(menu, '显示 / 隐藏', toggle_visible)
-        add_tray_action(menu, '回到右下角', lambda: win.go_default_corner())
 
         def toggle_island(enabled: bool) -> None:
             island_cfg = dict(self.config.get("dynamic_island", {}) or {})
@@ -4843,16 +4635,6 @@ class AppShell:
             add_tray_action(menu, '快速对话（气泡）', self.instance.open_quick_chat)
             add_tray_action(menu, 'AI 设置', self.instance.open_chat_settings)
         add_tray_action(menu, '桌宠设置', self.instance.open_modern_settings)
-
-        m_char = track_menu(menu.addMenu('切换角色'))
-        # 勾选态标**当前身份**的角色（换角色后本菜单会重建，见 _refresh_tray_menu）；
-        # 读进程级配置会让勾永远停在出厂默认那只（与岛名同源缺陷）
-        current = str(self._identity_config().get('character', catalog.DEFAULT_CHARACTER))
-        for cid in catalog.list_available_characters():
-            act = add_tray_action(
-                m_char, cid, lambda cid=cid: self.instance.switch_character(cid))
-            act.setCheckable(True)
-            act.setChecked(cid == current)
 
         mouse_through = add_tray_toggle(
             menu, '鼠标穿透', bool(self.config.get('mouse_through', False)),
@@ -4908,16 +4690,6 @@ class AppShell:
                         win.show()
 
                 sub.addAction('显示 / 隐藏', _toggle)
-                sub.addAction('回到右下角', lambda w=win_i: w.go_default_corner())
-                # 每窗独立的切换角色（读各自 config 的 current character）
-                m_char = track_menu(sub.addMenu('切换角色'))
-                cur = str(inst.config.get('character', catalog.DEFAULT_CHARACTER))
-                for cid in catalog.list_available_characters():
-                    act = m_char.addAction(cid)
-                    act.setCheckable(True)
-                    act.setChecked(cid == cur)
-                    act.triggered.connect(
-                        lambda checked=False, cid=cid, inst=inst: inst.switch_character(cid))
 
                 def _exit(inst=inst) -> None:
                     self._on_window_exit_requested(inst)

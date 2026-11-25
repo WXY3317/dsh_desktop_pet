@@ -1366,17 +1366,16 @@ class OverlayShell(QObject):
                 slot0_unusable = True
             pet_profiles.migrate_active_set(config_dir)
             remembered = list(pet_profiles.load_active_set(config_dir).slots)
-            if slot0_unusable:
-                remembered = [n for n in remembered if n != 0]
-            self._remembered_active = remembered
+            if slot0_unusable or 0 not in remembered:
+                self._remembered_active = []
+            else:
+                self._remembered_active = [0]
         else:
             self._remembered_active = [0]
             self._slot_memory = {0: {key: copy.deepcopy(self._config.get(key))
                                     for key in pet_profiles.PER_PET_KEYS}}
         if 0 in self._remembered_active:
             self._spawn_slot(0)
-        # 4.2b：按活跃宠清单复活子肥鱼（D5：依据是运行时清单，不是 slot 配置存在）
-        self._restore_spawned_pets()
         # 主宿主的投喂控制器在 ``_create_host`` 时就挂上了（那时还没有主宠，落点
         # 兜底对象是 None）；宠复活/生成之后再挂一次，把"落点退回主宠"这一路补上。
         self._bind_feeding(self._main_host)
@@ -2435,7 +2434,6 @@ class OverlayShell(QObject):
         self._last_self_talk_text: str | None = None
         # 表达风格 picker：window_alerts.expression_style_text 惰性建，先占位
         self._expression_picker = None
-        self.click_show_balance = bool(config.get("click_show_balance", False))
         self.click_show_self_talk = bool(config.get("click_show_self_talk", False))
         # 配图缓存按**签名**重建（清单 mtime/size + 目标显示尺寸），后台解码预热
         # ——GUI 只在出泡时取缓存（同步读图是 100-256ms 慢帧源，py-spy 实测）。
@@ -3248,13 +3246,7 @@ class OverlayShell(QObject):
         if callable(getattr(clicked_overlay, "click_feedback", None)):
             self._sound.on_click(target)
         cfg = self._sprite_config(target)
-        if bool(cfg.get("click_show_balance", False)):
-            handler = getattr(getattr(self._instance, "shell", None),
-                              "show_balance", None)
-            if callable(handler):
-                # 余额气泡锚在**被点那一只**的宿主上（主宠 = 壳本身，行为不变）
-                handler(self._sprite_host(target))
-        elif bool(cfg.get("click_show_self_talk", False)):
+        if bool(cfg.get("click_show_self_talk", False)):
             if self._show_click_self_talk(click_name, target):
                 self._schedule_self_talk_for(target, after_display=True)
 
@@ -4248,7 +4240,7 @@ class OverlayShell(QObject):
         if self._all_sprites() and not self._any_host_visible():
             self.set_pet_visible(True)
             return
-        self.spawn_pet()
+        self.recover_slot0()
 
     def _ensure_recovery_entry(self, force=False):
         if not force and QSystemTrayIcon.isSystemTrayAvailable():
@@ -4356,35 +4348,23 @@ class OverlayShell(QObject):
         # 本段无一条是纯记账：显隐要动合成窗、归位要动 sprite 位置、生/退桌宠要动
         # sprite 与各自库（还可能冒泡），全按上面的派发契约走。
         add_tray_action(menu, "显示 / 隐藏", self._toggle_pet_visible)
-        add_tray_action(menu, "回到右下角",
-                        lambda: self._go_default_corner(self.sprite))
-        menu.addSeparator()
-        add_tray_action(menu, "生成 / 恢复 slot0（档案损坏，见日志）"
-                        if self.slot0_profile_diagnosis() and self.sprite is None
-                        else ("生成 / 恢复 slot0" if self.sprite is None else "生小肥鱼"),
-                        self.spawn_pet)
-        add_tray_action(menu, "退出子肥鱼", self.clear_spawned_pets)
-        # tooltip 默认不显示（QMenu 的默认值），而这条关闭入口的 tooltip 正是
-        # "档案还在、怎么弄回来"的说明，必须能看见。
+        if self.sprite is None:
+            menu.addSeparator()
+            add_tray_action(
+                menu,
+                "生成 / 恢复 slot0（档案损坏，见日志）"
+                if self.slot0_profile_diagnosis()
+                else "生成 / 恢复 slot0",
+                self.recover_slot0,
+            )
         menu.setToolTipsVisible(True)
         visible_actions: list = []
         entries = self._pet_entries()
         if entries:
             menu.addSeparator()
-            # 逐只显隐只在"≥2 只"时有意义：它回答的是"这几只里藏哪只"。只剩一只时
-            # 藏它 = 整窗没有内容可画，而那条路顶层「显示 / 隐藏」已经按整窗语义
-            # 给过了（拆成"藏这一只"只会多出一个等价但更弱的状态，且主宠即宿主
-            # 合成窗——SpriteMenuFacade.hide() 记的正是这个口径）。
-            # 关闭入口不受此限：单宠缺的从来不是显隐，而是"关掉它但别退出应用"。
             per_pet_visibility = len(entries) > 1
             for sprite, label in entries:
-                # 子菜单也是同一个原生跟踪会话的一部分，会话中做这些同样会被抑制：
-                # 子项与顶层同族（同一批窗面/显隐状态），一律延迟派发。
-                # 关闭观测目标由 ``add_tray_action`` 统一取整棵树（``shared._menu_tree``）：
-                # 子菜单关掉 ≠ 会话结束，根菜单还开着就还在同一次原生跟踪里。
                 sub = menu.addMenu(label)
-                add_tray_action(sub, "回到右下角",
-                                lambda s=sprite: self._go_default_corner(s))
                 if per_pet_visibility:
                     toggle = add_tray_toggle(
                         sub, "显示这只", self._sprite_visible(sprite),
@@ -4394,10 +4374,7 @@ class OverlayShell(QObject):
                                         lambda s=sprite: self._exit_pet_from_tray(s))
                 close.setToolTip(
                     "关闭这只桌宠：档案与位置保留，可用托盘「生成 / 恢复 slot0」再恢复；"
-                    "不退出应用。"
-                    if sprite is self.sprite else
-                    "关闭这只桌宠：它自己的档案保留，可用托盘「生小肥鱼」再生成；"
-                    "不影响其它桌宠。")
+                    "不退出应用。")
         self._pet_visible_actions = visible_actions
         menu.addSeparator()
         # 与 legacy 托盘同口径：菜单先关、回调延到菜单关闭后执行（原生菜单跟踪
@@ -4488,21 +4465,6 @@ class OverlayShell(QObject):
         from .sprite_menu_facade import SpriteMenuFacade
 
         SpriteMenuFacade(self, sprite).on_exit_pet()
-
-    def _go_default_corner(self, sprite) -> None:
-        """把指定 sprite 送回右下角（window.go_default_corner 等价）。
-
-        落位前先取消该 sprite 的探头会话（legacy ``window._go_default_corner`` 同
-        语义）。会话残留时：角色保持 ±45° 探头姿态停在右下角，且下一次点击触发的
-        拉直过渡会把 x 写回**旧屏缘**（``_apply_pose`` 的 ``probe_target_x``）——
-        表现为「点一下瞬移回原来贴的那条边」。托盘主宠/子宠与设置重置三个入口都走
-        本方法，故一处收口即同惠。
-        """
-        host = self.host_for_sprite(sprite)
-        if getattr(host.probe, "active", False):
-            host.probe.cancel(sprite, "return_corner")
-        sprite.set_pos(self._default_corner_pos(
-            self._screen_rect(self._screen_of_sprite(sprite)), sprite.rect()))
 
     def _hide_bubble_for_menu(self) -> None:
         """托盘菜单弹出前隐藏气泡（legacy menu.aboutToShow → hide_speech_bubble）。
@@ -4752,12 +4714,8 @@ class OverlayShell(QObject):
             else:
                 self._apply_child_profile(slot)
         self._sync_sprite_collision_flags()  # G4：逐 sprite 资格位（见该方法）
-        # 窗口级行为设置（不移动 / 动画间隔）逐宿主下发：每块屏的宠共用同一条
-        # 掷骰链策略
+        # 窗口级行为设置（动画间隔）逐宿主下发：每块屏的宠共用同一条掷骰链策略
         for host in self._hosts:
-            host.behavior.no_move = bool(cfg.get("no_move", False))
-            # M5d：动画间隔（动作/移动播完后的强制氛围步）同步到控制器；
-            # 改 0 由 setter 立即取消在跑的 gap
             try:
                 gap = max(0.0, min(
                     3600.0, float(cfg.get("animation_gap_seconds", 0.0) or 0.0)))
@@ -4934,14 +4892,7 @@ class OverlayShell(QObject):
             pass
         logging.info("overlay: 全屏状态变化 hit=%s auto_hidden=%s why=%s",
                      hit, self._auto_hidden, why)
-        # 免打扰（issue #208）：全屏 = 等效免打扰的唯一来源（与 legacy 的
-        # AppShell._on_shared_fullscreen 同一处判定，不另起探测）。
-        # 入场先立闸（隐藏动作自身带出的呈现不漏门控）；退场等 overlay 真正
-        # 显示回来之后再结算——结束汇报只投向可见目标，早一拍就是汇报给空气。
-        from . import quiet_mode
-
         if hit:
-            quiet_mode.note_fullscreen(True)
             if not self._auto_hidden and self._any_host_visible():
                 self._auto_hidden = True
                 self._hide_bubble_for_visibility()
@@ -4959,10 +4910,6 @@ class OverlayShell(QObject):
             self._set_all_clips_paused(False)
             self._resume_warm_all()
             self._note_sprite_visibility_changed()
-        # 退场结算：**无条件**落在最后（手动隐藏时上面那一支不走，但免打扰的
-        # 等效状态必须落下，否则全屏标志永远停在 True）。此刻 overlay 若已恢复
-        # 显示，结束汇报才交付出得去。
-        quiet_mode.note_fullscreen(False)
 
     def _cursor_transition_blocked(self) -> bool:
         """有 grab 在途（含 click-only：锁定位 / 未按 SHIFT 的按住也持有
@@ -5520,46 +5467,25 @@ class OverlayShell(QObject):
         except RuntimeError:                      # 窗口已随进程销毁
             logging.debug("overlay: 恢复窗诊断标签已失效", exc_info=True)
 
-    def spawn_pet(self) -> None:
-        """生小肥鱼（app.py spawn_pet 进程内路径语义 + D6 无锁身份分配）。
-
-        分配 slot 身份 → 建 per-pet 库 + 新 sprite（自主宠向右逐级错开，重叠
-        规避由 body 钳制兜底）→ 进活跃清单并落盘。无可用身份时冒泡告知（B01，
-        分配器兜底后几乎不可达），**建库/读档案失败也一律可见告知**（带该槽档案
-        路径，见 :meth:`_notify_spawn_failed`）；两条失败都不留半只 sprite。
-
-        目标槽仍是**最小非活跃槽**（含 0）：slot0 档案损坏期间每次点都落到 0 并失败，
-        这是用户明确的取舍（最小补位，不静默跳号）；能做的不是绕开它，而是把失败说清楚
-        （2026-10-10 ops D2-新）。
-        """
-        config_dir = self._spawn_config_dir()
-        try:
-            slot = overlay_spawn_state.allocate_slot(
-                config_dir, active_slots=self._active_slots())
-        except Exception:
-            logging.exception("overlay: 生小肥鱼失败（无可用 slot 身份）")
-            # B01：分配兜底后这条路径只剩「128 个身份全活跃」一种可能，但绝不
-            # 能再只写日志——静默失败在用户眼里就是「点了没反应」。
-            self.show_bubble(
-                f"生小肥鱼失败：位置身份已耗尽（1-{overlay_spawn_state.MAX_SCAN_SLOTS}"
-                " 全部占用）", duration_ms=6000)
+    def recover_slot0(self) -> None:
+        """恢复主桌宠（slot0）。"""
+        if self.sprite is not None:
             return
         try:
-            self._spawn_slot(slot)
+            self._spawn_slot(0)
         except Exception as exc:
-            logging.exception("overlay: 生小肥鱼失败 (slot=%s)", slot)
-            self._notify_spawn_failed(slot, exc)
+            logging.exception("overlay: slot0 恢复失败")
+            self._notify_spawn_failed(0, exc)
             return
-        self._remembered_active.append(slot)
+        if 0 not in self._remembered_active:
+            self._remembered_active.append(0)
         self._slot_signature_cache = self._slot_config_signatures()
-        if slot == 0:
-            self._rebind_main_sprite()
-            self._load_self_talk_settings()
-            self._schedule_self_talk()
+        self._rebind_main_sprite()
+        self._load_self_talk_settings()
+        self._schedule_self_talk()
         self._persist_active_slots()
-        self._refresh_tray_menu()  # 托盘逐只条目随生灭重建（4.2c）
-        logging.info("overlay: 已生成子肥鱼 (slot=%s)", slot)
-        # 无宠期留着的待恢复提醒：有新宠上屏时补回（仍是同一条，不重新入队）
+        self._refresh_tray_menu()
+        logging.info("overlay: 已恢复主桌宠 (slot=0)")
         self._sync_alert_copy()
 
     def _spawn_slot(self, slot: int) -> None:
@@ -5608,8 +5534,6 @@ class OverlayShell(QObject):
                         pet_profiles.read_slot_profile(config_dir, 0).data)
                     seed = {key: copy.deepcopy(source[key])
                             for key in pet_profiles.PER_PET_SETTING_KEYS}
-                    if not self._config.get("spawn_inherit_size", True):
-                        seed["scale"] = self._config.get("spawn_scale", catalog.DEFAULT_SCALE)
                     result = pet_profiles.write_profile_settings(config_dir, slot, seed)
                     if not result.ok:
                         raise RuntimeError(f"slot-{slot}: {result}")
@@ -5868,21 +5792,6 @@ class OverlayShell(QObject):
         # 会把它生到隔壁屏上去——"新宠自主宠向右错开"只在同一块屏内成立）
         return self._default_corner_pos(bounds, sprite.rect())
 
-    def _restore_spawned_pets(self) -> None:
-        """D5：启动恢复依据 = 活跃宠清单（**不是** slot 配置存在）。
-
-        清单缺失 = 首次运行语义；损坏/缺首字段由 overlay_spawn_state 防御性
-        回退成空清单（只有主宠）。单条复活失败（素材缺失/身份配置被删）只
-        记录并摘除该条，不拖垮启动，也不让坏条目永久留在清单里。
-        """
-        for slot in self._remembered_active:
-            if slot == 0:
-                continue
-            try:
-                self._spawn_slot(slot)
-            except Exception:
-                logging.exception("overlay: 恢复失败，保留活跃身份 slot=%s", slot)
-
     def _settle_awaiting_screens(self) -> None:
         """屏插入后补做恢复：归属屏上线的那几只搬回档案里的位置并落盘一次。
 
@@ -5971,15 +5880,6 @@ class OverlayShell(QObject):
                 logging.exception("overlay: 子肥鱼素材库收尾失败")
         # 这只若是当前提醒的承载宠：整条交接到仍可见的宠（或在无宠时留待恢复）
         self._sync_alert_copy()
-
-    def clear_spawned_pets(self) -> None:
-        """退出全部子肥鱼（app.py clear_spawned_pets 语义）：逐只出活跃清单
-        （slot 配置保留），最后清单落盘为空——退出即不再复活（D5）。"""
-        for sprite in list(self._spawned):
-            self._remove_spawned_sprite(sprite)
-        self._spawned = []
-        self._persist_active_slots()
-        self._refresh_tray_menu()
 
     def save_spawned_positions(self) -> None:
         """退出收口：逐只按各自 slot 身份持久化几何（重启复活的位置来源）。"""
@@ -6219,15 +6119,6 @@ class OverlayShell(QObject):
                     logging.info("overlay: profile_reset slot-%s 已同步（位置保留/关闭目标不复活）", target)
             elif name == overlay_settings_command.CMD_APPLY_SETTINGS_RESET:
                 self.apply_settings_reset(target)
-            elif target is None:
-                self.clear_spawned_pets()
-            else:
-                sprite = next((item for item in self._spawned
-                               if self._spawned_slots.get(item) == target), None)
-                if sprite is not None:
-                    self.exit_pet(sprite)
-                else:
-                    logging.info("overlay: 指令目标 slot-%s 已关闭，空操作结束", target)
         except Exception:
             retry = True
             logging.exception("overlay: 指令应用失败，保留有界重试")

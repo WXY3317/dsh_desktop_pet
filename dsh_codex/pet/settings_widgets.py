@@ -78,6 +78,7 @@ SETTINGS_DOMAIN_NAV = (
     ("互动", "interaction"),
     ("菜单", "application"),
     ("桌面组件", "island"),
+    ("代理", "web"),
     ("功能", "template"),
     ("AI 与对话", "chat"),
     ("接入 AI", "automation"),
@@ -811,6 +812,15 @@ class ModernSelect(QAbstractButton):
 
     def itemText(self, index: int) -> str:  # noqa: N802
         return self._items[index][0] if 0 <= index < len(self._items) else ""
+
+    def setItemText(self, index: int, text: str) -> None:  # noqa: N802
+        if not 0 <= index < len(self._items):
+            return
+        _old_text, data = self._items[index]
+        self._items[index] = (str(text), data)
+        if index == self._index:
+            self.setText(str(text))
+            self.update()
 
     def setItemData(self, index: int, value, role=None) -> None:  # noqa: N802
         # Foreground roles are unnecessary because the custom popup owns its

@@ -183,7 +183,7 @@ class VoiceChimeSettingsPage(QWidget):
             SettingsSection(
                 "基础设置",
                 [
-                    SettingRow("voice_chime_enabled", "启用语音报时", "到点念一句时间。免打扰期间不出声，气泡照旧攒着。", self.enabled_check),
+                    SettingRow("voice_chime_enabled", "启用语音报时", "到点念一句时间。", self.enabled_check),
                     SettingRow("voice_chime_schedule", "报时频率", "多久报一次。", self.schedule_select),
                     SettingRow("voice_chime_custom_times", "自定义时间点", "选了「自定义时间点」才生效。", self.custom_edit),
                 ],

@@ -461,9 +461,6 @@ class VoiceChimeService:
         self._busy_since = 0.0
         self._last_prune_at = 0.0
         self._synthesis_role = "play"  # play | precache | precache_aux：区分合成完成回调的用途
-        # 本次合成是否尊重免打扰（True = 免打扰期间丢弃结果）。与 _synthesis_role
-        # 同生命周期：合成开始时置位、回调里消费后复位为默认值。
-        self._synthesis_respect_quiet = True
         # 本次合成的时间戳：只在"播放时刻通道被接管、报时项回队"时原样带回
         # _queued_fire（气泡文本随队携带，该字段本身对播放无影响）。同生命周期。
         self._synthesis_now: datetime | None = None
@@ -483,26 +480,11 @@ class VoiceChimeService:
         # 外部播报（节日提醒）经 speak() 复用本服务的音频通道：通道忙时进深度 1
         # 待播队列，当前一段播完再播——不打断、不叠音。None 表示无待播。
         self._pending_speech: str | None = None
-        # 排队的那一条是否尊重免打扰（False = 交互应答，出队时即便在免打扰也照常
-        # 出声）。与 _pending_speech 同生命周期：入队时随文本一起置位，出队消费后
-        # 复位为默认值 True。
-        self._pending_respect_quiet = True
         # 媒体终止态枚举；_ensure_player 成功时填充，未创建播放器时为空元组。
         self._terminal_statuses: tuple = ()
         # 「已发出 play、未见终止态」标志：``_player_engaged`` 的第三个子判据。
-        # 实机实测 setSource+play 之后约 30ms 起有一段 mediaStatus=LoadedMedia 而
-        # playbackState 仍是 StoppedState 的窗口（约 200ms），两个枚举子判据都不成立
-        # → 通道被误判成空闲、新语音当场顶掉刚起播的那一段（见 _player_engaged）。
-        # 由两个播放出口（``_mark_play_pending``）置位；终止态、播放错误、stop() /
-        # 免打扰切断、以及 ``_PLAY_PENDING_MAX_S`` 上限兜底复位（``_clear_play_pending``）。
         self._play_pending_end = False
-        # 标志的置位时刻（monotonic）。这个标志的滞留窗口**没有** Qt 事件可挂——设备
-        # 被拔这类结局既不给终止态也不进 PlayingState——所以除了事件复位，还要有
-        # 一个时限兜底（见 _release_stale_play_pending 与 _PLAY_PENDING_MAX_S）。
         self._play_pending_since: float | None = None
-        # 当前在播段是否尊重免打扰（None = 当前没有在播段）。播放出口随起播一起写，
-        # 免打扰开关那一拍据此决定切不切（见 _on_quiet_state_changed）。
-        self._current_respect_quiet: bool | None = None
         # 看门狗表（单次）：手动通道（立即报时 / 设置页试听）整条生命周期都不 start()，
         # 没有 20s tick 就没人跑 ``_release_stale_busy``——worker 万一漏回调，_busy 永久
         # 卡死、通道再也不出声（此后每次手动播报都只能进队列）。所以起合成（以及起播，
@@ -536,22 +518,6 @@ class VoiceChimeService:
         self._timer = QTimer()
         self._timer.setInterval(self.TICK_INTERVAL_MS)
         self._timer.timeout.connect(self._on_tick)
-        # **构造即挂**免打扰监听：手动通道（「立即报时」/ 设置页试听，见 say_now）
-        # 与点击自言的本地播报（play_file）都只懒创建服务、**从不 start()**，而
-        # 免打扰开关那一拍要切掉正在出声的那一段——监听不能只在 start() 里注册
-        # （理由与取舍见 _attach_quiet_listener）。放在构造末尾：此刻全部字段已就绪。
-        #
-        # 构造期防护：挂监听失败（依赖半死 / 订阅容器实现异常）时先把**可能已经挂上去**
-        # 的回调摘掉再原样上抛——否则订阅表会留着一条指向**构造失败**对象的回调，而那个
-        # 对象不会被任何人 stop()，回调永远悬着（半挂状态）。异常照旧上报给调用方，不吞。
-        try:
-            self._attach_quiet_listener()
-        except Exception:
-            try:
-                self._detach_quiet_listener()
-            except Exception:
-                logger.debug("构造失败后摘除免打扰监听也失败", exc_info=True)
-            raise
 
     # ------------------------------------------------------------ 生命周期
     def start(self) -> None:
@@ -559,10 +525,6 @@ class VoiceChimeService:
         # 在这里清掉——它们永远不会被换名，留着只是垃圾（且会让缓存目录看起来有
         # 一堆"半截缓存"）。只删在册之外的，见 _sweep_orphan_temp_files。
         _sweep_orphan_temp_files(self._cache_dir)
-        # 免打扰监听在构造时就挂好了（见 __init__ 与 _attach_quiet_listener），这里
-        # 再挂一次是兜底：stop() 摘除之后再 start 的**同一实例**要靠它挂回来；重复挂
-        # 由 add_listener 的身份去重保证幂等。
-        self._attach_quiet_listener()
         self.apply_config()
         self._on_tick()
         self._timer.start()
@@ -570,22 +532,14 @@ class VoiceChimeService:
     def stop(self) -> None:
         """停止调度；正在播放的音频一并停住，飞行中的合成结果作废（见 _on_synthesized）。"""
         self._stopped = True
-        # 正在出声的这一段必须立刻停：关掉开关/退出后继续放完，用户听到的就是
-        # "关不掉"；退出路径上播放器还可能正被析构。
         self._stop_current_segment()
-        # 待播队列同样作废：关掉开关/退出后不该再补播一条排队的语音。
         self._pending_speech = None
         self._queued_fire = None
-        # 合成锁一并松开：当前产品路径 stop() 之后这个对象即被丢（``_sync_chime_service``
-        # 把引用置 None，下次懒创建的是新实例），所以这不是可达路径的修复，而是**防复用**：
-        # 复用 stop 过的实例走手动通道（立即报时 / 设置页试听）时，残留的 ``_busy`` 会让
-        # ``_fire`` 直接走"合成在飞，排队待补"，这个对象此后一次也发不出声音（ops-S1 重演）。
         self._busy = False
         self._busy_since = 0.0
         self._synthesis_role = "play"
         self._disarm_unlock_timer()
         self._timer.stop()
-        self._detach_quiet_listener()
 
     def is_running(self) -> bool:
         """调度 tick 是否在跑（AppShell 的懒启停门控据此决定重启还是只刷配置）。"""
@@ -624,133 +578,51 @@ class VoiceChimeService:
             return
         self._fire(build_chime_sentence(now, self._cfg), now, build_bubble_sentence(now, self._cfg))
 
-    def speak(self, text: str, *, log_tag: str = "外部播报", respect_quiet: bool = True) -> bool:
-        """向本服务（进程内唯一的音频通道）提交一段**纯语音**播报，不含气泡。
-
-        供节日提醒等功能复用：合成、缓存、播放与报时**共用同一套**，因此结构上
-        不可能与报时叠音。通道不空闲（合成中、正在出声，或刚起播而媒体仍在加载）
-        时不打断，进深度 1 的待播队列，当前一段播完后自动播；队列已有待播时后来的
-        覆盖前面的（只留最新一条，避免堆积出已过期的内容）。这条**新覆盖旧**只对
-        入口方向成立：较早那条合成完成时若发现通道被接管，回队时若槽里已有更新
-        请求则直接丢弃它自己（见 ``_handle_synthesized`` 的回队点），不会旧盖新。
-
-        排队同样受免打扰契约约束，且契约**随队携带**：尊重免打扰的那条（默认）
-        在入队时就过闸——免打扰期间**丢弃、不入队**（与 ``_fire`` 同语义，不留到
-        免打扰结束后补播一条过期提醒）；显式豁免的那条（交互应答）把
-        ``respect_quiet`` 一起存进队列，出队时用它去过 ``_fire`` 的闸——入队时没开
-        免打扰、出队前才开的，出队那一拍仍会被闸丢弃（免打扰状态是现读的，不是
-        入队快照）。
-
-        气泡刻意不在这里做：节日提醒有自己的一套气泡（含 show_quote 开关与更长
-        的展示时长），若再走报时的 ``_bubble`` 会被 ``voice_chime_show_bubble``
-        二次影响，也会出现"两个气泡"。
-
-        ``respect_quiet`` 默认 True = 免打扰（含全屏等效）期间丢弃这段语音（判据
-        见 ``_quiet_muted``）。提醒类播报（节日提醒）用默认值；**交互应答**（点击
-        自言自语）显式传 False——它回应用户刚做的动作，与 issue #208 里"点击台词
-        照常冒"同口径。默认取 True 是刻意的：新调用方漏传时是"免打扰期间不出声"，
-        而不是"免打扰期间突然响一声"。
-
-        返回 False 仅表示文本为空；edge-tts 不可用时只记日志、不出声（调用方的
-        气泡照常）。
-        """
+    def speak(self, text: str, *, log_tag: str = "外部播报") -> bool:
+        """向本服务（进程内唯一的音频通道）提交一段**纯语音**播报，不含气泡。"""
         stripped = (text or "").strip()
         if not stripped:
             return False
-        # 唯一占用判据（通道真空闲 = 无合成在飞 ∧ 播放器未接管）：不空闲就排队。
         if not self._channel_idle():
-            if respect_quiet and self._quiet_muted():
-                # 入队即丢弃（与 _fire 的「丢弃不补播」同语义）：排队的节日语音在
-                # 免打扰结束后出队补播，等于把一条过期提醒翻出来。
-                logger.debug("免打扰期间静音，丢弃本次排队语音：%s", stripped[:20])
-                return True
             self._pending_speech = stripped
-            self._pending_respect_quiet = respect_quiet
             logger.info("%s：音频通道忙，已排队待播", log_tag)
             return True
-        self._fire(stripped, datetime.now(), None, show_bubble=False, role="speak",
-                   respect_quiet=respect_quiet)
+        self._fire(stripped, datetime.now(), None, show_bubble=False, role="speak")
         return True
 
     @property
     def channel_idle(self) -> bool:
-        """通道此刻是否真空闲（无合成在飞、播放器未接管）。
-
-        对外只读面：抽签要在「抽签中...」**念完之后**再静一段才念签文，判据必须是
-        "声音停了"，不能从点击起算固定毫秒（音色/语速一变，间隔就没了）。
-        """
+        """通道此刻是否真空闲（无合成在飞、播放器未接管）。"""
         return self._channel_idle()
 
     def precache(self, text: str, *, log_tag: str = "预合成") -> bool:
-        """把一段文本**提前合成进缓存、不出声**。
-
-        给"点下去就要立刻出声"的功能用（每日一签）：先在后台把今天那段签文合出来，
-        用户点的时候就是缓存命中，零网络延迟。语气与报时的预合成一致——免打扰期间
-        不跑（合了也不该出声，白跑一趟网络）。
-
-        **返回值语义（调用方靠它决定要不要重试）**：
-
-        * ``True`` ＝ 返回时它**已可用或已在合成中**（缓存命中，或这次刚提交）；
-        * ``False`` ＝ 这次没办成（免打扰 / 通道忙 / 合成后端不可用）→ **稍后重试**。
-          真事故：这里曾经"放弃也算成功"，于是每日一签的两段只成了第一段
-          （起手合成了、签文被丢），当天再也没补——返回值必须说实话。
-
-        **不播放**靠两处保证：这里只给 :data:`AUX_PRECACHE_ROLE`（旁路预合成，**不碰**
-        报时那一组 ``_precache_*`` 占位字段），且 ``_fire`` 的缓存命中分支与
-        ``_handle_synthesized`` 的播放出口都对预合成角色直接返回。
-        """
+        """把一段文本**提前合成进缓存、不出声**。"""
         stripped = (text or "").strip()
         if not stripped:
             return False
-        if self._quiet_muted():
-            return False
-        # 可用后端＝provider 自己跑过 ``preflight()`` 的尝试序列（音色下架会在那里换成
-        # 默认音色并把说明弹一次）；空元组就是「一个后端都用不了」，含没装 edge-tts。
         attempts = self._usable_attempts()
         if not attempts:
             logger.debug("%s：没有可用合成后端，跳过本次预合成", log_tag)
             return False
-        # 缓存路径必须按 provider 的合成计划取（扩展名可能是 .mp3 也可能是 .wav），
-        # 键里的 provider flavor 也由 ``_cache_path`` 统一带上：自己拼平铺 dict 会
-        # 落到另一个键上，预览永远命中不了这里合出来的文件。
         paths = [self._cache_path(stripped, attempt) for attempt in attempts]
         if any(_cache_hit(path) for path in paths):
             return True
         if self._busy:
-            # 通道忙（多半是上一段预合成在飞）：这次放弃，**由调用方稍后重试**。
-            # 曾经这里是"放弃也算成功"，导致两段预合成只成了第一段（真事故）。
             logger.debug("%s：通道忙，跳过本次预合成", log_tag)
             return False
         self._fire(stripped, datetime.now(), None, show_bubble=False,
-                   role=AUX_PRECACHE_ROLE, respect_quiet=True)
+                   role=AUX_PRECACHE_ROLE)
         return True
 
     def play_file(self, path: str, *, log_tag: str = "本地语音") -> bool:
-        """直接播放一个**本地音频文件**（预缓存台词走这条路：零延迟、不联网）。
-
-        与 ``speak()`` 共用同一个播放器（进程内唯一音频通道），所以同样不会与
-        报时叠音。区别是刻意**不排队**：预缓存的是点击台词，点击那一刻已经过去
-        了，晚几秒才冒出来反而突兀——通道忙就直接放弃这次出声（返回 False），
-        由调用方决定是否回退到在线合成。
-
-        **不走免打扰静音闸**：本入口只有点击自言自语在用（交互应答，同
-        ``speak(respect_quiet=False)``），见 :meth:`speak` 的说明。
-        """
+        """直接播放一个**本地音频文件**（预缓存台词走这条路：零延迟、不联网）。"""
         target = Path(path)
         if not target.is_file():
             return False
-        # 唯一占用判据（同 speak 的入口门）：刚起播也算被占，否则会顶掉那一段。
         if not self._channel_idle():
             logger.info("%s：音频通道忙，本次本地播报跳过：%s", log_tag, target.name)
             return False
-        # 这一段的免打扰口径是**豁免**：免打扰在它播放期间才生效时也不掐断（它就是
-        # 交互应答，同 speak(respect_quiet=False)），见 _on_quiet_state_changed。
-        self._current_respect_quiet = False
         if not self._play_only(str(target)):
-            # 起播失败（播放器建不起来 / 设备异常）：这一段根本没在播，口径必须复位——
-            # 留着 False 会让下一条判定读到上一段的残留状态（实际无害，没有在播段时
-            # 免打扰切断是 no-op，但状态不干净）。_play_only 的契约不动，复位在这里做。
-            self._current_respect_quiet = None
             return False
         return True
 
@@ -801,10 +673,6 @@ class VoiceChimeService:
                 self._precache_text = None
                 self._precache_bubble = None
                 self._precache_path = None
-        # 免打扰期间不预合成：这次报时到点会被静音闸丢掉，合成等于白跑一趟
-        # 网络请求（退出免打扰后又回到即时合成的既有回退路径）。
-        if self._quiet_muted():
-            return
         next_secs = next_chime_in_seconds(now, self._cfg)
         if next_secs > self.PRECACHE_WINDOW_S:
             return
@@ -926,76 +794,34 @@ class VoiceChimeService:
         return self._cache_dir / f"{key}.{attempt.ext}"
 
     def _fire(self, sentence: str, now: datetime, bubble_text: str | None = None,
-              *, show_bubble: bool = True, role: str = "play",
-              respect_quiet: bool = True) -> None:
-        """播报一次。
-
-        语音用口播文本 ``sentence``（同时作为合成输入与缓存键）；气泡用
-        ``bubble_text``（阿拉伯数字为主，缺省按 ``now`` 现算），二者解耦。
-
-        ``show_bubble=False`` / ``role="speak"`` 是给外部播报（节日提醒）用的：
-        只出声、不出气泡（气泡由调用方自己管），合成完成回调据此走 ``_play_only``。
-
-        ``respect_quiet`` 见 :meth:`speak`：免打扰（含全屏等效）期间这里直接丢弃
-        本次播报——**在合成之前返回**，连缓存都不查（用户听不到的声音没必要合成）。
-        气泡照旧走 ``_bubble``（它自己会进暂存队列），语义与改动前逐字相同；出声的
-        各条路径（缓存命中 / 即时合成 / 排队补播）都要经过本方法，所以这道闸只有
-        一处。合成在飞时被静音的那一半在 ``_handle_synthesized``。``speak()`` 的
-        排队入口另有一道**同语义**的闸（免打扰期间不入队，免得免打扰结束后补播一条
-        过期提醒），出队时仍走本方法再判一次——免打扰状态是现读的，不是入队快照。
-        """
+              *, show_bubble: bool = True, role: str = "play") -> None:
+        """播报一次。"""
         attempts = self._usable_attempts()
         if not attempts:
             self._notify_missing_tts()
             return
         bubble = bubble_text if bubble_text is not None else build_bubble_sentence(now, self._cfg)
-        if respect_quiet and self._quiet_muted():
-            # 丢弃而不是补播：报时/节日语音是时间敏感的（14:00 的报时 15:00 再响没有
-            # 意义），与气泡「攒着退出后统一汇报」的语义刻意不同。
-            logger.debug("免打扰期间静音，丢弃本次语音（气泡照旧）：%s", sentence[:20])
-            if show_bubble:
-                self._bubble(bubble)
-            return
         self._cache_dir.mkdir(parents=True, exist_ok=True)
         paths = [self._cache_path(sentence, attempt) for attempt in attempts]
-        # 缓存命中（含预合成已完成）直接播放，零网络延迟；合成中不阻塞缓存播放。
-        # 命中要求文件非空：失败的合成会留下 0 字节文件，只判 exists() 会把它当成
-        # 「已有缓存」→ 播出一声静音且再也不重新合成。
         for out_path in paths:
             if not _cache_hit(out_path):
                 continue
             if role in PRECACHE_ROLES:
-                # 预合成（报时 / 旁路）撞上已有缓存：什么都不做。**不能往下走播放
-                # 分支**——那会让"我只是想提前合好"变成"偷偷播了一次"。
                 return
-            # 起播前记下这一段的免打扰口径：免打扰在它播放**期间**才生效时按它决定
-            # 切不切（见 _on_quiet_state_changed）。放在这里而不是播放方法里，是为了
-            # 写入口径的地方与决定"播什么"的地方同一处。
-            self._current_respect_quiet = respect_quiet
             if show_bubble:
                 self._play_and_bubble(str(out_path), sentence, bubble)
             else:
                 self._play_only(str(out_path))
             return
         if self._busy:
-            # 合成在飞（多为本次报时的预合成）：排队待补，不得直接丢弃——
-            # 到点回退即时合成正经此路径（_on_tick 在预合成未完成时调 _fire，
-            # 被 busy 门挡死曾导致到点静默丢报时且 _last_slot 已盖戳不再重试）。
-            # 这里**只判合成在飞、不判播放器**（判据刻意不是 _channel_idle）：本方法
-            # 是"到点即报 / 立即报时"的入口，缓存命中在上面已直接起播——在下面加
-            # 播放器判据会让同一方法里两条路径自相矛盾，还会把时间敏感的报时推迟到
-            # 当前音频播完。通道占用的收敛点在两个出队口，不在这里。
-            self._queued_fire = (sentence, now, bubble_text, show_bubble, role, respect_quiet)
+            self._queued_fire = (sentence, now, bubble_text, show_bubble, role)
             logger.info("语音报时合成在飞，排队待补：%s", sentence[:20])
             return
         self._busy = True
         self._busy_since = time.monotonic()
         self._synthesis_role = role
-        self._synthesis_respect_quiet = respect_quiet
         self._synthesis_now = now
         self._pending_bubble = bubble if show_bubble else None
-        # 本次合成有效：清掉上一次 stop() 留下的作废标记，
-        # 否则新起的合成结果会被当成"迟到结果"丢弃。
         self._stopped = False
         self._reararm_watchdog()
         generation = self._next_synthesis_generation()
@@ -1088,70 +914,41 @@ class VoiceChimeService:
             return
         role = self._synthesis_role
         self._synthesis_role = "play"
-        respect_quiet = self._synthesis_respect_quiet
-        self._synthesis_respect_quiet = True
         self._busy = False
-        # 本次合成已有结局：**结算**看门狗表（不是裸撤）——播放接管那一支可能还挂着
-        # （手动通道没有 tick，撤了就再也没人续命），由 _disarm_unlock_timer 按剩余
-        # 期限重算。若 drain 又起了新合成，_fire 会重新布一道。
         self._disarm_unlock_timer()
         try:
-            self._handle_synthesized(role, path, text, error, respect_quiet)
+            self._handle_synthesized(role, path, text, error)
         finally:
-            # 任何结局（完成/失败/已停止）都必须结算排队项：_stopped 时
-            # _drain 内部丢弃，其余情况补播——不能让到点报时静默消失。
-            # 两处判据都在 drain 内部（_channel_idle），调用点不再各自判：
-            # 起了播的完成 → 通道被接管 → 两个队列都原样留队（EndOfMedia 再结算）；
-            # 没起播的完成（预合成 / 免打扰丢弃 / 合成失败 / 已停止）→ 通道空出却
-            # 没有 EndOfMedia → 就在此结清。
-            # 顺序是「先 _drain_queued_fire」：待补播的报时若在此起了合成，待播语音
-            # 会被留队（豁免随队携带），等下一拍——报时优先，且条目不丢。
             self._drain_queued_fire()
             self._drain_pending_speech()
 
     def _drain_queued_fire(self) -> None:
-        """补播被 busy 门拦下的排队播报（若有）；通道不空闲则留队，stop() 后丢弃。
-
-        出队口之一（另两处：:meth:`_on_media_status` 的终止态、:meth:`_on_synthesized`
-        的 finally 收口），三处共用同一条判据 :meth:`_channel_idle`。
-        """
-        # 通道不空闲就**原样留队**（字段一律不动），等下一拍：合成完成 / EndOfMedia /
-        # 合成超时自愈。——刚起播那一刻也算不空闲，否则会顶掉刚起播的那一段。
+        """补播被 busy 门拦下的排队播报（若有）；通道不空闲则留队，stop() 后丢弃。"""
         if not self._channel_idle():
             return
-        # getattr 守卫：object.__new__ 构造的测试替身没有 __init__ 属性
         queued = getattr(self, "_queued_fire", None)
         self._queued_fire = None
         if queued is None or self._stopped:
             return
-        sentence, now, bubble_text, show_bubble, role, respect_quiet = queued
-        self._fire(sentence, now, bubble_text, show_bubble=show_bubble, role=role,
-                   respect_quiet=respect_quiet)
+        sentence, now, bubble_text, show_bubble, role = queued
+        self._fire(sentence, now, bubble_text, show_bubble=show_bubble, role=role)
 
-    def _handle_synthesized(self, role: str, path: str, text: str, error: str,
-                            respect_quiet: bool = True) -> None:
+    def _handle_synthesized(self, role: str, path: str, text: str, error: str) -> None:
         if self._stopped:
-            # stop()（关闭开关 / 应用退出）之后才回来的结果：不再回放/气泡——
-            # 否则「关掉语音报时之后又响一声」，退出路径上还可能触碰正在析构的窗口。
             logger.info("语音报时已停止，丢弃迟到的合成结果：%s", Path(path).name)
             return
         if error:
             if error == EDGE_TTS_MISSING:
-                # 运行期才发现 edge-tts 缺失（顶层只做 find_spec 探测）：清掉可能
-                # 残留的预合成占位，再走既有缺依赖降级文案。
                 if role == PRECACHE_ROLE:
                     self._precache_slot = None
                     self._precache_text = None
                     self._precache_bubble = None
                     self._precache_path = None
                 elif role == AUX_PRECACHE_ROLE:
-                    # 旁路预合成没有占位要回滚——**尤其不许碰**报时那一组字段
-                    # （那一段可能已经合好了，清掉就是替它白丢一次缓存）。
                     logger.debug("旁路预合成遇缺依赖：%s", Path(path).name)
                 self._notify_missing_tts()
                 return
             if role == PRECACHE_ROLE:
-                # 预合成失败：丢弃占位，到点走即时合成回退。
                 self._precache_slot = None
                 self._precache_text = None
                 self._precache_bubble = None
@@ -1159,67 +956,38 @@ class VoiceChimeService:
                 logger.warning("预合成失败，到点将即时合成：%s", error)
                 return
             if role == AUX_PRECACHE_ROLE:
-                # 旁路预合成失败：它不留占位（调用方按返回值自己重试），
-                # **更不许替报时清占位**——那会把报时已合好的那一段一起清掉。
                 logger.warning("旁路预合成失败，调用方将重试：%s", error)
                 return
             logger.warning("语音报时合成失败：%s", error)
             self._bubble(f"语音合成失败（{error[:40]}…）")
             return
         if role == PRECACHE_ROLE:
-            # 预合成完成：仅记录缓存路径，不播放（到点由 _fire 直接播缓存）。
             self._precache_path = str(path)
             logger.info("预合成完成：%s", Path(path).name)
             return
         if role == AUX_PRECACHE_ROLE:
-            # 旁路预合成完成：缓存文件已经在按自己文本算出的 key 上，**没有占位要记**
-            # ——记进 ``_precache_path`` 会把它挂到报时那个槽位上（覆盖报时的完成结果）。
-            # 这里的 return 同时挡住下面的播放出口：写日志时"提前合好"绝不出声。
             logger.info("旁路预合成完成：%s", Path(path).name)
             return
-        if respect_quiet and self._quiet_muted():
-            # 合成期间才进入免打扰（合成要 3-8s，全屏/手动免打扰都可能在中间发生）：
-            # 结果既不出声也不回放，气泡仍按既有语义走（_bubble 自己会进暂存队列）。
-            logger.debug("免打扰期间静音，丢弃合成结果（气泡照旧）：%s", Path(path).name)
-            if role != "speak":
-                self._bubble(self._pending_bubble if self._pending_bubble is not None else text)
-            # 这次完成不起播 = 通道空出，待播 speech 由 _on_synthesized 的 finally
-            # 统一出队（本次是其中之一，见那里）。此处不得再调一次：双出队路径。
-            return
-        # 播放那一刻重判通道占用：合成期间别的音频可以合法地起播——报时经缓存
-        # 例外（_fire 的缓存命中路径不看占用），合成前判过的空闲早已不作数。此刻
-        # setSource+play 会把在播的那一段顶掉（它的音源被替换、永远等不到
-        # EndOfMedia）。改为回队，等下一拍按既有不变量（_channel_idle）出队。
         if role == "speak":
-            # 外部播报（节日提醒）：只出声，气泡由调用方自己展示。
             if self._player_engaged():
-                # 回队不盖新：槽里已有更新的请求（本次合成的结果比它旧）就丢弃本次，
-                # 槽内那条及其旗原样不动——排队契约的入口方向是"新覆盖旧"，回队方向
-                # 倒灌成"旧盖新"会让更新的请求永久丢失。
                 if self._pending_speech is not None:
                     logger.debug("播放时刻通道已被占用，槽里已有更新的待播语音，"
                                  "丢弃这次旧结果：%s", text[:20])
                     return
                 logger.debug("播放时刻通道已被占用，外部播报回队待播：%s", text[:20])
                 self._pending_speech = text
-                self._pending_respect_quiet = respect_quiet
                 return
-            self._current_respect_quiet = respect_quiet
             self._play_only(path)
             return
         if self._player_engaged():
-            # 回队不盖新（同 speak 出口）：_queued_fire 里已有更新的报时排队项时，
-            # 丢弃这次较旧的完成结果，原 tuple 原样保留。
             if self._queued_fire is not None:
                 logger.debug("播放时刻通道已被占用，槽里已有更新的报时排队项，"
                              "丢弃这次旧结果：%s", text[:20])
                 return
             logger.debug("播放时刻通道已被占用，报时回队待播：%s", text[:20])
-            # 原 tuple 各字段原样带回（now 见 _synthesis_now 的说明）。
             self._queued_fire = (text, self._synthesis_now, self._pending_bubble,
-                                self._pending_bubble is not None, role, respect_quiet)
+                                self._pending_bubble is not None, role)
             return
-        self._current_respect_quiet = respect_quiet
         self._play_and_bubble(path, text, self._pending_bubble)
 
     def _play_and_bubble(self, path: str, text: str, bubble_text: str | None = None) -> None:
@@ -1394,55 +1162,24 @@ class VoiceChimeService:
         # 不复位标志就会被永久判忙（终止态之后 mediaStatus 停在 LoadedMedia，枚举
         # 判据不成立，只剩这个标志撑着）。
         self._clear_play_pending()
-        self._current_respect_quiet = None
         self._drain_queued_fire()
         self._drain_pending_speech()
 
     def _on_player_error(self, error, error_string: str = "") -> None:
-        """播放器报错即"通道空出"：按终止态**同一套**结算，不开第二套语义。
-
-        音频输出被拔 / 设备异常时 ``play()`` 之后可能既没有 EndOfMedia 也不进
-        ``PlayingState``——``_play_pending_end`` 会永久卡 True，通道永久判忙
-        （``speak`` 永远排队、``play_file`` 永远让路、合成完成永远回队出不来）。
-        ``errorOccurred`` 是这类结局唯一的信号，必须接上（见 ``_ensure_player``）。
-
-        即使错误属于别的段（或来得比标志还早，例如 ``setSource`` 期间就报错），这里做的
-        也只是"放掉标志 + 同序 drain"——比永久判忙安全；真正的兜底仍是
-        ``_PLAY_PENDING_MAX_S`` 时限（那条覆盖"连错误都不报"的静默滞留）。
-        """
         logger.warning("音频播放错误，按通道空出结算：%s（%s）", error, error_string)
         self._clear_play_pending()
-        self._current_respect_quiet = None
         self._drain_queued_fire()
         self._drain_pending_speech()
 
     def _drain_pending_speech(self) -> None:
-        """待播语音出队：通道真空闲时补播那一条（若有）并消费掉队列字段。
-
-        出队口之一，与 :meth:`_drain_queued_fire` 共用同一条判据（:meth:`_channel_idle`）
-        与同三个触发点：合成完成（:meth:`_on_synthesized` 的 finally）、媒体终止
-        （:meth:`_on_media_status`）、合成超时自愈（:meth:`_release_stale_busy`）。
-        凡是**合成完成却没起播**的结局（预合成、免打扰丢弃、合成失败、已停止）都
-        不会有 EndOfMedia，待播语音不能指望那个事件来出队，否则会无声滞留到被后续
-        偶然事件覆盖（豁免的那条被 ``_fire`` 照常播，尊重免打扰的那条被 ``_fire``
-        的闸现读再丢一次，``_stopped`` 在这里直接丢弃）。
-
-        **通道不空闲就原样留队**（字段一律不动）：合成在飞时出队会被 ``_fire`` 的
-        busy 门迁进 ``_queued_fire``（离开了 END 的出口），播放器被接管时补播会顶掉
-        刚起播的那一段——两者都是本模块修过的坑，判据内置在这里，调用点不再各自判。
-        """
+        """待播语音出队：通道真空闲时补播那一条（若有）并消费掉队列字段。"""
         if not self._channel_idle():
             return
-        # getattr 守卫：object.__new__ 构造的测试替身没有 __init__ 属性
         pending = getattr(self, "_pending_speech", None)
         self._pending_speech = None
-        # 随队携带的免打扰口径一并取出、并复位为默认值（与 _pending_speech 同生命周期）。
-        respect_quiet = getattr(self, "_pending_respect_quiet", True)
-        self._pending_respect_quiet = True
         if not pending or self._stopped:
             return
-        self._fire(pending, datetime.now(), None, show_bubble=False, role="speak",
-                   respect_quiet=respect_quiet)
+        self._fire(pending, datetime.now(), None, show_bubble=False, role="speak")
 
     def _ensure_player(self) -> bool:
         if self._player is not None:
@@ -1469,135 +1206,25 @@ class VoiceChimeService:
             logger.exception("创建 QMediaPlayer 失败（检查 QtMultimedia ffmpegmediaplugin）")
             return False
 
-    # ------------------------------------------------------------ 免打扰切断
-    def _attach_quiet_listener(self) -> None:
-        """订阅进程级免打扰状态边沿（幂等；**构造即挂**，start 时再挂一次兜底）。
-
-        用既有 ``QuietState.add_listener``，不改状态机：本服务只是它的第二个订阅方
-        （第一个是 ``QuietTicker``）。
-
-        **为什么是构造即挂而不是只在 start() 里挂**：订阅的唯一职责是"免打扰开启那一
-        拍切掉正在出声的那一段"，而这条音频通道有三条起播路径——自动报时（走 start）与
-        **手动通道**（「立即报时」/ 设置页试听 → ``say_now``）、点击自言的本地播报
-        （``play_file``）。后两条只懒创建服务、**从不 start()**（``_fire`` 的 busy 门与
-        ``play_file`` 里都没有"必须先 start"的前置），只在 start() 注册等于让它们
-        在免打扰开启时一直把这一段放完。构造点是"服务存在的唯一时刻"，挂在这里则未来
-        新增起播路径也不会漏；挂在起播处（``_fire`` / ``play_file`` / 两个播放出口）
-        则是三四处要各自记得挂，漏一处就复发。
-
-        ``add_listener`` 按身份去重，所以构造 + start 重复挂不会叠。**必须与 stop()
-        成对**——订阅表持有的是绑定方法，挂着不放就是一条指向半死服务的悬挂回调；
-        AppShell 关闭这条通道时正是 ``stop()`` + 丢引用（见 ``_sync_chime_service``），
-        两个动作合起来才是完整的生命周期收口。
-        """
-        from .. import quiet_mode
-
-        quiet_mode.shared_quiet_state().add_listener(self._on_quiet_state_changed)
-
-    def _detach_quiet_listener(self) -> None:
-        """摘掉免打扰订阅（幂等；随服务 stop 走）。"""
-        from .. import quiet_mode
-
-        quiet_mode.shared_quiet_state().remove_listener(self._on_quiet_state_changed)
-
-    def _on_quiet_state_changed(self) -> None:
-        """免打扰状态边沿（GUI 线程，来自 QuietState 的订阅回调）。
-
-        只处理**进入**抑制态这一半：正在出声的那一段若尊重免打扰（报时 / 节日语音），
-        立即停掉。此前的三处静音闸只拦"未起播"（_fire / _handle_synthesized / 排队
-        入口），所以用户手动开免打扰或切全屏（``quiet_also_on_fullscreen`` 开）时，
-        已经起播的那一段会**一直放到完**——用户的开关不能等到这段放完。
-
-        ``respect_quiet=False`` 的交互应答（点击自言自语）**不切**：它与入口闸的豁免
-        是同一条口径（issue #208：点了就要有回应）。免打扰**退出**不补播，与 ``_fire``
-        的丢弃语义一致——这里对退出边沿什么都不做。
-
-        判据读``_quiet_muted()``（现读配置现值，全屏等效口径同 ``window_alerts``）。
-        """
-        if getattr(self, "_current_respect_quiet", None) is not True:
-            return
-        if not self._quiet_muted():
-            return
-        logger.info("免打扰生效，停止正在播放的语音")
-        self._stop_current_segment()
-        # 停掉这一段 = 通道空出，但**没有 EndOfMedia**（player.stop() 不产生媒体终止
-        # 事件），与"合成完成却没起播"是同一类结局：两个补播队列必须在这一拍结清，
-        # 否则留队的条目要等下一次合成完成（可能永远不来）。同序结算（报时优先），
-        # 判据在 drain 内部——豁免的待播语音照常出声，尊重免打扰的照常被丢弃。
-        self._drain_queued_fire()
-        self._drain_pending_speech()
-
     def _stop_current_segment(self) -> None:
-        """立刻停住当前在播段：停住播放器、**清空音源**、放掉它的两个记账字段。
-
-        三个调用方共用（语义都是"停掉这一段"）：``stop()``（关闭开关 / 退出）、免打扰
-        切段、以及播放接管的**超时治愈**。清载是切段语义的一部分，不是某条路径的补丁：
-        Qt 的 ``stop()`` 在 ``LoadingMedia`` 期间不改 mediaStatus（见
-        :meth:`_unload_player_source`），只停不清就会留下 `LoadingMedia` 判忙——三个
-        调用方谁撞上这个死局都一样永久判忙（手动通道没有 tick）。清载没有副作用：
-        下一段起播前 ``_play_and_bubble`` 本来就会 ``setSource`` 新源。
-        """
+        """立刻停住当前在播段：停住播放器、清空音源、放掉记账字段。"""
         player = self._player
         if player is not None:
             try:
                 player.stop()
             except Exception:
                 logger.debug("停止语音播放失败（播放器可能已析构）", exc_info=True)
-        # stop() 之后补一次清载：把 mediaStatus 拽出 LoadingMedia（详见
-        # _unload_player_source —— 单单 stop() 治不掉"加载永不完成"那条死局）。
         self._unload_player_source()
-        # ``player.stop()`` 不产生媒体终止态，且实测 stop 之后 ``mediaStatus`` 仍停在
-        # ``LoadedMedia``——"已发出 play、未见终止"标志必须在这里显式复位，否则通道
-        # 会被永久判忙（_player_engaged 的第三个子判据）。
         self._clear_play_pending()
-        self._current_respect_quiet = None
 
     # ------------------------------------------------------------ 提示
-    def _quiet_muted(self) -> bool:
-        """当前是否因免打扰（含全屏等效）静音语音报时 / 节日语音。
-
-        判据与气泡**同源**：``window_alerts.quiet_blocked`` 转发 ``quiet_mode`` 的
-        唯一判据（手动或全屏等效，以及 ``quiet_also_on_fullscreen`` 配置），本方法
-        只负责取宿主窗口，不另读标志——两处判据各自读标志就会出现"气泡压住了、
-        声音还在响"这类不一致。
-
-        宿主没有窗口（无 GUI 的测试替身 / 纯逻辑调用）时返回 False：没有窗口就
-        没有全屏避让，免打扰也无从谈起。
-        """
-        from .. import window_alerts
-
-        win = getattr(self._app, "win", None)
-        return win is not None and window_alerts.quiet_blocked(win)
-
     def _bubble(self, text: str) -> None:
-        """桌宠气泡展示报时文字（受 voice_chime_show_bubble 开关控制）。
-
-        设置窗口打开等场景下 window.show_bubble 会被抑制（_bubble_suppressed），
-        报时属用户主动关注事件，此时直接经桌宠气泡位（_speech_bubble）展示，
-        避免“只听声不见字”。
-
-        气泡**没上屏**是另一回事：``show_bubble`` 返回 False，最常见的原因是审批/
-        问题提醒正占着气泡位（普通气泡让路）。那类弹窗是用户要回答的东西，绝不
-        抢占——改道系统通知并留一条 warning。旧写法只看"调用没抛异常"就 return，
-        于是气泡没出、通知没发、日志也没有，报时文字整条消失。
-
-        飞行期是唯一的例外：这是**瞬时**状态（鱼被撞飞几秒），此时连直写也
-        禁掉（鱼飞行过程中不弹气泡），也不排队、不改道系统通知——一次性播报
-        丢弃即可，落地后正常。判据统一走 ``window_alerts`` 的门禁助手（惰性
-        import：本模块顶层不 import Qt，见文件头）。
-        """
+        """桌宠气泡展示报时文字（受 voice_chime_show_bubble 开关控制）。"""
         if not self._cfg.get("show_bubble", True):
             return
         from .. import window_alerts
         app = self._app
         win = getattr(app, "win", None)
-        # 免打扰（含全屏等效）判定在**可见性判断之前**（同 festival_service）：
-        # 宿主隐藏时若先看 isVisible，报时提醒会走系统通知，免打扰压不住也不进
-        # 暂存队列。这里的暂存只针对**气泡**：语音由 _fire / _handle_synthesized
-        # 的静音闸丢弃（不补播，理由见 _fire 的说明）。
-        if win is not None and window_alerts.quiet_blocked(win):
-            window_alerts.defer_quiet(text)
-            return
         if win is not None and win.isVisible():
             if window_alerts.sprite_in_flight(win):
                 return

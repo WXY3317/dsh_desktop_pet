@@ -8,10 +8,7 @@
 - 支持拖拽、四边停靠半隐藏（收成细条、鼠标靠近滑出）、位置持久化；
 - 单击胶囊按 ``click_action`` 展开卡片（余额/最近消息/快捷按钮）或切换桌宠显隐；
   桌宠隐藏时（``hidden_chat`` 开启）单击改为弹岛对话气泡（island_chat.py）；
-- 事件动效（``event_effects``）：AI 回复/余额刷新/峰谷切换时位移弹跳 +
-  表面轻压 + 短暂呼吸，静止时完全无定时器开销；状态点是形状+颜色双通道五态
-  （空闲中性 / 工作·待确认跟主题色 / 完成绿 4s 瞬态 / 错误红+感叹 / 隐藏·离线空心环，
-  见 :func:`_status_error_glyph_path` 与 ``_status_dot_state``）；
+- 状态灯显示代理连接状态：已连接绿色，未连接红色；
 - ``bump()`` 供碰撞系统调用：被撞时表面压扁回弹（史莱姆果冻形变只作用于
   胶囊外形，文字图标保持锐利）+ 按撞击方向轻微踢动；
 - 外观：黑/白/玻璃质感自绘 + 背景不透明度 + 主题色（五级）。
@@ -40,10 +37,10 @@ from . import (
     layout as island_layout, segments as island_segments,
 )
 from .. import (
-    catalog, gpu_monitor, net_monitor, quiet_mode, sys_monitor,
+    catalog, gpu_monitor, net_monitor, sys_monitor,
 )
 from ..config import _clean_island_coordinate
-from ..agent_link.dsh_state import DshState
+from ..clash_integration import proxy_status
 from .layout import (
     _BASELINE_DY, _CHIP_ALERT_DOT_PX, _CHIP_H_PX, _CHIP_RADIUS_PX, _CONTENT_PAD_PX,
     _DEVICE_LABELS, _DIVIDER_H_PX, _DIVIDER_W_PX, _GPU_LABEL, _ICON_GAP_PX, _ICON_PX,
@@ -757,6 +754,7 @@ class DynamicIsland(QWidget):
         # 走段管线（`_capsule_width` → `_row_plan` → 采样订阅同步），早建就会在
         # `_net_timer` 还不存在时碰到订阅分支（见 _plan_inputs / _sync_network_slot）。
         self._build_card()
+        proxy_status.changed.connect(self._on_proxy_status_changed)
 
         self._apply_position()
         self._sync_network_slot()
@@ -797,20 +795,6 @@ class DynamicIsland(QWidget):
     def _hidden_chat_enabled(self) -> bool:
         """桌宠隐藏时的对话气泡开关（点击岛弹气泡 + 回复到达自动预览）。"""
         return bool(self._cfg.get("hidden_chat", True))
-
-    def _event_effects_enabled(self) -> bool:
-        return bool(self._cfg.get("event_effects", True))
-
-    def _quiet_also_on_fullscreen(self) -> bool:
-        """「全屏应用时自动免打扰」的宿主配置（默认开）。
-
-        ``suppression_active`` 是全应用唯一的免打扰判据，但它的
-        ``also_on_fullscreen`` 由**调用方**给（判据自己不读配置，见 quiet_mode
-        模块注释）：本层漏读就会在全屏时按默认 True 抑制，用户关掉开关后弹跳
-        依旧没有。口径与 ``window_alerts.quiet_blocked`` 一致（那里取 host.cfg）。
-        """
-        return bool(self.config.get("quiet_also_on_fullscreen",
-                                    quiet_mode.DEFAULT_QUIET_ALSO_ON_FULLSCREEN))
 
     def _net_enabled(self) -> bool:
         """网络段开关：``island_metrics`` 里有没有 network（默认关）。
@@ -963,60 +947,16 @@ class DynamicIsland(QWidget):
         self._chat_available = bool(available)
 
     def set_agent_active(self, active: bool) -> None:
-        """旧的粗粒度活跃位（迁移期兼容层）：True → 工作态，False 下降沿 → 完成瞬态。
-
-        新五态体系由 :meth:`set_dsh_state`（真八态收敛，含 success/error/waiting）
-        驱动，本方法只服务未升级的调用方。粗粒度通道只有「活跃/非活跃」两个取值，
-        分不出 success/idle/error——下降沿是它唯一能提供的「任务结束」边沿，故按
-        **完成**渲染（绿点 4s 后回落空闲）；旧的「可见绿灯」语义已废弃。
-        """
-        active = bool(active)
-        rising = active and not self._agent_active
-        falling = (not active) and self._agent_active
-        self._agent_active = active
-        if rising:
-            self._bounce(impulse=3.0)
-        if falling:
-            self._arm_dot_done()
-        self._sync_sonar_ring()   # 旧通道同样进工作态：环与状态点同源同判据
-        self.update()
+        """保留旧调用接口；状态灯已改由代理连接状态驱动。"""
+        self._agent_active = bool(active)
 
     def set_dsh_state(self, state: str) -> None:
-        """DSH 八态收敛态注入（五态状态点的权威输入，AppShell 按边沿喂入）。
+        """保留旧调用接口；DSH 状态不再控制状态灯或事件弹跳。"""
+        self._dsh_state = str(state or "").strip()
 
-        事件源是既有派发链（``pet/dsh_state.py`` 收敛 → ``DshMonitor`` →
-        ``AgentLinkManager.dsh_state_changed`` → AppShell），这里**不**另开订阅、
-        不读原始事件流；待确认/待回答读的就是收敛器的 waiting 锁存位（gated：
-        只有带 requestId 的真 UI 级请求才到得了这个位）。
-
-        只做三件事：记态、完成瞬态起停、工作上升沿弹一下。**不动几何**——状态点
-        是纯绘制态，永不进宽度白名单键（见 :meth:`_content_cache`）。
-        """
-        value = str(state or "").strip()
-        if value == self._dsh_state:
-            return
-        previous = self._dsh_state
-        self._dsh_state = value
-        work_states = (DshState.WORKING.value, DshState.THINKING.value)
-        if value == DshState.SUCCESS.value:
-            self._arm_dot_done()
-        if self._dot_done and self._status_dot_state() != _DOT_DONE:
-            # 被更高优先级状态（错误/待确认/工作）顶掉：立即停表销毁，不留过期绿点
-            self._stop_dot_done_timer()
-        if (value in work_states and previous not in work_states
-                and self._event_effects_enabled()
-                and not quiet_mode.shared_quiet_state().suppression_active(
-                    also_on_fullscreen=self._quiet_also_on_fullscreen())):
-            # 事件弹跳过两道闸：event_effects 开关（与 notify_event 同一道）+
-            # 免打扰安静规则（裁决稿 §一-7：禁弹跳，读数照常——这条比
-            # notify_event 多一道，是该裁决对本路径的单独要求；状态点本身不受
-            # 闸门影响。免打扰判据复用全应用唯一的 suppression_active，全屏那一半
-            # 的口径按宿主配置走——判据不自己读配置，漏传就等于把用户关掉的
-            # 「全屏时自动免打扰」按默认值压回来）
-            self._bounce(impulse=3.0)
-        # 声纳环跟状态点同源起停（工作态才有）：状态点是"在用"的静态通道，
-        # 环是它的节拍通道，两者共用 _status_dot_state 这一个判据
-        self._sync_sonar_ring()
+    def _on_proxy_status_changed(self, _connected: bool) -> None:
+        self._content_cache_key = None
+        self._sync_card_labels()
         self.update()
 
     def _arm_dot_done(self) -> None:
@@ -1050,16 +990,8 @@ class DynamicIsland(QWidget):
 
     # ------------------------------------------------------ 工作态声纳环
     def _sonar_eligible(self) -> bool:
-        """声纳环的唯一判据（起停都问它，所以不可能出现"两处口径打架"）。
-
-        四条缺一不可：窗口可见、自由胶囊态（展开卡片/停靠细条都不播——卡片态
-        读者在别处，细条是另一种图元语言）、状态点开着、当刻状态点就是工作中。
-        """
-        if not self.isVisible() or self._mode != "normal":
-            return False
-        if not self._visible_parts()[3]:
-            return False
-        return self._status_dot_state() == _DOT_WORKING
+        """代理状态灯保持静态，不播放旧工作态声纳环。"""
+        return False
 
     def _sync_sonar_ring(self) -> None:
         """按当刻判据起停声纳环（幂等）：状态变了、显隐变了、模式变了都喊它。
@@ -1108,24 +1040,12 @@ class DynamicIsland(QWidget):
         self._sync_card_labels()
         self._resize_card_if_needed()
 
-    def notify_event(self, kind: str = "generic") -> None:
-        """事件动效入口：reply / balance / tier / generic。尊重 event_effects 开关。"""
-        if not self._event_effects_enabled():
-            return
-        impulse = {"reply": 5.0, "balance": 3.5, "tier": 4.0}.get(kind, 3.0)
-        self._bounce(impulse=impulse)
-        if kind == "reply":
-            self._breathe_until = time.monotonic() + _BREATHE_AFTER_EVENT_S
-            self._ensure_anim_timer()
-
     def bump(self, strength: float = 1.0, dir_x: float = 0.0, dir_y: float = 0.0) -> None:
         """被桌宠撞到（果冻墙→水波感）：撞击点荡开涟漪 + 轻微定向踢动。
 
         dir_x/dir_y 为岛被顶着的方向（单位向量，由碰撞侧从对方 dv 取反得到）；
         位移与形变只作用于绘制层，窗口几何不动（岛的位置永远由用户拖拽决定）。
         """
-        if not self._event_effects_enabled():
-            return
         strength = max(0.2, min(float(strength), 3.0))
         # 史莱姆受击：表面压扁（弹簧回摆出果冻抖动）+ 轻微定向踢动/倾斜。
         # 踢动速度钳制：窗口只有 44px 高，多鱼同撞叠加时位移超窗会被裁掉
@@ -1199,7 +1119,6 @@ class DynamicIsland(QWidget):
     def _on_balance_tier_tick(self) -> None:
         """到达预设档位切换点：刷新显示、播事件动效，并排下一次准点刷新。"""
         self._refresh()
-        self.notify_event("tier")
         self._schedule_next_balance_tier_refresh()
 
     def _schedule_next_balance_tier_refresh(self) -> None:
@@ -2059,15 +1978,8 @@ class DynamicIsland(QWidget):
             widget.setStyleSheet(style)
 
     def _card_status_text(self) -> str:
-        """概览区的状态文字（E1 五态的字面化；点与文字同源同色）。
-
-        ``_DOT_HIDDEN`` 走两支说法：空心环在胶囊上只说"没有可看的东西"，卡片上
-        得说清是桌宠被藏了还是 DSH 没在跑。
-        """
-        state = self._status_dot_state()
-        if state == _DOT_HIDDEN:
-            return "桌宠已隐藏" if not self._pet_visible else "DSH 离线"
-        return _CARD_STATUS_TEXT.get(state, "")
+        """概览区与状态灯同源显示代理连接状态。"""
+        return "代理已连接" if proxy_status.connected else "代理未连接"
 
     def _card_message_text(self) -> str:
         """最近消息原文（空则占位句）——行数与省略都以它为源。"""
@@ -3685,48 +3597,13 @@ class DynamicIsland(QWidget):
         return c
 
     def _status_dot_state(self) -> str:
-        """状态点五态解析（优先级 错误 > 待确认 > 工作 > 空闲/隐藏）。
-
-        输入是两个通道：``_dsh_state``（八态收敛，权威源，见 :meth:`set_dsh_state`）
-        与 ``_agent_active``（旧粗粒度活跃位，只在收敛态缺席时补位）。完成是**瞬态**：
-        它是空闲点位的 4s 替身（盖过空闲，但盖不过工作/待确认/错误/隐藏——那些一出现
-        就把它顶掉，见 :meth:`set_dsh_state` 的同源收口）。
-        """
-        state = self._dsh_state
-        if state == DshState.ERROR.value:
-            # 错误不能自动恢复：同刻只画一个图元时它必须最高优先
-            return _DOT_ERROR
-        if state in (DshState.WAITING_APPROVAL.value,
-                     DshState.WAITING_QUESTION.value):
-            # 待确认/待回答：读收敛器的锁存位（gated 口径在 dsh_state 里）
-            return _DOT_WAITING
-        if state in (DshState.WORKING.value,
-                     DshState.THINKING.value) or self._agent_active:
-            return _DOT_WORKING
-        if not self._pet_visible or state == DshState.OFFLINE.value:
-            # 宠物隐藏 / DSH 离线：没有可看的东西，空心环说实话。它盖过完成瞬态
-            # ——空心环是唯一能说明"宠物不在/DSH 没在跑"的信号，不让 4s 绿点把它
-            # 遮掉（完成只是空闲点位的临时替身，见下）
-            return _DOT_HIDDEN
-        if self._dot_done:
-            # 完成 = 空闲点位的 4s 替身（success 进入时亮，到点回落空闲）
-            return _DOT_DONE
-        return _DOT_IDLE
+        """状态点只表示代理连接或断开。"""
+        return "proxy_connected" if proxy_status.connected else "proxy_disconnected"
 
     def _status_dot_style(self) -> tuple[str, QColor]:
         """状态点的 (形状, 颜色)——绘制与内容层缓存键的唯一来源。"""
-        state = self._status_dot_state()
-        if state == _DOT_ERROR:
-            return _DOT_GLYPH, QColor(_DOT_ERROR_COLOR)
-        if state == _DOT_WAITING:
-            return _DOT_HOLLOW, self._accent_color()
-        if state == _DOT_WORKING:
-            return _DOT_SOLID, self._accent_color()
-        if state == _DOT_DONE:
-            return _DOT_SOLID, QColor(_DOT_DONE_COLOR)
-        if state == _DOT_HIDDEN:
-            return _DOT_HOLLOW, self._status_dot_neutral()
-        return _DOT_SOLID, self._status_dot_neutral()
+        color = _DOT_DONE_COLOR if proxy_status.connected else _DOT_ERROR_COLOR
+        return _DOT_SOLID, QColor(color)
 
     def _status_dot_neutral(self) -> QColor:
         """中性色 = 主题次色（空闲实心点与隐藏/离线空心环共用）。"""
