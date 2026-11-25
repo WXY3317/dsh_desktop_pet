@@ -1,7 +1,8 @@
-"""Use ClashOne's mihomo engine from the existing desktop pet UI.
+"""Use the bundled mihomo engine from the desktop pet UI.
 
-ClashOne remains a separate source tree (and owns its core/data/settings).  No
-ClashOne window, tray icon or pet artwork is constructed here.
+The engine lives in ``clash_engine/`` inside this project and owns its own
+core/data/settings.  No separate ClashOne tree, window, tray icon or pet
+artwork is required.
 """
 from __future__ import annotations
 
@@ -21,10 +22,15 @@ from PySide6.QtWidgets import (
 
 
 def _modules():
-    root = Path(__file__).resolve().parents[2] / "ClashOne"
-    source = root / "src"
+    """加载项目内置的代理引擎（原 ClashOne 的运行时部分）。
+
+    四个模块之间用顶层模块名互相 import（``from countries import ...``），
+    所以仍要把 ``clash_engine/src`` 加进 ``sys.path``；路径相对本文件解析，
+    不再依赖仓库根下那个独立的 ClashOne 目录。
+    """
+    source = Path(__file__).resolve().parents[1] / "clash_engine" / "src"
     if not source.is_dir():
-        raise RuntimeError(f"找不到 ClashOne 源码：{source}")
+        raise RuntimeError(f"找不到内置代理引擎：{source}")
     if str(source) not in sys.path:
         sys.path.insert(0, str(source))
     import core
@@ -761,7 +767,7 @@ def build_proxy_settings_content(parent=None):
     except Exception as exc:
         panel = QWidget(parent)
         layout = QVBoxLayout(panel)
-        layout.addWidget(QLabel(f"ClashOne 暂不可用：{exc}"))
+        layout.addWidget(QLabel(f"代理引擎暂不可用：{exc}"))
         return panel
 
 
@@ -781,7 +787,7 @@ def add_proxy_menu(menu):
     try:
         current = service()
     except Exception as exc:
-        action = proxy.addAction(f"ClashOne 不可用：{exc}")
+        action = proxy.addAction(f"代理引擎不可用：{exc}")
         action.setEnabled(False)
         return proxy
     title = current.status

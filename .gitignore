@@ -64,3 +64,6 @@ packaging/build_variant.py
 *.exe
 deepseek-harness/
 dsh_local_test/
+
+# ClashOne 已合并进 dsh_codex/clash_engine/，旧独立目录不再纳入本仓库
+/ClashOne/

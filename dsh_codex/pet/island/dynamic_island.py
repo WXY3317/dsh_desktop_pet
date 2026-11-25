@@ -1968,7 +1968,7 @@ class DynamicIsland(QWidget):
         # 「隐藏 / 显示」只写动词：桌宠显隐是这张卡自己的事，"桌宠"两字在卡里已是废话。
         self._card_toggle_btn.setText("隐藏" if self._pet_visible else "显示")
         # 代理开关与状态灯同源：连上就变「断开代理」，异步操作期间置灰防连点。
-        # ClashOne 内核只在 Windows 有（右键代理菜单、设置页同样按平台收口）。
+        # 内置 mihomo 内核只在 Windows 有（右键代理菜单、设置页同样按平台收口）。
         self._card_proxy_btn.setText(self._card_proxy_text())
         self._card_proxy_btn.setEnabled(
             sys.platform == "win32" and not proxy_status.busy)
@@ -2538,7 +2538,7 @@ class DynamicIsland(QWidget):
 
         try:
             service().toggle()
-        except Exception as exc:  # noqa: BLE001 - ClashOne 源码缺失等环境故障要给可见反馈
+        except Exception as exc:  # noqa: BLE001 - 代理引擎缺失等环境故障要给可见反馈
             QMessageBox.warning(None, "代理不可用", str(exc)[:300])
 
     def _on_card_settings(self) -> None:

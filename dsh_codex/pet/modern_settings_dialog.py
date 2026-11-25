@@ -1701,7 +1701,7 @@ class ModernSettingsDialog(QDialog):
 
         self._features_page = settings_features.build_content(self)
 
-        # 独立设置进程也能编辑 ClashOne 的订阅；主进程按文件变更重载代理。
+        # 独立设置进程也能编辑内置代理引擎的订阅；主进程按文件变更重载代理。
         from .clash_integration import build_proxy_settings_content
 
         self._proxy_panel = build_proxy_settings_content(self)
