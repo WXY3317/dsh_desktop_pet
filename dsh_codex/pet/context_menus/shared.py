@@ -815,13 +815,6 @@ def add_hide_pet(menu: QMenu, pet, *, icons: bool = True):
     return add_action(menu, "隐藏桌宠", "hide" if icons else None, pet.hide, close_on_trigger=True)
 
 
-def add_look_screen(menu: QMenu, pet, *, icons: bool = True):
-    callback = getattr(pet, "on_look_screen", None)
-    if callback is None:
-        return None
-    return add_action(menu, "看看屏幕", "screen" if icons else None, callback, close_on_trigger=True)
-
-
 def network_info_menu_enabled(pet) -> bool:
     """「网络信息」入口的开关（``network_info_menu_enabled``，默认开）。
 
@@ -856,28 +849,6 @@ def add_network_info(menu: QMenu, pet, *, icons: bool = True):
         action.setEnabled(False)
         action.setToolTip(NETWORK_INFO_DISABLED_REASON)
     return action
-
-
-#: 「截图」入口名。置灰理由的真值在 ``pet/screen_capture/reasons.py``
-#: （动作条「翻译」按钮的 tooltip 与结果浮层状态行共用一份）。
-SCREEN_CAPTURE_LABEL = "截图提问"
-
-
-def add_screen_capture_menu(menu: QMenu, pet, *, icons: bool = True):
-    """「截图」= 单一**直接**菜单项（不进子菜单）：点了就进框选。
-
-    交互模型（2026-10-14 实机反馈后重做）：菜单只负责**开始框选**；框完松手，
-    覆盖层动作条给出「提取文字 / 翻译 / 截图问答 / 复制图像 / 取消」由用户当场选。
-    原来还套一层只装一个叶子的子菜单——实机反馈：一个选项没必要（平铺直出）。
-
-    截图栈（控制器/覆盖层/编排件）仍只有真触发时才装载——本函数不 import
-    ``screen_capture.actions``，装载点在动作回调里（``actions_for``）。
-    """
-    callback = getattr(pet, "on_screen_capture", None)
-    if not callable(callback):
-        return None  # 宿主没接这套面（纯桌宠变体）= 能力不可用，整组不出现
-    return add_action(menu, SCREEN_CAPTURE_LABEL, "size" if icons else None,
-                      callback, close_on_trigger=True)
 
 
 def add_balance(menu: QMenu, pet, *, icons: bool = True):

@@ -1082,9 +1082,6 @@ class OverlayShell(QObject):
     overlay 拓扑下 PetWindow 不再存在，这三项功能没有别的落点。
     """
 
-    # 「看看屏幕」worker → GUI 线程（wire 口径同 PetWindow.look_done）
-    look_done = Signal(str, str, bool)
-
     def __init__(self, app, instance, *, screen=None, sprite_factory=None,
                  agent_link_manager=None) -> None:
         super().__init__()
@@ -1164,13 +1161,6 @@ class OverlayShell(QObject):
         self._slot_signature_cache = None
         # 音乐（歌词）宿主：懒建（window_optional_services 同款生命周期）
         self._music_lyric = None
-        # 「看看屏幕」限流/忙碌状态（window.py 同名口径）
-        self._look_busy = False
-        self._last_look_ts = 0.0
-        # 识屏发起者（右键命中的那一只）：构造期给确定值，`_look_bubble` 按它
-        # 分发；`look_at_screen` 每次调用都会重记。
-        self._look_sprite = None
-        self.look_done.connect(self._on_look_done)
         # 黄金回旋：直接复用 golden_spin.GoldenSpinController（纯状态机：圈数
         # 累计/逐圈加速/缓动），宿主适配器把角度写进 sprite 的整帧旋转通道。
         # 懒建（默认关时不建对象、不 import golden_spin）。
@@ -2626,17 +2616,6 @@ class OverlayShell(QObject):
         return list(self.cats.get("idles", []) or [])
 
     @property
-    def on_look_synced(self):
-        """主动识屏答复同步进 AI 会话（``PetInstance.sync_look_to_chat`` 注入面）。
-
-        无聊天变体 / 未启用聊天 → None（proactive 侧 callable 判定后静默跳过）；
-        这正是 app.py ``_wire_window`` 里 ``win.on_look_synced`` 的等价注入。
-        """
-        if not self._chat_enabled():
-            return None
-        return getattr(self._instance, "sync_look_to_chat", None)
-
-    @property
     def hidden_bubble_redirect(self):
         """桌宠隐藏时的气泡改道面（灵动岛反馈气泡；``window_alerts`` 读它）。
 
@@ -3405,116 +3384,6 @@ class OverlayShell(QObject):
         controller = getattr(self, "_music_lyric", None)
         if controller is not None:
             controller.shutdown()
-
-    # ---- 看看屏幕（window.py look_at_screen 的 sprite 等价物）----
-    def look_at_screen(self, sprite=None) -> None:
-        """截屏 → 视觉问答 → 气泡答复（限流口径逐点对齐 window.py）。
-
-        ``sprite`` = 本次识屏的发起者（右键命中的那一只；``None`` = 主 sprite）。
-        旧版一窗一宠，答复气泡天经地义落在被点那只头顶；overlay 下先记住发起者
-        （``_look_sprite``），气泡由 ``_look_bubble`` 分发到**发起者自己的**跟随器
-        （B7b 接上逐 sprite 气泡后，子宠发起的识屏不再让主宠代答）。
-
-        手动视觉模块停用：早退（不冒泡、不起 ``overlay-look-screen`` 线程）。
-        """
-        if not feature_activation.is_active("vision"):
-            return
-        target = self.sprite if sprite is None else sprite
-        if target is None or target not in self._all_sprites():
-            return
-        if self._look_busy:
-            self._show_bubble_text_for(target, "上一张还没看完呢…", 3200)
-            return
-        self._look_sprite = target
-        now = time.monotonic()
-        if now - self._last_look_ts < 4.0:
-            self._look_bubble("喘口气嘛，刚看过啦…")
-            return
-        self._last_look_ts = now
-        self._look_busy = True
-        self._look_bubble("让我看看…", 6000)
-        # 主线程解析快照，后台 worker 只做网络/识图（同 window.py 的线程纪律）
-        settings = self._config.chat_settings()
-        provider = copy.copy(settings.active_config)
-        provider.api_key = self._config.resolve_api_key(provider)
-        system_prompt = settings.default_system_prompt
-        # 角色展示名按**发起者**的身份取（子宠可以有自己的角色）
-        pet_name = self._config.character_display_name(str(
-            self._sprite_config(self._look_sprite).get(
-                "character", catalog.DEFAULT_CHARACTER)))
-        threading.Thread(
-            target=self._look_worker,
-            args=(provider, system_prompt, pet_name),
-            daemon=True,
-            name="overlay-look-screen",
-        ).start()
-
-    def _look_worker(self, provider, system_prompt, pet_name: str = "") -> None:
-        from . import vision as vision_mod
-
-        try:
-            shot = vision_mod.capture_screen_bytes()
-            app_info = vision_mod.foreground_app_info()
-            reply = vision_mod.ask_about_screen(
-                shot, app_info, system_prompt, provider, pet_name=pet_name)
-            if shiboken6.isValid(self) is False:
-                return  # 壳已销毁：不再触碰信号
-            user_text = f"[看看屏幕] 前台窗口：{app_info}" if app_info else "[看看屏幕]"
-            self.look_done.emit(reply, user_text, False)
-        except Exception as exc:
-            logging.exception("看看屏幕失败")
-            if shiboken6.isValid(self) is False:
-                return
-            self.look_done.emit(str(exc), "", True)
-
-    def _look_bubble(self, text: str, duration_ms: int = 3200) -> None:
-        """识屏气泡：落**发起者**（``_look_sprite``，右键命中的那一只）头顶。
-
-        旧版一窗一宠，答复气泡天经地义落在被点那只头顶；B7b 接上逐 sprite 气泡
-        后，这里按发起者分发（``_show_bubble_text_for``：主 = 壳，子 = 它自己那只）。
-        飞行期丢弃：这条直写跟随器（不经 ``show_bubble``），不读门禁就会在
-        起飞中照样冒泡——鱼飞行过程中不弹气泡是全局要求。
-        """
-        if self._bubble_blocked(self._look_sprite):
-            return
-        self._show_bubble_text_for(self._look_sprite, text, duration_ms)
-
-    def _on_look_done(self, text: str, user_text: str, is_error: bool) -> None:
-        self._look_busy = False
-        if is_error:
-            self._look_bubble(f"看不清啊…{text[:60]}", 5000)
-            return
-        self._look_bubble(text, max(4000, min(12000, len(text) * 150)))
-        sync = self.on_look_synced
-        if callable(sync):
-            sync(user_text, text)
-
-    # ---- 截图（快速识屏 P0 切片 3：三个产品入口的 sprite 侧接线）----
-    def _screen_capture(self):
-        """三个截图动作的编排件（**本壳长期持有**，菜单对象每次右键重建）。
-
-        等价性：与 ``PetWindow`` 的三个同名入口指向**同一个**编排件实现
-        （``screen_capture.actions``），差别只在宿主面——本壳的 ``_config`` /
-        ``show_bubble`` / ``proactive_watcher`` / ``_instance.shell.island``。
-        采集闭环自己负责隐藏/还原窗口，所以这里不需要逐 sprite 的宿主路由。
-        """
-        from .screen_capture.actions import actions_for
-
-        return actions_for(self)
-
-    @property
-    def on_screen_capture(self):
-        """「截图 → 框选识屏」：采集 → 覆盖层动作条选动作（提取/翻译/问答/复制）。
-
-        手动视觉模块停用：空操作（不采集、不建编排件、不开覆盖层）——
-        ``_callback_available`` 只看"可调"，闸必须在落点。
-        """
-        def _run() -> None:
-            if not feature_activation.is_active("vision"):
-                return
-            self._screen_capture().run()
-
-        return _run
 
     # ---- 黄金回旋（复用 golden_spin.GoldenSpinController + sprite 宿主）----
     def _golden_spin_capable(self, sprite) -> bool:

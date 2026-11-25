@@ -326,39 +326,6 @@ FEATURES: dict[str, FeatureSpec] = {
         batch=BATCH_THIRD,
         entry_names=("拖文件到桌宠身上解读",),
     ),
-    # 手动视觉 vision（看看屏幕 / 截图提问）—— ENTRY-INVENTORY §看看屏幕
-    #   菜单：registry.py:304（look_screen）、307-309（screen_capture）
-    #   配置：**没有自己的顶层键**，全部寄生在 chat provider 上
-    #         （config.py 不写默认值，只有 chat/models.py:60-62 的 dataclass 默认）
-    #         + config.py:1328-1329（hotkey_look_screen / hotkey_screen_capture）
-    #   硬依赖 chat：翻译/问答走 chat 文本接口（screen_capture/translate.py:60-80）。
-    #   ⚠️ pet/vision.py 同时提供「前台窗口/光标查询」，被全屏自动隐藏与光标穿透
-    #   复用（platform_win.py:380、window_screen.py:70），门控只能切「截图→模型」
-    #   那一段，不能整模块挡——本清单只声明模块边界，切点留给执行层。
-    "vision": FeatureSpec(
-        id="vision",
-        name="看看屏幕",
-        desc="看一眼屏幕或框选一块区域截图，让 AI 描述、翻译或回答问题。",
-        category=CATEGORY_INTELLIGENCE,
-        search_aliases=("看看屏幕", "截图", "识屏", "视觉", "看图", "vision", "screenshot", "OCR"),
-        requires=("chat",),
-        optional_deps=(),
-        menu_action_ids=("look_screen", "screen_capture"),
-        config_keys=(
-            "chat.providers.<id>.vision_same_as_chat",
-            "chat.providers.<id>.vision_model",
-            "chat.providers.<id>.vision_base_url",
-            "chat.providers.<id>.vision_api_key_ref",
-            "chat.providers.<id>.vision_api_key",
-            "hotkey_look_screen",
-            "hotkey_screen_capture",
-        ),
-        needs_network=True,
-        needs_paid=True,  # 复用 chat 的 provider（视觉模型按 provider 配置）
-        needs_external_process=True,  # OCR 子进程 python -m pet.screen_capture.ocr_worker
-        batch=BATCH_THIRD,
-        entry_names=("「看看屏幕」「截图提问」及对应全局快捷键",),
-    ),
     # ============================================================ 第三批：联动
     # Agent 联动 agent_link —— ENTRY-INVENTORY §agent_link
     #   菜单：registry.py:363（agent_link）；消费统计 agent_cost 按清单归属本模块
@@ -530,7 +497,6 @@ MIGRATION_BASELINE: tuple[str, ...] = (
     "music",
     "chat",
     "file_interpret",
-    "vision",
     "agent_link",
     "dynamic_island",
     # 直播捕获/跨屏是**既有**设置项不是新功能：升级用户必须继承（开着捕获

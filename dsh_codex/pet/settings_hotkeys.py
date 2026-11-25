@@ -31,8 +31,6 @@ from .settings_widgets import SettingRow
 _ACTION_HINTS = {
     "open_settings": "在任意程序前台时按这个组合键，直接打开桌宠设置窗口。",
     "open_chat": "在任意程序前台时按这个组合键，直接打开 AI 对话窗口。",
-    "look_screen": "按一下就让它看一眼当前屏幕并说说看到了什么。",
-    "screen_capture": "按一下进入截图提问（框选区域后发给模型）。",
 }
 
 #: 占用说明（只在支持全局热键的平台上拼进 hint）。

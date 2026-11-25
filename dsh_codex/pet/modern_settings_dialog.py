@@ -937,7 +937,7 @@ class ModernSettingsDialog(QDialog):
         menu_page_layout.setSpacing(18)
         menu_available_actions = set(MENU_ACTIONS.ids)
         if not self.include_ai:
-            menu_available_actions.difference_update({"chat", "look_screen", "balance"})
+            menu_available_actions.difference_update({"chat", "balance"})
         self.menu_available_actions = frozenset(menu_available_actions)
         menu_enabled_actions = set(menu_available_actions)
         if not self.config.get("menu_easter_egg", DEFAULT_MENU_EASTER_EGG).get("enabled", True):
@@ -1711,8 +1711,6 @@ class ModernSettingsDialog(QDialog):
                     # 回复朗读依赖语音模块（共用其音频通道）：语音未激活时不挂出
                     *([("助手回复朗读", chat_reply_voice_rows)]
                       if _fa.is_active("voice") else []),
-                    # 视觉能力组依赖手动视觉模块：模块停用时不挂出（行已被上面 claim）
-                    *([("视觉能力", vision_rows)] if _fa.is_active("vision") else []),
                     (
                         "生成参数（高级）",
                         claim(

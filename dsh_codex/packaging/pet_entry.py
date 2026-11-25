@@ -42,10 +42,6 @@ if '--settings' in sys.argv:
     from pet.__main__ import _run_settings
     sys.exit(_run_settings())
 
-if '--ocr-worker' in sys.argv:
-    from pet.__main__ import _run_ocr_worker
-    sys.exit(_run_ocr_worker())
-
 # launch.py 的 Anaconda-safe Qt 预加载（冻结环境下也执行，无害）
 try:
     from launch import prefer_bundled_qt

@@ -341,7 +341,6 @@ def _content_frame_rect(pet) -> QRect:
 class PetWindow(QWidget, WindowFeatureGateMixin):
     """桌宠窗口本体。"""
 
-    look_done = Signal(str, str, bool)
     fullscreen_changed = Signal(bool)  # 全屏 watcher 线程 → 主线程（隐藏/恢复桌宠）
     cursor_visibility_changed = Signal(str)
     # 首帧就绪（一次性）：v4.2.1 起 GUI 线程不再同步解码首帧（da8f291），窗口刚
@@ -390,8 +389,6 @@ class PetWindow(QWidget, WindowFeatureGateMixin):
         self.on_open_quick_chat = None
         self.on_open_chat_settings = None
         self.on_show_balance = None
-        self.on_look_synced = None
-        self.on_look_screen = None
         self.on_open_modern_settings = None
         self.on_restore_fun_windows = None
         self.on_spawn_pet = None
@@ -458,9 +455,6 @@ class PetWindow(QWidget, WindowFeatureGateMixin):
         )
         self._speech_bubble.set_host_on_top(bool(config.get('on_top', True)))
         self._speech_bubble.clicked.connect(self._on_speech_bubble_clicked)
-        self._look_busy = False
-        self._last_look_ts = 0.0
-        self.look_done.connect(self._on_look_done)
         self._self_talk_enabled = bool(config.get('self_talk_enabled', False))
         self._self_talk_texts = self._read_self_talk_texts(config.get('self_talk_texts'))
         self._self_talk_duration_seconds = max(
@@ -3536,102 +3530,6 @@ class PetWindow(QWidget, WindowFeatureGateMixin):
             path = choose_sound(candidates)
             if path is not None:
                 play_sound(path, volume=volume)
-
-    # ================================================================ 看看屏幕
-    def _on_look_screen(self) -> None:
-        """Capture and analyse the screen outside the GUI thread.
-
-        手动视觉模块停用：早退（不冒「让我看看…」气泡、不起 ``pet-look-screen``
-        线程、不采集屏幕）。模块层拒绝冒泡只会给一个点不动的承诺。
-        """
-        if not feature_activation_mod.is_active('vision'):
-            return
-        if self._look_busy:
-            self.show_bubble("上一张还没看完呢…")
-            return
-        now = time.monotonic()
-        if now - self._last_look_ts < 4.0:
-            self.show_bubble("喘口气嘛，刚看过啦…")
-            return
-        self._last_look_ts = now
-        self._look_busy = True
-        self.show_bubble("让我看看…", 6000)
-
-        # 在主线程解析好快照，避免后台 worker 线程改写共享配置对象
-        import copy
-        settings = self.cfg.chat_settings()
-        provider = copy.copy(settings.active_config)
-        provider.api_key = self.cfg.resolve_api_key(provider)
-        system_prompt = settings.default_system_prompt
-        # 自我识别提示用的角色显示名（截图里的桌宠就是它自己）；别名优先
-        pet_name = self.cfg.character_display_name(
-            str(self.cfg.get('character', catalog.DEFAULT_CHARACTER))
-        )
-
-        threading.Thread(
-            target=self._look_worker,
-            args=(provider, system_prompt, pet_name),
-            daemon=True,
-            name="pet-look-screen",
-        ).start()
-
-    def look_at_screen(self) -> None:
-        """公开转发：触发一次"看看屏幕"识别（等价 _on_look_screen）。"""
-        self._on_look_screen()
-
-    def _look_worker(self, provider: Any, system_prompt: str, pet_name: str = "") -> None:
-        # 延迟导入：无 Chat / 不使用「看看屏幕」的实例启动时不加载 PIL
-        from . import vision as vision_mod
-        try:
-            shot = vision_mod.capture_screen_bytes()
-            app_info = vision_mod.foreground_app_info()
-            reply = vision_mod.ask_about_screen(
-                shot, app_info, system_prompt, provider, pet_name=pet_name
-            )
-            if shiboken6.isValid(self) is False:
-                return  # 窗口已销毁（退出/切角色），不再触碰信号
-            user_text = f"[看看屏幕] 前台窗口：{app_info}" if app_info else "[看看屏幕]"
-            self.look_done.emit(reply, user_text, False)
-        except Exception as exc:
-            logging.exception("看看屏幕失败")
-            if shiboken6.isValid(self) is False:
-                return
-            self.look_done.emit(str(exc), "", True)
-
-    def _on_look_done(self, text: str, user_text: str, is_error: bool) -> None:
-        self._look_busy = False
-        if is_error:
-            self.show_bubble(f"看不清啊…{text[:60]}", 5000)
-            return
-        self.show_bubble(text, max(4000, min(12000, len(text) * 150)))
-        if callable(self.on_look_synced):
-            self.on_look_synced(user_text, text)
-
-    # ---- 截图（快速识屏 P0 切片 3：三个产品入口的窗口侧接线）------------------
-    def _screen_capture(self):
-        """三个截图动作的编排件（**本窗长期持有**）。
-
-        为什么挂在窗口上而不是每次右键现造：一次采集会话横跨菜单关闭（菜单触发
-        后立刻收起，覆盖层还在框选），编排件必须活得比菜单久。编排与依赖解析全在
-        ``pet/screen_capture/actions.py``（宿主面 duck-typed），这里只挂三个回调。
-        """
-        from .screen_capture.actions import actions_for
-
-        return actions_for(self)
-
-    @property
-    def on_screen_capture(self):
-        """「截图 → 框选识屏」：采集 → 覆盖层动作条选动作（提取/翻译/问答/复制）。
-
-        手动视觉模块停用：空操作——不采集屏幕、不建编排件、不开覆盖层
-        （注册表 ``_callback_available`` 只看"可调"，故闸必须在落点）。
-        """
-        def _run() -> None:
-            if not feature_activation_mod.is_active('vision'):
-                return
-            self._screen_capture().run()
-
-        return _run
 
     def contextMenuEvent(self, event) -> None:  # noqa: N802
         if self._context_menu_suppressed:

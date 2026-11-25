@@ -432,10 +432,6 @@ def _read_spawn_offset_env() -> int:
 # 播放器路径预热的错峰延迟：排在动画预热之后，避开多开启动期的 IO 洪峰。
 _MUSIC_PLAYER_WARM_DELAY_MS = 2500
 
-#: 归「手动视觉 vision」模块的全局快捷键动作（注册与回调双守的共用清单）。
-#: ``hotkey_open_chat`` 不在此列：chat 的闸在 enable_chat 单源上。
-_VISION_HOTKEY_ACTIONS = frozenset({"look_screen", "screen_capture"})
-
 
 def _warm_music_player_paths() -> None:
     """后台线程暖音乐播放器路径缓存（幂等，可重复调用）。
@@ -598,11 +594,6 @@ class PetInstance:
         win.on_open_quick_chat = self._slot_wrap(self.open_quick_chat) if self.enable_chat else None
         win.on_open_chat_settings = self._slot_wrap(self.open_chat_settings) if self.enable_chat else None
         win.on_show_balance = self._slot_wrap(self.shell.show_balance) if self.enable_chat else None
-        win.on_look_synced = self._slot_wrap(self.sync_look_to_chat) if self.enable_chat else None
-        win.on_look_screen = win.look_at_screen if self.enable_chat and hasattr(win, "look_at_screen") else None
-        # 截图（快速识屏 P0）：状态与短结果上灵动岛——岛归 AppShell 所有，窗口侧
-        # 没有别的路径，这里显式注入取岛回调（岛会被重建，所以传可调用者而非实例）。
-        win.screen_capture_island = lambda: getattr(self.shell, "island", None)
         win.on_open_modern_settings = self._slot_wrap(self.open_modern_settings)
         # 桌宠隐藏时的气泡改道面（DSH 联动等非交互反馈气泡 → 灵动岛，见
         # window_alerts.redirect_hidden_bubble）；岛对话不可用时注入方返回 False。
@@ -1217,47 +1208,6 @@ class PetInstance:
                 setter(enabled, visible=visible)
 
     # ------------------------------------------------------------ 其它窗口级
-    def sync_look_to_chat(self, user_text: str, reply: str) -> None:
-        """把「看看屏幕/主动识屏」的问答同步进 AI 对话记录（issue #24）。
-
-        聊天窗口已创建 → 走窗口内同步（含界面即时刷新）；
-        聊天窗口从未打开 → 直接写入当前角色最新会话（无则新建），之后再打开
-        聊天窗口即可在历史里回看全文——气泡里被省略/分页的内容不再无处可查。
-        """
-        if not self.enable_chat or not str(reply or "").strip():
-            return
-        if self.chat_window is not None and hasattr(self.chat_window, "append_look_sync"):
-            self.chat_window.append_look_sync(user_text, reply)
-            return
-        try:
-            from .chat.models import ChatMessage
-            from .chat.session_store import SessionStore
-
-            store = SessionStore(self.config.dir, getattr(self.config, "instance_id", ""))
-            # ``character`` 是每宠键：会话按角色隔离，读主配置会稳定拿到出厂默认
-            # 角色，slot≠0 的宠聊天就串到默认角色的会话里（同族缺陷：进程级服务
-            # 读每宠键）。身份统一经 ``_identity_config()`` 取当前呈现身份。
-            character_id = str(self._identity_config().get(
-                "character", catalog.DEFAULT_CHARACTER))
-            sessions = store.list(character_id)
-            if sessions:
-                session = sessions[0]
-            else:
-                settings = self.config.chat_settings()
-                session = store.create(
-                    character_id,
-                    settings.active_provider,
-                    settings.default_system_prompt,
-                )
-            msgs = [ChatMessage("user", str(user_text)), ChatMessage("assistant", str(reply))]
-            synced, _absorbed = store.append_messages(session, msgs)
-            if synced is None:
-                # 会话已被并发删除等边界：本地兜底（保持旧行为）
-                session.messages.extend(msgs)
-                store.save(session)
-        except Exception:
-            logging.exception("同步识屏问答到会话记录失败")
-
     def _set_autostart(self, enabled: bool, win=None) -> bool:
         ok = autostart_mod.set_enabled(bool(enabled))
         self.config.set("autostart_wanted", bool(enabled))
@@ -2739,31 +2689,19 @@ class AppShell:
         self._apply_global_hotkeys()
 
     def _apply_global_hotkeys(self) -> None:
-        """按当前配置重新注册全部热键（改键/启动/外部配置变更后调用）。
-
-        手动视觉（看看屏幕 / 截图提问）模块停用：这两个动作**不注册**——``apply``
-        是全量重设，从 bindings 里拿掉即顺带注销旧绑定，留着空转的键只会让用户
-        按下去毫无反应。回调落点另有早退兜底（残留绑定/老菜单直达时不再采集）。
-        """
+        """按当前配置重新注册全部热键（改键/启动/外部配置变更后调用）。"""
         service = getattr(self, "_hotkeys", None)
         if service is None or not getattr(service, "installed", False):
             return
         from .hotkeys import ACTIONS
 
-        vision_active = feature_activation_mod.is_active("vision")
         bindings = {
             action: self.config.get(key) for action, key in ACTIONS.items()
-            if vision_active or action not in _VISION_HOTKEY_ACTIONS
         }
         callbacks = {
             "open_settings": self._hotkey_open_settings,
             "open_chat": self._hotkey_open_chat,
-            "look_screen": self._hotkey_look_screen,
-            "screen_capture": self._hotkey_screen_capture,
         }
-        if not vision_active:
-            callbacks = {a: cb for a, cb in callbacks.items()
-                         if a not in _VISION_HOTKEY_ACTIONS}
         try:
             failures = service.apply(bindings, callbacks)
         except Exception:
@@ -2796,36 +2734,6 @@ class AppShell:
         quick = getattr(self._hotkey_overlay(), "open_quick_chat", None)
         if callable(quick):
             quick()
-
-    def _hotkey_look_screen(self) -> None:
-        """看看屏幕：与右键「看看屏幕」同一条入口（不传 sprite = 主宠）。
-
-        手动视觉模块停用：早退（热键本身不注册，本条防残留绑定/直连回调兜底）。
-        """
-        if not feature_activation_mod.is_active("vision"):
-            return
-        look = getattr(self._hotkey_overlay(), "look_at_screen", None)
-        if callable(look):
-            look()
-            return
-        legacy = getattr(getattr(self.instance, "win", None), "look_at_screen", None)
-        if callable(legacy):
-            legacy()
-
-    def _hotkey_screen_capture(self) -> None:
-        """截图提问：与右键「截图提问」同一条入口。
-
-        手动视觉模块停用：早退（同 ``_hotkey_look_screen``）。
-        """
-        if not feature_activation_mod.is_active("vision"):
-            return
-        capture = getattr(self._hotkey_overlay(), "on_screen_capture", None)
-        if callable(capture):
-            capture()
-            return
-        legacy = getattr(getattr(self.instance, "win", None), "on_screen_capture", None)
-        if callable(legacy):
-            legacy()
 
     def _install_session_watcher(self) -> None:
         """安装会话结束探测器（幂等；实例属性强引用保活，不跨实例共享）。"""

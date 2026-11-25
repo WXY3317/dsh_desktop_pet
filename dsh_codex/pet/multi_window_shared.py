@@ -256,16 +256,6 @@ class MultiWindowProxy:
             if hasattr(w, "hold_bubble"):
                 w.hold_bubble(seconds)
 
-    def on_look_synced(self, user_text: str, reply: str) -> None:
-        # 主动识屏答复同步进**各窗**的 AI 会话（各窗独立会话目录）
-        for w in self._windows():
-            cb = getattr(w, "on_look_synced", None)
-            if callable(cb):
-                try:
-                    cb(user_text, reply)
-                except Exception:
-                    log.exception("主动识屏回复同步进会话失败")
-
     @property
     def cats(self) -> dict:
         # 联动动作池按「首个含动作包的窗」归类（角色不同动作名不同，缺失名 no-op）

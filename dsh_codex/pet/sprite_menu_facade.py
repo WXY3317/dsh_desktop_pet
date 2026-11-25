@@ -356,22 +356,6 @@ class SpriteMenuFacade:
 
         return _open
 
-    @property
-    def on_look_screen(self):
-        """「看看屏幕」：``OverlayShell.look_at_screen(sprite)``（PetWindow.look_at_screen
-        的 sprite 等价物，同样只在聊天可用时注入）。
-
-        闭包绑定本次菜单的作用对象：答复气泡归被点的那一只（旧版一窗一宠天然
-        如此），不绑就等于右击子肥鱼却让主肥鱼答话。
-        """
-        if not self._chat_enabled():
-            return None
-        fn = getattr(self._shell, "look_at_screen", None)
-        if not callable(fn):
-            return None
-        sprite = self.sprite
-        return lambda: fn(sprite)
-
     # ---------------------------------------------------------------- 进程级服务（AppShell）
     def _service_host(self):
         """手动服务结果（余额 / 天气）的宿主：**发起 sprite 的代次呈现器**。
@@ -607,16 +591,6 @@ class SpriteMenuFacade:
 
     def request_quit(self) -> None:  # add_quit 的调用面
         self.close()
-
-    # ---------------------------------------------------------------- 截图（快速识屏）
-    #
-    # 入口一律**转发到壳**（``OverlayShell.on_screen_capture``）：截图编排件
-    # 要活得比菜单久（一次采集会话横跨菜单关闭），而本 facade 每次右键都重建，
-    # 不能当宿主——宿主是壳（见 ``overlay_shell._screen_capture``）。
-    @property
-    def on_screen_capture(self):
-        """「截图 → 框选识屏」：转发到壳的入口。"""
-        return getattr(self._shell, "on_screen_capture", None)
 
     # ---------------------------------------------------------------- Agent 联动
     def _agent_manager(self):

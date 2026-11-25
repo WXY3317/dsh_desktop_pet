@@ -42,16 +42,12 @@ WM_HOTKEY = 0x0312
 ACTIONS: dict[str, str] = {
     "open_settings": "hotkey_open_settings",
     "open_chat": "hotkey_open_chat",
-    "look_screen": "hotkey_look_screen",
-    "screen_capture": "hotkey_screen_capture",
 }
 
 #: 动作的中文名（日志/提示用）
 ACTION_LABELS: dict[str, str] = {
     "open_settings": "打开设置",
     "open_chat": "AI 对话",
-    "look_screen": "看看屏幕",
-    "screen_capture": "截图提问",
 }
 
 #: 注册 id 基址（进程内唯一即可；不与 Windows 预定义热键冲突）
