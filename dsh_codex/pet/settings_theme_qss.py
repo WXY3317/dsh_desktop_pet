@@ -7,7 +7,68 @@ settings_widgets（本模块未引用）。
 """
 from __future__ import annotations
 
+import tempfile
+from pathlib import Path
+
 from .settings_widgets import _system_dark, BROWSER_CONTROL_STYLESHEET
+
+
+#: 勾选框选中态的强调色。沿用设置窗选中蓝（与焦点环、侧栏选中左条同源），
+#: 替换掉 Qt 默认的黑色实心方块。浅/深两档都用一个蓝，保证深浅主题观感一致。
+CHECKBOX_ACCENT = "#0a84ff"
+
+#: 对勾图标缓存目录：QSS 的 image 不支持 data URI（加载失败会静默不画），
+#: 所以落成缓存文件再用路径引用。缺失时按需重建。
+_CHECK_ICON_DIR = Path(tempfile.gettempdir()) / "dsh-pet-icons"
+
+
+def _check_mark_uri(color: str) -> str:
+    """蓝色对勾（内联 SVG 落盘，避免新增资源文件），颜色跟随 CHECKBOX_ACCENT。"""
+    path = _CHECK_ICON_DIR / f"check-{color.lstrip('#')}.svg"
+    if not path.exists():
+        svg = (
+            '<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32">'
+            f'<path d="M6.4 16.8l6.2 6.2 13-13.2" fill="none" stroke="{color}" '
+            'stroke-width="4.4" stroke-linecap="round" stroke-linejoin="round"/></svg>'
+        )
+        _CHECK_ICON_DIR.mkdir(parents=True, exist_ok=True)
+        path.write_text(svg, encoding="utf-8")
+    return path.as_posix()
+
+
+def _checkbox_stylesheet(dark: bool) -> str:
+    """勾选框（含列表项 indicator）QSS：未选中浅灰描边、选中仅在浅底上画蓝勾。
+
+    选中态不再整块填充蓝色（太突兀），只保留原底色并把对勾换成蓝色。
+    深色档把未选中的底色/描边调暗以贴合深色卡片。
+    """
+    if dark:
+        idle_bg, idle_border = "#2e2e35", "#55555e"
+        hover_border = "#7a7a84"
+    else:
+        idle_bg, idle_border = "#ffffff", "#c7cbd1"
+        hover_border = "#9aa0a6"
+    check_mark = _check_mark_uri(CHECKBOX_ACCENT)
+    return f"""
+/* 勾选框：替换 Qt 默认黑色实心方块；选中态只在浅底上画蓝色对勾 */
+QCheckBox::indicator, QRadioButton::indicator,
+QListWidget::indicator, QTreeWidget::indicator, QTableView::indicator {{
+    width: 15px;
+    height: 15px;
+    border: 1px solid {idle_border};
+    border-radius: 4px;
+    background: {idle_bg};
+}}
+QCheckBox::indicator:hover, QRadioButton::indicator:hover,
+QListWidget::indicator:hover, QTreeWidget::indicator:hover {{
+    border-color: {hover_border};
+}}
+QCheckBox::indicator:checked, QRadioButton::indicator:checked,
+QListWidget::indicator:checked, QTreeWidget::indicator:checked,
+QTableView::indicator:checked {{
+    image: url("{check_mark}");
+}}
+"""
 
 
 _DARK_OVERRIDE = """
@@ -74,13 +135,8 @@ QFrame#cardSeparator { background: #33333a; }
 QLabel#settingLabel { color: #e0e0e6; }
 QLabel#settingHint { color: #9a9aa3; }
 QLabel#quickLaunchName { color: #e0e0e6; }
-QLabel#quickLaunchDetail, QLabel#quickLaunchCount, QLabel#quickLaunchEmpty,
-QLabel#menuLayoutEditorLabel, QLabel#menuLayoutPreviewLabel,
-QLabel#menuLayoutEditorHint { color: #a8a8b0; }
+QLabel#quickLaunchDetail, QLabel#quickLaunchCount, QLabel#quickLaunchEmpty { color: #a8a8b0; }
 QLabel#quickLaunchEmpty { background: #26262c; border-color: #3c3c44; }
-QFrame#menuLayoutEditorPanel, QFrame#menuLayoutPreviewPanel {
-    background: #26262c; border: 1px solid #3c3c44; border-radius: 10px;
-}
 QFrame#imagePreviewDrawer {
     background: #242429; border: none; border-left: 1px solid #44444d;
 }
@@ -95,18 +151,6 @@ QLabel#settingLabel:disabled, QLabel#settingHint:disabled { color: #66666e; }
 SettingRow[searchMatch="true"], AuthorRow[searchMatch="true"] { background: #2c3a4e; }
 QListWidget#quickLaunchList { background: #26262c; border: 1px solid #3c3c44; }
 QListWidget#quickLaunchList::item:selected { background: #3a3a46; color: #ffffff; }
-QTreeWidget#menuLayoutTree, QTreeWidget#menuLayoutPreview {
-    background: #2a2a30;
-    border-color: #3a3a42;
-}
-QTreeWidget#menuLayoutTree::item:hover { background: #303036; }
-QTreeWidget#menuLayoutTree::item:selected { background: #3a3a46; color: #ffffff; }
-QTreeWidget#menuLayoutTree QHeaderView::section {
-    background: #303036;
-    border-bottom-color: #404048;
-    color: #a8a8b0;
-}
-QLabel#menuLayoutPreviewLabel { color: #a8a8b0; }
 QMenu { background: #2a2a30; color: #e4e4e9; border: 1px solid #45454f; }
 QMenu::item:selected { background: #3a3a46; }
 QPushButton { background: #3a3a42; border: 1px solid #4a4a54; color: #e4e4e9; }
@@ -176,10 +220,11 @@ def _settings_stylesheet(theme: str = "system") -> str:
     base = _LIGHT_SETTINGS_STYLESHEET + light_patch
     dark = theme == "dark" or (theme == "system" and _system_dark())
     accent = settings_selection_accent(dark)
+    checkbox = _checkbox_stylesheet(dark)
     if not dark:
-        return (base + BROWSER_CONTROL_STYLESHEET).replace(_SELECTION_BAR_TOKEN, accent)
+        return (base + BROWSER_CONTROL_STYLESHEET + checkbox).replace(_SELECTION_BAR_TOKEN, accent)
     return (base + _DARK_OVERRIDE + BROWSER_CONTROL_STYLESHEET
-            + _DARK_BROWSER_OVERRIDE).replace(_SELECTION_BAR_TOKEN, accent)
+            + _DARK_BROWSER_OVERRIDE + checkbox).replace(_SELECTION_BAR_TOKEN, accent)
 
 
 _LIGHT_SETTINGS_STYLESHEET = """
@@ -333,8 +378,7 @@ SettingRow[searchMatch="true"], AuthorRow[searchMatch="true"] {
 QScrollArea#settingsScroll, QScrollArea#settingsScroll > QWidget > QWidget {
     background: transparent;
 }
-QLabel#quickLaunchCount, QLabel#menuLayoutEditorLabel, QLabel#menuLayoutPreviewLabel,
-QLabel#menuLayoutEditorHint {
+QLabel#quickLaunchCount {
     color: #6f7378;
     font-size: 12px;
     font-weight: 500;
@@ -361,12 +405,6 @@ QListWidget#quickLaunchList::item {
     border-radius: 6px;
 }
 QListWidget#quickLaunchList::item:selected { background: #e8e8e8; color: #202020; }
-QLabel#menuLayoutEditorHint { font-weight: 400; }
-QFrame#menuLayoutEditorPanel, QFrame#menuLayoutPreviewPanel {
-    background: #fbfbfc;
-    border: 1px solid #e2e4e8;
-    border-radius: 10px;
-}
 QFrame#imagePreviewDrawer {
     background: #ffffff;
     border: none;
@@ -379,34 +417,6 @@ QLabel#imagePreviewCount, QLabel#imagePreviewPath { color: #777b80; font-size: 1
 QLabel#imagePreviewEmpty { color: #777b80; }
 QPushButton#imagePreviewClose { background: transparent; border: none; font-size: 20px; }
 QPushButton#imagePreviewClose:hover { background: #eceef1; }
-QTreeWidget#menuLayoutTree, QTreeWidget#menuLayoutPreview {
-    background: #ffffff;
-    border: 1px solid #e2e4e8;
-    border-radius: 10px;
-    outline: none;
-    padding: 4px;
-}
-QTreeWidget#menuLayoutTree::item, QTreeWidget#menuLayoutPreview::item {
-    min-height: 28px;
-    padding: 1px 5px;
-    border-radius: 6px;
-}
-QTreeWidget#menuLayoutTree::item:hover { background: #f4f5f6; }
-QTreeWidget#menuLayoutTree::item:selected {
-    background: #e9eef5;
-    color: #202020;
-}
-QTreeWidget#menuLayoutPreview::item:hover { background: transparent; }
-QTreeWidget#menuLayoutTree QHeaderView::section {
-    min-height: 28px;
-    padding: 0 8px;
-    background: #f7f7f8;
-    border: none;
-    border-bottom: 1px solid #e8e9ec;
-    color: #6f7378;
-    font-size: 12px;
-    font-weight: 500;
-}
 QMenu {
     background: #ffffff;
     color: #202020;

@@ -78,18 +78,82 @@ def _active_sources(core, settings):
     return core.normalize_sources({"sources": selected, "source": None})
 
 
+def _source_label(source):
+    """菜单里显示的名字：有 label 用 label，否则退回域名 / 文件名。"""
+    label = str(source.get("label") or "").strip()
+    if label:
+        return label
+    url = str(source.get("url") or "").strip()
+    if url:
+        return _subscription_host(url)
+    path = str(source.get("path") or "").strip()
+    return Path(path).stem if path else "订阅"
+
+
+def _source_key(source):
+    """同一条订阅的稳定身份，与 ``core.normalize_sources`` 去重口径一致。"""
+    url = str(source.get("url") or "").strip()
+    if url:
+        return ("http", url)
+    path = str(source.get("path") or "").strip()
+    return ("file", path) if path else None
+
+
+def _with_source_enabled(settings, index):
+    """把第 index 条订阅设为唯一启用项，返回新的 settings；无需改动时返回 None。
+
+    纯函数（不写盘）：菜单、设置页、测试共用同一套「当前使用哪一条」的语义。
+    """
+    sources = _stored_sources(settings)
+    if not 0 <= index < len(sources):
+        return None
+    if all(bool(source.get("enabled", True)) == (i == index)
+           for i, source in enumerate(sources)):
+        return None
+    updated = dict(settings)
+    updated["sources"] = [dict(source, enabled=(i == index))
+                          for i, source in enumerate(sources)]
+    updated["source"] = dict(updated["sources"][index])
+    return updated
+
+
 class _ProxyStatus(QObject):
+    """岛卡片 / 右键菜单读的代理状态快照：连接态 + 忙标志 + 当前线路（地区 / 节点 / 延迟）。
+
+    故意不提供"节点变了"的信号：卡片展开时本来就有每秒 tick 走
+    ``_sync_card_labels``，收起时那张卡没人看；为 10 秒一次的轮询再加一条信号，
+    只会白刷一次看不见的界面。连接态与忙标志翻转才值得发信号——前者点灯改文案，
+    后者让岛卡上的代理开关在异步连接期间置灰，避免连点。
+    """
+
     changed = Signal(bool)
+    busy_changed = Signal(bool)
 
     def __init__(self):
         super().__init__()
         self.connected = False
+        self.busy = False
+        self.region = ""
+        self.node = ""
+        self.delay = None
 
     def set_connected(self, connected):
         connected = bool(connected)
         if connected != self.connected:
             self.connected = connected
             self.changed.emit(connected)
+
+    def set_busy(self, busy):
+        busy = bool(busy)
+        if busy != self.busy:
+            self.busy = busy
+            self.busy_changed.emit(busy)
+
+    def set_node(self, region, node, delay):
+        """记录当前线路。延迟只认正数：0 与 None 在 mihomo 里都表示"没测到"。"""
+        self.region = str(region or "")
+        self.node = str(node or "")
+        self.delay = delay if isinstance(delay, (int, float)) and delay > 0 else None
 
 
 proxy_status = _ProxyStatus()
@@ -119,7 +183,7 @@ class ClashService(QObject):
         self.delay = None
         self.session_bytes = 0
         self.error = ""
-        self.changed.connect(lambda: proxy_status.set_connected(self.connected))
+        self.changed.connect(self._publish_proxy_status)
         self.completed.connect(self._finished)
         self.polled.connect(self._apply_poll)
         self.monitored.connect(self._apply_monitor)
@@ -138,6 +202,16 @@ class ClashService(QObject):
         app = QApplication.instance()
         if app is not None:
             app.aboutToQuit.connect(self.shutdown)
+
+    def _publish_proxy_status(self):
+        """把当前线路与连接态同步进全局快照（岛卡片 / 右键菜单读它）。
+
+        先写线路再写连接态：``set_connected`` 是唯一会点灯的那个，翻成"已连接"
+        的那一刻卡片拿到的必须是同一批新线路，不能先看到上一条。
+        """
+        proxy_status.set_busy(self.busy)
+        proxy_status.set_node(self.region, self.node, self.delay)
+        proxy_status.set_connected(self.connected)
 
     def _settings_timestamp(self):
         try:
@@ -175,7 +249,8 @@ class ClashService(QObject):
             return
         self.busy = True
         self.status = {"connect": "连接中", "disconnect": "断开中",
-                       "switch": "切换中", "reload": "应用设置中"}[kind]
+                       "switch": "切换中", "reload": "应用设置中",
+                       "source": "切换订阅中"}[kind]
         self.error = ""
         self.changed.emit()
         future = self.pool.submit(operation)
@@ -260,18 +335,60 @@ class ClashService(QObject):
             return picked
         self._submit("switch", switch)
 
+    def switch_source(self, index):
+        """换一条订阅：它成为唯一启用项，已连接时用新订阅重建内核。
+
+        与设置页是同一份真相——只改 ``settings.json``，界面上的勾选由文件变更回读；
+        已连接时内核配置是从旧订阅写出来的，必须停了重写，光改勾选不生效。
+        """
+        if self.busy or self.closing:
+            return
+        sources = _stored_sources(self.settings)
+        if not 0 <= index < len(sources):
+            return
+        name = _source_label(sources[index])
+        updated = _with_source_enabled(self.settings, index)
+        if updated is None:
+            return
+        try:
+            self.core.save_settings(updated)
+        except OSError as exc:
+            QMessageBox.warning(None, "切换订阅失败", f"写入订阅设置失败：{exc}"[:400])
+            return
+        self.settings = self.core.load_settings()
+        self._settings_mtime = self._settings_timestamp()
+        self.changed.emit()
+
+        def apply():
+            if not self.engine.alive():
+                return None
+            self.engine.stop()
+            if not self.connected:
+                # 断开状态只需把旧内核收掉：下次连接会按新订阅重写配置。
+                return None
+            try:
+                picked = self._prepare()
+                self.engine.set_tun(True)
+                if not self.engine.tun_on():
+                    raise RuntimeError("虚拟网卡未开启")
+            except Exception as exc:  # 附带"已切到哪条"的上下文再上抛
+                raise RuntimeError(f"已切到「{name}」，但新订阅连不上：{exc}") from exc
+            return picked
+
+        self._submit("source", apply)
+
     def _finished(self, kind, value, error):
         if self.closing:
             return
         self.busy = False
         self.error = error or ""
         if error:
-            if kind in ("connect", "reload"):
+            if kind in ("connect", "reload", "source"):
                 self.connected = False
-        elif kind in ("connect", "switch") or (kind == "reload" and value):
+        elif kind in ("connect", "switch") or (kind in ("reload", "source") and value):
             self.connected = True
             self.region, self.node, self.delay = value
-        elif kind in ("disconnect", "reload"):
+        elif kind in ("disconnect", "reload", "source"):
             self.connected = False
         self.status = "已连接" if self.connected else ("连接失败" if error else "未连接")
         self.changed.emit()
@@ -351,6 +468,8 @@ class ClashService(QObject):
         if self.closing:
             return
         self.closing = True
+        proxy_status.set_busy(False)
+        proxy_status.set_node("", "", None)
         proxy_status.set_connected(False)
         self.poll_timer.stop()
         self.monitor_timer.stop()
@@ -374,7 +493,7 @@ class ClashSettingsPanel(QWidget):
         self.status = QLabel()
         layout.addWidget(self.status)
         self.sources = QListWidget()
-        layout.addWidget(QLabel("订阅（勾选当前使用；其他订阅会保留）"))
+        layout.addWidget(QLabel("订阅（勾选当前使用；其他订阅会保留，右键「代理 → 切换订阅」同效）"))
         layout.addWidget(self.sources)
         selected = False
         for source in _stored_sources(self.settings):
@@ -421,6 +540,13 @@ class ClashSettingsPanel(QWidget):
         self.allowance_ready.connect(self._show_allowances)
         self.name_ready.connect(self._apply_detected_name)
         self._refresh()
+        # 订阅也可能在别处被改（右键「代理 → 切换订阅」、或另一个设置进程）：
+        # 盯 settings.json 的 mtime，把蓝色对勾跟到盘上的启用项。
+        self._settings_mtime = self._settings_timestamp()
+        self._watch = QTimer(self)
+        self._watch.setInterval(2000)
+        self._watch.timeout.connect(self._sync_external_selection)
+        self._watch.start()
         for index in range(self.sources.count()):
             source = self.sources.item(index).data(Qt.ItemDataRole.UserRole)
             if source.get("type") == "http" and source.get("label") in (
@@ -436,6 +562,37 @@ class ClashSettingsPanel(QWidget):
         item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
         item.setCheckState(Qt.CheckState.Checked if enabled else Qt.CheckState.Unchecked)
         self.sources.addItem(item)
+
+    def _settings_timestamp(self):
+        try:
+            return Path(self.core.SETTINGS_PATH).stat().st_mtime_ns
+        except OSError:
+            return None
+
+    def _sync_external_selection(self):
+        """外部改了订阅选择：只搬勾选态，不重建列表（别把用户未保存的编辑冲掉）。
+
+        盘上没有启用项时按兵不动——那种状态多来自「刚加了链接还没保存」，
+        这时动手只会把用户正勾着的新条目清掉。
+        """
+        stamp = self._settings_timestamp()
+        if stamp == self._settings_mtime:
+            return
+        self._settings_mtime = stamp
+        settings = self.core.load_settings()
+        active = {_source_key(source) for source in _stored_sources(settings)
+                  if source.get("enabled", True)}
+        if not active:
+            return
+        self.settings = settings
+        with QSignalBlocker(self.sources):
+            for index in range(self.sources.count()):
+                item = self.sources.item(index)
+                source = item.data(Qt.ItemDataRole.UserRole)
+                checked = _source_key(source) in active
+                item.setCheckState(Qt.CheckState.Checked if checked
+                                   else Qt.CheckState.Unchecked)
+                item.setData(Qt.ItemDataRole.UserRole, dict(source, enabled=checked))
 
     def _select_source(self, selected):
         if selected.checkState() != Qt.CheckState.Checked:
@@ -590,6 +747,7 @@ class ClashSettingsPanel(QWidget):
                        direct_cn=self.direct.isChecked(), country_priority=priority)
         self.core.save_settings(current)
         self.settings = current
+        self._settings_mtime = self._settings_timestamp()
 
     def _refresh(self):
         self.status.setText("订阅与路由设置 · 连接状态请查看桌宠右键「代理」菜单")
@@ -645,4 +803,22 @@ def add_proxy_menu(menu):
             action = countries.addAction(label)
             action.setEnabled(not current.busy)
             action.triggered.connect(lambda _checked=False, c=code: current.switch_country(c))
+    _add_source_menu(proxy, current)
     return proxy
+
+
+def _add_source_menu(proxy, current):
+    """「切换订阅」：勾选态的蓝色对勾与设置页那份列表同源（settings.json）。"""
+    sources = _stored_sources(getattr(current, "settings", None) or {})
+    if not sources:
+        return None
+    menu = proxy.addMenu("切换订阅")
+    for index, source in enumerate(sources):
+        action = menu.addAction(_source_label(source))
+        action.setCheckable(True)
+        action.setChecked(bool(source.get("enabled", True)))
+        action.setEnabled(not current.busy)
+        # 触发即收菜单：这是一次提交，不像音乐开关那样连点调整。
+        action.setProperty("closeOnTrigger", True)
+        action.triggered.connect(lambda _checked=False, i=index: current.switch_source(i))
+    return menu

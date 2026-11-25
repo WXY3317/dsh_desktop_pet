@@ -517,7 +517,7 @@ class DynamicIsland(QWidget):
 
     clicked = Signal()  # click_action == "toggle_pet" 时的单击（旧行为）
     toggle_pet_requested = Signal()
-    open_chat_requested = Signal()
+    open_chat_requested = Signal()  # 兼容旧接线：卡片「聊天」按钮已换成代理开关，卡片不再发它
     open_settings_requested = Signal()
     card_expanded = Signal()  # 卡片展开（AppShell 借此静默刷新余额）
     chat_requested = Signal()  # 桌宠隐藏时单击胶囊（hidden_chat 开启）：弹岛对话气泡
@@ -755,6 +755,7 @@ class DynamicIsland(QWidget):
         # `_net_timer` 还不存在时碰到订阅分支（见 _plan_inputs / _sync_network_slot）。
         self._build_card()
         proxy_status.changed.connect(self._on_proxy_status_changed)
+        proxy_status.busy_changed.connect(self._on_proxy_busy_changed)
 
         self._apply_position()
         self._sync_network_slot()
@@ -958,6 +959,10 @@ class DynamicIsland(QWidget):
         self._content_cache_key = None
         self._sync_card_labels()
         self.update()
+
+    def _on_proxy_busy_changed(self, _busy: bool) -> None:
+        """连/断代理开始与结束时立刻改按钮文案与可用态，不等下一秒 tick。"""
+        self._sync_card_labels()
 
     def _arm_dot_done(self) -> None:
         """进入完成瞬态：绿点亮起 4s（单次 QTimer）。
@@ -1841,13 +1846,13 @@ class DynamicIsland(QWidget):
                                   _CARD_MARGIN_X, _CARD_MARGIN_BOTTOM)
         layout.setSpacing(0)
 
-        # ---- A 概览区：主读数（大号）+ 峰谷 + 状态点与状态文字 ----
+        # ---- A 概览区：主读数 = 当前线路（大号）+ 延迟 + 状态点与状态文字 ----
         self._card_overview = QWidget(self._card_box)
         overview = QVBoxLayout(self._card_overview)
         overview.setContentsMargins(0, 0, 0, 0)
         overview.setSpacing(_CARD_LINE_GAP)
-        self._card_balance_label = QLabel(self._card_overview)
-        self._card_tier_label = QLabel(self._card_overview)
+        self._card_node_label = QLabel(self._card_overview)
+        self._card_delay_label = QLabel(self._card_overview)
         self._card_status_row = QWidget(self._card_overview)
         status_line = QHBoxLayout(self._card_status_row)
         status_line.setContentsMargins(0, 0, 0, 0)
@@ -1857,7 +1862,7 @@ class DynamicIsland(QWidget):
         status_line.addWidget(self._card_status_dot, 0, Qt.AlignmentFlag.AlignVCenter)
         status_line.addWidget(self._card_status_label, 0, Qt.AlignmentFlag.AlignVCenter)
         status_line.addStretch(1)
-        for widget in (self._card_balance_label, self._card_tier_label,
+        for widget in (self._card_node_label, self._card_delay_label,
                        self._card_status_row):
             overview.addWidget(widget)
 
@@ -1892,13 +1897,16 @@ class DynamicIsland(QWidget):
         actions.setSpacing(0)
         button_row = QHBoxLayout()
         button_row.setSpacing(8)
-        self._card_toggle_btn = QPushButton("显隐桌宠", self._card_actions)
-        self._card_chat_btn = QPushButton("聊天", self._card_actions)
+        self._card_toggle_btn = QPushButton("隐藏", self._card_actions)
+        self._card_proxy_btn = QPushButton("连接代理", self._card_actions)
+        if sys.platform != "win32":
+            # 平台收口与右键代理菜单一致：非 Windows 不给一个点了没反应的开关。
+            self._card_proxy_btn.setToolTip("代理功能仅 Windows 可用")
         self._card_settings_btn = QPushButton("设置", self._card_actions)
         self._card_toggle_btn.clicked.connect(self._on_card_toggle)
-        self._card_chat_btn.clicked.connect(self._on_card_chat)
+        self._card_proxy_btn.clicked.connect(self._on_card_proxy)
         self._card_settings_btn.clicked.connect(self._on_card_settings)
-        for btn in (self._card_toggle_btn, self._card_chat_btn,
+        for btn in (self._card_toggle_btn, self._card_proxy_btn,
                     self._card_settings_btn):
             button_row.addWidget(btn)
         actions.addLayout(button_row)
@@ -1920,13 +1928,13 @@ class DynamicIsland(QWidget):
         _bg, primary, secondary = self._style_palette()
         primary_color, secondary_color = QColor(primary), QColor(secondary)
         # 字体走字号层（与胶囊同一份源）、颜色走主题函数：卡片不自己发明一套
-        self._card_balance_label.setFont(self._font_for("primary"))
-        for label in (self._card_tier_label, self._card_status_label,
+        self._card_node_label.setFont(self._font_for("primary"))
+        for label in (self._card_delay_label, self._card_status_label,
                       self._card_message_label):
             label.setFont(self._font_for("aux"))
-        self._apply_card_style(self._card_balance_label,
+        self._apply_card_style(self._card_node_label,
                                f"color: {primary_color.name()};")
-        self._apply_card_style(self._card_tier_label,
+        self._apply_card_style(self._card_delay_label,
                                f"color: {secondary_color.name()};")
         self._apply_card_style(self._card_status_label,
                                f"color: {self._status_dot_color().name()};")
@@ -1937,6 +1945,8 @@ class DynamicIsland(QWidget):
         # 按下（0.30）比悬停（0.20）更深，反馈不会落回次色灰而断档
         accent = self._accent_color()
         accent_rgb = f"{accent.red()}, {accent.green()}, {accent.blue()}"
+        primary_rgb = (f"{primary_color.red()}, {primary_color.green()}, "
+                       f"{primary_color.blue()}")
         button_style = (
             f"QPushButton {{ color: {primary_color.name()};"
             f" background: rgba({accent_rgb}, 0.10);"
@@ -1945,16 +1955,26 @@ class DynamicIsland(QWidget):
             f"QPushButton:hover {{ background: rgba({accent_rgb}, 0.20);"
             f" border-color: rgba({accent_rgb}, 0.70); }}"
             f"QPushButton:pressed {{ background: rgba({accent_rgb}, 0.30); }}"
+            # 显式色会盖掉 Qt 的 disabled 灰化，代理连接中置灰必须自己写一档。
+            f"QPushButton:disabled {{ color: rgba({primary_rgb}, 0.48);"
+            f" background: rgba({accent_rgb}, 0.05);"
+            f" border-color: rgba({accent_rgb}, 0.20); }}"
         )
-        for btn in (self._card_toggle_btn, self._card_chat_btn,
+        for btn in (self._card_toggle_btn, self._card_proxy_btn,
                     self._card_settings_btn):
             btn.setFont(self._font_for("name"))
             self._apply_card_style(btn, button_style)
             btn.setFixedHeight(_CARD_BUTTON_H)
-        self._card_toggle_btn.setText("隐藏桌宠" if self._pet_visible else "显示桌宠")
+        # 「隐藏 / 显示」只写动词：桌宠显隐是这张卡自己的事，"桌宠"两字在卡里已是废话。
+        self._card_toggle_btn.setText("隐藏" if self._pet_visible else "显示")
+        # 代理开关与状态灯同源：连上就变「断开代理」，异步操作期间置灰防连点。
+        # ClashOne 内核只在 Windows 有（右键代理菜单、设置页同样按平台收口）。
+        self._card_proxy_btn.setText(self._card_proxy_text())
+        self._card_proxy_btn.setEnabled(
+            sys.platform == "win32" and not proxy_status.busy)
         # ---- A 概览 ----
-        self._card_balance_label.setText(self._balance_text)
-        self._card_tier_label.setText(self._balance_tier_text)
+        self._card_node_label.setText(self._card_node_text())
+        self._card_delay_label.setText(self._card_delay_text())
         self._card_status_label.setText(self._card_status_text())
         # ---- B 指标详情 ----
         # 行数据**一趟只算一次**（每次都要过段管线与行计划）：往下传，别在
@@ -1977,9 +1997,42 @@ class DynamicIsland(QWidget):
         if widget.styleSheet() != style:
             widget.setStyleSheet(style)
 
+    def _card_proxy_text(self) -> str:
+        """操作行代理开关：文案与状态灯同源于 ``proxy_status``。
+
+        连接是异步的（起内核 / 探延迟可能几秒），期间写「连接中… / 断开中…」并
+        置灰，免得用户以为没点上而反复点击。
+        """
+        if proxy_status.busy:
+            return "断开中…" if proxy_status.connected else "连接中…"
+        return "断开代理" if proxy_status.connected else "连接代理"
+
     def _card_status_text(self) -> str:
         """概览区与状态灯同源显示代理连接状态。"""
         return "代理已连接" if proxy_status.connected else "代理未连接"
+
+    def _card_node_text(self) -> str:
+        """概览主读数：当前线路「地区 · 节点」。
+
+        未连接时不留空行——主读数是空的，整张卡看着像坏了。
+        """
+        if not proxy_status.connected:
+            return "未选择节点"
+        region = str(proxy_status.region or "").strip()
+        node = str(proxy_status.node or "").strip()
+        # 节点名本身带地区时不再重复一遍（"日本 · 日本 03"）。
+        if node and region and region not in node:
+            return f"{region} · {node}"
+        return node or region or "未选择节点"
+
+    def _card_delay_text(self) -> str:
+        """概览次行：当前节点延迟。与右键菜单同口径，0 / 未测到写"待测"。"""
+        if not proxy_status.connected:
+            return "延迟 --"
+        delay = proxy_status.delay
+        if isinstance(delay, (int, float)) and delay > 0:
+            return f"延迟 {int(delay)} ms"
+        return "延迟待测"
 
     def _card_message_text(self) -> str:
         """最近消息原文（空则占位句）——行数与省略都以它为源。"""
@@ -2048,8 +2101,8 @@ class DynamicIsland(QWidget):
         metrics = self._metrics_for("aux")
         lines = self._card_message_lines()
         self._card_overview.setFixedHeight(self._card_overview_height())
-        self._card_balance_label.setFixedHeight(self._metrics_for("primary").height())
-        self._card_tier_label.setFixedHeight(metrics.height())
+        self._card_node_label.setFixedHeight(self._metrics_for("primary").height())
+        self._card_delay_label.setFixedHeight(metrics.height())
         self._card_status_row.setFixedHeight(max(metrics.height(), int(_STATUS_DOT_PX)))
         self._card_metrics.setFixedHeight(max(1, self._card_metrics_height(rows)))
         self._card_metrics.setVisible(bool(rows))
@@ -2473,9 +2526,20 @@ class DynamicIsland(QWidget):
         self.toggle_pet_requested.emit()
         self.collapse_card()
 
-    def _on_card_chat(self) -> None:
-        self.open_chat_requested.emit()
-        self.collapse_card()
+    def _on_card_proxy(self) -> None:
+        """卡片操作行：一键连/断代理，与右键「代理」菜单共用进程单例。
+
+        故意不收卡片：这颗按钮的文案变化就是操作反馈（连接中… → 断开代理），
+        收掉后用户得再展开一次才看得到；卡片本来就有 15s 自动收回兜底。
+        """
+        from PySide6.QtWidgets import QMessageBox
+
+        from ..clash_integration import service
+
+        try:
+            service().toggle()
+        except Exception as exc:  # noqa: BLE001 - ClashOne 源码缺失等环境故障要给可见反馈
+            QMessageBox.warning(None, "代理不可用", str(exc)[:300])
 
     def _on_card_settings(self) -> None:
         self.open_settings_requested.emit()

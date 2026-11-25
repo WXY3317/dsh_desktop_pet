@@ -270,6 +270,15 @@ def vector_menu_icon(menu: QMenu, name: str, size: int | None = None) -> QIcon:
         painter.drawLine(QPointF(5.0, 5.5), QPointF(11.0, 5.5))
         painter.drawLine(QPointF(8.0, 4.0), QPointF(8.0, 12.0))
         painter.drawArc(QRectF(5.2, 5.0, 5.6, 6.0), 70 * 16, 220 * 16)
+    elif name == "workbuddy":
+        # WorkBuddy 积分：圆角卡片里一个 W，与「DeepSeek 余额」的圆环 ¥ 区分开
+        painter.drawRoundedRect(QRectF(1.8, 2.6, 12.4, 10.8), 2.2, 2.2)
+        path.moveTo(4.3, 6.3)
+        path.lineTo(6.1, 10.3)
+        path.lineTo(8.0, 7.3)
+        path.lineTo(9.9, 10.3)
+        path.lineTo(11.7, 6.3)
+        painter.drawPath(path)
     elif name == "update":
         painter.drawArc(QRectF(2.0, 2.0, 12.0, 12.0), 35 * 16, 285 * 16)
         painter.drawPolygon(QPolygonF([QPointF(10.7, 1.8), QPointF(14.0, 2.5), QPointF(12.0, 5.3)]))

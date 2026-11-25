@@ -2,8 +2,8 @@
 """Modern-inspired sidebar settings panel used by the modern context menu.
 
 拆分后的主对话框模块：ModernSettingsDialog 及对话框装配/配置写回逻辑留守本文件。
-控件库 / 菜单布局编辑器 / AI 设置页 / 主题 QSS 已按结构线拆至
-settings_widgets / settings_menu_layout_editor / chat/ai_settings_page / settings_theme_qss。
+控件库 / AI 设置页 / 主题 QSS 已按结构线拆至
+settings_widgets / chat/ai_settings_page / settings_theme_qss。
 本文件保留这些符号的 re-export，供 tests 与 pet/ 既有调用向后兼容。
 """
 
@@ -75,7 +75,6 @@ from . import harness_launcher as harness_mod
 from .click_sound import warm_click_sound_effects
 from .config import (
     DEFAULT_CONTEXT_MENU_APPEARANCE,
-    DEFAULT_MENU_EASTER_EGG,
     DEFAULT_SELF_TALK_BUBBLE_STYLE,
     DEFAULT_SELF_TALK_DURATION_SECONDS,
     DEFAULT_SELF_TALK_MAX_INTERVAL,
@@ -83,19 +82,8 @@ from .config import (
     DEFAULT_SELF_TALK_TEXTS,
     _float_or_default,
 )
-from .context_menus.icons import (
-    CUSTOM_ICON_SUFFIXES,
-    custom_icon_file_error,
-    vector_widget_icon,
-)
-from .context_menus.registry import CUSTOM_ICON_CHOICES, MENU_ACTIONS
+from .context_menus.icons import vector_widget_icon
 from .fun_image_popup import oijingjing_image_path, resolve_fun_asset, store_fun_asset
-from .menu_layout import (
-    load_default_menu_layout,
-    materialize_implicit_separators,
-    merge_default_menu_actions,
-    resolve_menu_layout,
-)
 from . import settings_close_flow
 from .application_icon import load_application_icon
 from .settings_slot_config import route_settings_config
@@ -162,7 +150,6 @@ from .settings_widgets import (
     _system_dark,
 )
 from .settings_theme_qss import _settings_stylesheet
-from .settings_menu_layout_editor import MenuLayoutEditor
 from .persona_template import (
     CONDITIONAL_PARAMETERS,
     PARAMETERS,
@@ -903,35 +890,6 @@ class ModernSettingsDialog(QDialog):
         appearance_layout.addStretch(1)
         self._add_page("外观", "appearance", self._page_shell("外观", appearance_content))
 
-        menu_content = QWidget()
-        menu_page_layout = QVBoxLayout(menu_content)
-        menu_page_layout.setContentsMargins(0, 0, 0, 0)
-        menu_page_layout.setSpacing(18)
-        menu_available_actions = set(MENU_ACTIONS.ids)
-        if not self.include_ai:
-            menu_available_actions.difference_update({"chat", "balance"})
-        self.menu_available_actions = frozenset(menu_available_actions)
-        menu_enabled_actions = set(menu_available_actions)
-        if not self.config.get("menu_easter_egg", DEFAULT_MENU_EASTER_EGG).get("enabled", True):
-            menu_enabled_actions.discard("ojingjing")
-        self.menu_layout_editor = MenuLayoutEditor(
-            self.config.get("context_menu_layout"),
-            menu_content,
-            available_actions=menu_available_actions,
-            enabled_actions=menu_enabled_actions,
-        )
-        menu_page_layout.addWidget(
-            SettingsSection(
-                "内容与布局",
-                [
-                    SettingRow("context_menu_layout", "菜单编排", "调整显示、顺序和层级；左侧编辑，右侧同步预览。", self.menu_layout_editor, stacked=True),
-                ],
-                menu_content,
-            )
-        )
-        menu_page_layout.addStretch(1)
-        self._add_page("菜单", "application", self._page_shell("菜单", menu_content))
-
         # AI rows are composed directly into the final capability domain by
         # _rebuild_domain_navigation. Do not temporarily hand the controller
         # widget to a QScrollArea: that creates a second Qt ownership path when
@@ -980,8 +938,6 @@ class ModernSettingsDialog(QDialog):
         self.island_info_check.toggled.connect(self._update_island_info_controls)
         self.island_info_mode_select.currentIndexChanged.connect(self._update_island_custom_text)
         self.egg_enabled_check.toggled.connect(self._update_egg_controls)
-        self.egg_enabled_check.toggled.connect(self._sync_menu_action_states)
-        self.network_info_menu_check.toggled.connect(self._sync_menu_action_states)
         self.collision_enabled_check.toggled.connect(self._update_collision_controls)
         self.collision_sound_check.toggled.connect(self._update_collision_sound_controls)
         self.golden_spin_click_check.toggled.connect(self._update_golden_spin_controls)
@@ -991,7 +947,6 @@ class ModernSettingsDialog(QDialog):
         self._update_translucency_controls(self.menu_translucent_check.isChecked())
         self._update_island_controls(self.island_enabled_check.isChecked())
         self._update_egg_controls(self.egg_enabled_check.isChecked())
-        self._sync_menu_action_states()
         self._update_collision_controls(self.collision_enabled_check.isChecked())
         # 初始同步须在全部 SettingRow 构建完成后执行，否则 findChild 找不到行
         self._update_click_sound_controls(self.click_sound_check.isChecked())
@@ -1014,14 +969,6 @@ class ModernSettingsDialog(QDialog):
             install_standalone_hooks(self)
         # 全部行（含域导航重建时才造出来的文件识别行）就位后再装「已修改」标记
         settings_default_marks.install(self)
-
-    def _sync_menu_action_states(self, *_args) -> None:
-        enabled = set(self.menu_available_actions)
-        if not self.egg_enabled_check.isChecked():
-            enabled.discard("ojingjing")
-        if not self.network_info_menu_check.isChecked():
-            enabled.discard("network_info")
-        self.menu_layout_editor.set_enabled_actions(enabled)
 
     def _build_pet_controls(self) -> None:
         """Compatibility delegation (settings_pet_controls.build_pet_controls)."""
@@ -1531,37 +1478,25 @@ class ModernSettingsDialog(QDialog):
         interaction = settings_interaction.build_interaction_domain(self)
         # 点击音效 4 行与 click_self_talk / click_balance / click_talk_bindings
         # 同享 click_ 前缀，按 2026-09-17 定稿口径整组留在 interaction 域。
-        menu = SettingsTabContainer(self)
-        menu.addTab(
-            "layout",
-            "菜单编排",
-            page_content(
-                [
-                    ("内容与布局", claim("context_menu_layout") + settings_network.build_menu_rows(self)),
-                ]
-            ),
-        )
-        menu.addTab(
-            "appearance",
-            "外观",
-            page_content(
-                [
-                    ("菜单外观", claim("menu_theme", "menu_density", "menu_radius", "menu_font", "menu_font_size", "menu_translucent", "menu_opacity")),
-                    (
-                        "高级配色",
-                        claim(
-                            "light_background",
-                            "light_foreground",
-                            "light_hover",
-                            "dark_background",
-                            "dark_foreground",
-                            "dark_hover",
-                        ),
-                        True,
+        # 「菜单」域只剩外观相关内容，不再用页内标签（原「菜单编排」标签已移除）。
+        menu = page_content(
+            [
+                ("菜单外观", claim("menu_theme", "menu_density", "menu_radius", "menu_font", "menu_font_size", "menu_translucent", "menu_opacity")),
+                (
+                    "高级配色",
+                    claim(
+                        "light_background",
+                        "light_foreground",
+                        "light_hover",
+                        "dark_background",
+                        "dark_foreground",
+                        "dark_hover",
                     ),
-                    ("彩蛋入口", claim_prefix("egg_")),
-                ]
-            ),
+                    True,
+                ),
+                ("彩蛋入口", claim_prefix("egg_")),
+                ("菜单入口", settings_network.build_menu_rows(self)),
+            ]
         )
         menu.setProperty("contentMaxWidth", 1240)
         island_rows = settings_page_guide.rows_in_layout_order(old_pages.get("灵动岛", QWidget()))  # 布局顺序，不是创建顺序
@@ -1984,16 +1919,6 @@ class ModernSettingsDialog(QDialog):
         出口（自己再弹一次就是同一件事弹两遍，且那两个出口只有闸门知道）。
         """
         self._write_failure = None
-        menu_layout_value = self.menu_layout_editor.value()
-        menu_validation = resolve_menu_layout(
-            menu_layout_value,
-            registered_actions=MENU_ACTIONS.ids,
-            available_actions=MENU_ACTIONS.ids,
-        )
-        if menu_validation.source == "fallback":
-            self._write_failure = settings_close_flow.layout_failure(
-                menu_validation.diagnostics)
-            return False
         self.config.reload()
         minimum = min(self.min_spin.value(), self.max_spin.value())
         maximum = max(self.min_spin.value(), self.max_spin.value())
@@ -2172,11 +2097,6 @@ class ModernSettingsDialog(QDialog):
                 "dark_foreground": self.dark_foreground_picker.text(),
                 "dark_hover": self.dark_hover_picker.text(),
             },
-        )
-        default_menu_nodes = load_default_menu_layout().get("nodes", [])
-        self.config.set(
-            "context_menu_layout",
-            None if menu_layout_value.get("nodes") == default_menu_nodes else menu_layout_value,
         )
         self.config.set(
             "menu_easter_egg",

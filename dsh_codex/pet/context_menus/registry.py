@@ -23,6 +23,7 @@ from .shared import (
     add_chatgpt_web,
     add_codex_app,
     add_balance,
+    add_workbuddy_balance,
     add_deepseek_web,
     add_harness,
     add_memory_trim,
@@ -56,6 +57,7 @@ ACTION_LABELS = {
     "music_open_soda": "打开汽水音乐并播放",
     "music_lyric_align": "歌词对齐",
     "balance": "DeepSeek 余额",
+    "workbuddy_balance": "WorkBuddy 积分",
     "memory_trim": "回收内存",
     "harness": "启动 DeepSeek Harness", "deepseek_web": "打开网页版 DeepSeek",
     "chatgpt_web": "打开网页版 ChatGPT", "codex_app": "打开 Codex 应用",
@@ -78,7 +80,7 @@ ACTION_ICONS = {
     "music": "play", "music_pause": "pause", "music_open_netease": "play",
     "music_open_qqmusic": "play", "music_open_kugou": "play",
     "music_open_soda": "play", "music_lyric_align": "play",
-    "balance": "balance", "harness": "harness",
+    "balance": "balance", "workbuddy_balance": "workbuddy", "harness": "harness",
     "memory_trim": "clear",
     "deepseek_web": "web", "chatgpt_web": "web", "codex_app": "application",
     "github_project": "web", "agent_link": "automation",
@@ -284,6 +286,13 @@ class MenuActionRegistry:
             # 整条不出现）；builder 自身也有同一道门，legacy 扁平布局直接调它。
             "memory_trim": MenuActionSpec(add_memory_trim, _memory_trim_available),
             "balance": MenuActionSpec(add_balance, _callback_available("on_show_balance")),
+            # WorkBuddy 积分与 DeepSeek 余额并列但**互不依赖**：前者读本机
+            # WorkBuddy 登录态（pet/workbuddy_credit.py），后者读 DeepSeek API Key。
+            # 可用性只看回调在不在，凭据缺失由查询侧在气泡里如实说明。
+            "workbuddy_balance": MenuActionSpec(
+                add_workbuddy_balance,
+                _callback_available("on_show_workbuddy_balance"),
+            ),
             # harness 属系统工具模块：可用性按**构建变体能力**判（no-chat 变体
             # 不出场是既有语义，test_sprite_menu_parity 钉着），不再误绑 chat 的
             # 运行回调——chat 模块停用时它照常出现，模块显隐归功能投影

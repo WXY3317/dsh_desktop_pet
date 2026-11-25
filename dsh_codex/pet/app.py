@@ -122,6 +122,33 @@ class _BalanceBridge(_BackgroundResult):
             self.owner._update_island_balance(payload)
 
 
+class _WorkBuddyCreditBridge(_BackgroundResult):
+    """WorkBuddy 积分查询回主线程：成功冒气泡（总额 + 额度包副标题），失败照原样提示。"""
+
+    def __init__(self, win):
+        super().__init__()
+        self.win = win
+        self.done.connect(self._apply)
+
+    def _apply(self, ok: bool, payload) -> None:
+        if self.win is None or not shiboken6.isValid(self.win):
+            return
+        if not _presentation_available(self.win):
+            # 窗口已销毁／换成了另一只：只取消这次呈现，不去碰 Qt 对象。
+            logging.info("积分结果到达时发起桌宠已不在，取消本次呈现")
+            return
+        if not ok:
+            self.win.show_bubble(str(payload), duration_ms=6000)
+            return
+        from . import workbuddy_credit as credit_mod
+
+        self.win.show_bubble(
+            credit_mod.format_credit(payload),
+            duration_ms=6000,
+            subtitle=credit_mod.format_credit_detail(payload),
+        )
+
+
 class _QuietBalanceBridge(_BackgroundResult):
     """灵动岛卡片展开时的静默余额查询：只更新岛卡片，不冒泡、不播余额动画。"""
 
@@ -594,6 +621,10 @@ class PetInstance:
         win.on_open_quick_chat = self._slot_wrap(self.open_quick_chat) if self.enable_chat else None
         win.on_open_chat_settings = self._slot_wrap(self.open_chat_settings) if self.enable_chat else None
         win.on_show_balance = self._slot_wrap(self.shell.show_balance) if self.enable_chat else None
+        # WorkBuddy 积分：同一进程级服务面（凭据在本机，与「哪一只宠被点」无关）
+        win.on_show_workbuddy_balance = (
+            self._slot_wrap(self.shell.show_workbuddy_balance) if self.enable_chat else None
+        )
         win.on_open_modern_settings = self._slot_wrap(self.open_modern_settings)
         # 桌宠隐藏时的气泡改道面（DSH 联动等非交互反馈气泡 → 灵动岛，见
         # window_alerts.redirect_hidden_bubble）；岛对话不可用时注入方返回 False。
@@ -1292,6 +1323,9 @@ class AppShell:
         self.island_collision = None  # 果冻墙：岛的静态碰撞体（island_collision.py）
         self.island_chat = None  # 岛对话气泡：桌宠隐藏时的交互面（island_chat.py）
         self._balance_busy = False
+        # WorkBuddy 积分查询：独立忙标志（与 DeepSeek 余额互不阻塞，也不共用缓存）
+        self._wb_credit_busy = False
+        self._wb_credit_bridge = None
         # 静默余额查询（岛卡片展开）独立忙标志与节流时间戳；
         # None = 从未查询过（不用 monotonic 绝对值做回拨算术）
         self._quiet_balance_busy = False
@@ -3880,6 +3914,49 @@ class AppShell:
             QTimer.singleShot(0, lambda message=str(exc): bridge.done.emit(False, message))
 
     # ------------------------------------------------------------ 余额
+    def show_workbuddy_balance(self, parent=None) -> None:
+        """「WorkBuddy 积分」：查一次积分余额，气泡显示总额 + 额度包明细。
+
+        与 :meth:`show_balance` 的三处**有意的**差异：
+
+        - **不归属灵动岛模块**：数据来自本机 WorkBuddy 登录态
+          （``pet/workbuddy_credit.py``），不是岛的信息位；岛模块停用不影响这条入口。
+        - **不写缓存、不节流**：积分是消费侧实时值（一次对话掉一点），缓存 30 秒
+          反而给出过期数字。一次点击 = 一次请求，12 秒超时。
+        - **不播余额动画**：那套档位动画绑的是 DeepSeek 余额百分比，与 credits 无关。
+        """
+        # 宿主判定同 show_balance：overlay 菜单会把无 show_bubble 的合成窗传下来。
+        win = parent
+        if win is None or not callable(getattr(win, "show_bubble", None)):
+            win = self.win
+        if win is None or self._wb_credit_busy or not win.isVisible():
+            return
+        self._wb_credit_busy = True
+        # 与余额同因：macOS 菜单跟踪会话内新建窗口会被 AppKit 抑制，延迟到空闲再冒泡。
+        QTimer.singleShot(0, lambda: win.show_bubble('让我看看积分…', duration_ms=6000))
+        bridge = _WorkBuddyCreditBridge(win)
+        self._wb_credit_bridge = bridge
+        try:
+            threading.Thread(
+                target=self._workbuddy_credit_worker,
+                args=(bridge,),
+                daemon=True, name='pet-wb-credit',
+            ).start()
+        except Exception as exc:  # noqa: BLE001 - 起线程失败也要释放忙状态
+            self._wb_credit_busy = False
+            message = f'积分查询失败：{exc}'
+            QTimer.singleShot(0, lambda text=message: bridge.done.emit(False, text))
+
+    def _workbuddy_credit_worker(self, bridge) -> None:
+        from . import workbuddy_credit as credit_mod  # 按需导入：只在这条链路付代价
+
+        try:
+            bridge.done.emit(True, credit_mod.fetch_credit())
+        except Exception as exc:  # noqa: BLE001 - 已有的人话文案直接上气泡
+            bridge.done.emit(False, str(exc) or '积分查询失败')
+        finally:
+            self._wb_credit_busy = False
+
     def show_balance(self, parent=None) -> None:
         if not feature_activation_mod.is_active("dynamic_island"):
             # 余额归属灵动岛模块（features.py 的 config_keys）：模块未激活时
@@ -4416,7 +4493,7 @@ class AppShell:
             self.network_info_dialog = None
 
     def trigger_voice_chime_now(self, text: str = "") -> None:
-        """手动报时：设置页试听入口与菜单编排加回的「立即报时」共用（该菜单项默认隐藏）。
+        """手动报时：设置页试听入口与菜单项「立即报时」共用（该菜单项默认隐藏，需显式写 ``context_menu_layout`` 才出现）。
 
         无论报时总开关是否开启都会执行（试听/手动触发语义），服务懒创建。
         """
@@ -4435,11 +4512,11 @@ class AppShell:
         sync()
 
     def toggle_voice_chime(self) -> None:
-        """「启用/关闭语音报时」开关（默认隐藏、菜单编辑器可加回）：翻转配置并同步服务启停。"""
+        """「启用/关闭语音报时」开关（默认隐藏，仅显式写 ``context_menu_layout`` 才出现）：翻转配置并同步服务启停。"""
         self._toggle_flag("voice_chime_enabled", self._sync_chime_service)
 
     def trigger_festival_now(self) -> None:
-        """手动提醒「今日节日」：设置页「立即试听」与菜单编排加回的「今日节日」共用（该菜单项默认隐藏）。
+        """手动提醒「今日节日」：设置页「立即试听」与菜单项「今日节日」共用（该菜单项默认隐藏）。
 
         与语音报时的手动触发同语义——**无视总开关**，服务懒创建；当天没有
         节日/节气时给出明确文案，不做静默无反应。
@@ -4454,7 +4531,7 @@ class AppShell:
         service.remind_now()
 
     def toggle_festival_reminder(self) -> None:
-        """「启用/关闭节日提醒」开关（默认隐藏、菜单编辑器可加回）：翻转配置并同步服务启停。"""
+        """「启用/关闭节日提醒」开关（默认隐藏，仅显式写 ``context_menu_layout`` 才出现）：翻转配置并同步服务启停。"""
         self._toggle_flag("festival_reminder_enabled", self._sync_festival_service)
 
     # ------------------------------------------------------------ 每日一签（互动 · 趣味）
@@ -4664,6 +4741,9 @@ class AppShell:
             if feature_activation_mod.is_active("dynamic_island"):
                 # 余额属灵动岛模块：模块停用时不给一个"点了没反应"的入口
                 menu.addAction('DeepSeek 余额', lambda: self.show_balance(win))
+            # WorkBuddy 积分不归岛模块（数据来自本机登录态），与「DeepSeek 余额」
+            # 同一条常显口径：没登录就在气泡里如实说明，不做"点了没反应"的消失项
+            menu.addAction('WorkBuddy 积分', lambda: self.show_workbuddy_balance(win))
             if feature_activation_mod.is_active("system_tools"):
                 # dsh 服务管理属系统工具模块（与 chat 无关，只挂构建能力分支）
                 menu.addAction('启动 dsh web 界面', lambda: launch_harness_gui(win, target="web"))

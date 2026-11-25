@@ -740,6 +740,19 @@ def add_balance(menu: QMenu, pet, *, icons: bool = True):
     return add_action(menu, "DeepSeek 余额", "balance" if icons else None, lambda: callback(pet), close_on_trigger=True)
 
 
+def add_workbuddy_balance(menu: QMenu, pet, *, icons: bool = True):
+    """「WorkBuddy 积分」：与 :func:`add_balance` 同构，回调换成进程级查询。
+
+    两条余额条目并列且互不影响：DeepSeek 走自己的 API Key + ``/user/balance``，
+    WorkBuddy 走本机登录态 + ``/billing/meter/get-user-resource-summary``
+    （见 ``pet/workbuddy_credit.py``）。任一方的凭据缺失只影响自己那条。
+    """
+    callback = getattr(pet, "on_show_workbuddy_balance", None)
+    if callback is None:
+        return None
+    return add_action(menu, "WorkBuddy 积分", "workbuddy" if icons else None, lambda: callback(pet), close_on_trigger=True)
+
+
 def _dialog_parent(pet):
     """模态对话框的父窗口。
 

@@ -389,6 +389,21 @@ class SpriteMenuFacade:
         return lambda *_ignored: fn(host)
 
     @property
+    def on_show_workbuddy_balance(self):
+        """「WorkBuddy 积分」：``AppShell.show_workbuddy_balance``。
+
+        与 :attr:`on_show_balance` 同一条转发路（``_hosts`` 找方法、父窗传发起
+        sprite 的呈现器），区别只在查询源是本机 WorkBuddy 登录态而非 API Key。
+        """
+        if not self._chat_enabled():
+            return None
+        fn = _first_callable(self._hosts(), ("show_workbuddy_balance",))
+        if fn is None:
+            return None
+        host = self._service_host()
+        return lambda *_ignored: fn(host)
+
+    @property
     def on_network_info(self):
         """「网络信息」：``AppShell.open_network_info``（进程级弹窗，与窗口版同一方法）。
 
