@@ -18,7 +18,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
-from PySide6.QtCore import QObject, QPointF, QRectF, QTimer
+from PySide6.QtCore import QObject, QPointF, QRectF, Qt, QTimer
 from PySide6.QtGui import QCursor, QGuiApplication, QImage
 
 log = logging.getLogger("dsh-pet-standalone.crosspet-dock")
@@ -29,7 +29,7 @@ EDGE_TOUCH_PX = 16.0
 NEIGHBOR_GAP_PX = 4.0
 HOVER_ENTER_SEC = 0.15
 HOVER_LEAVE_SEC = 0.30
-TICK_MS = 100
+TICK_MS = 200
 # 对齐 CrossPet DockBusy；干活新鲜度与 follow.BUSY_FRESH_SEC 一致，避免缩回太慢
 ASKING_SEC = 600.0
 CELEBRATE_SEC = 10.0
@@ -90,12 +90,14 @@ class CrossPetDock(QObject):
         get_sprite: Callable[[], Any],
         get_work_rect: Callable[[], QRectF],
         apply_costume: Callable[..., None],
+        get_global_offset: Callable[[], QPointF] | None = None,
         parent: QObject | None = None,
     ) -> None:
         super().__init__(parent)
         self.config = config
         self._get_sprite = get_sprite
         self._get_work_rect = get_work_rect
+        self._get_global_offset = get_global_offset
         self._apply_costume = apply_costume
         self.side: str | None = None  # left / right / top / bottom
         self.out = False
@@ -110,6 +112,7 @@ class CrossPetDock(QObject):
         self._using_edge_art = False  # 当前缩着是否用了真 edge_* 立绘
         self._dock_fish = False  # 贴边时若正在显示肥鱼，保持肥鱼，不换 CrossPet
         self._timer = QTimer(self)
+        self._timer.setTimerType(Qt.TimerType.CoarseTimer)
         self._timer.setInterval(TICK_MS)
         self._timer.timeout.connect(self._tick)
         self._timer.start()
@@ -199,12 +202,12 @@ class CrossPetDock(QObject):
             return False
         if not screens or len(screens) < 2:
             return False
-        # work 是 overlay 局部；用虚拟桌面几何比邻屏
         try:
-            # 用身体当前所在屏的工作区外接去比邻屏更稳；这里用 work 的全局近似：
-            # overlay 通常覆盖虚拟桌面，work≈某屏可用区（局部=全局若 overlay 原点在虚拟桌面左上）
-            left, right = work.left(), work.right()
-            top, bottom = work.top(), work.bottom()
+            offset = self._get_global_offset() if callable(self._get_global_offset) else QPointF(0.0, 0.0)
+            left = work.left() + offset.x()
+            right = work.right() + offset.x()
+            top = work.top() + offset.y()
+            bottom = work.bottom() + offset.y()
         except Exception:
             return False
         for scr in screens:
@@ -212,18 +215,22 @@ class CrossPetDock(QObject):
                 g = scr.geometry()
             except Exception:
                 continue
+            g_left = float(g.x())
+            g_right = float(g.x() + g.width())
+            g_top = float(g.y())
+            g_bottom = float(g.y() + g.height())
             # 垂直方向有重叠才算左右邻屏；水平重叠才算上下邻屏
             if side == "left":
-                if abs(g.right() - left) <= NEIGHBOR_GAP_PX and g.top() < bottom and g.bottom() > top:
+                if abs(g_right - left) <= NEIGHBOR_GAP_PX and g_top < bottom and g_bottom > top:
                     return True
             elif side == "right":
-                if abs(g.left() - right) <= NEIGHBOR_GAP_PX and g.top() < bottom and g.bottom() > top:
+                if abs(g_left - right) <= NEIGHBOR_GAP_PX and g_top < bottom and g_bottom > top:
                     return True
             elif side == "top":
-                if abs(g.bottom() - top) <= NEIGHBOR_GAP_PX and g.left() < right and g.right() > left:
+                if abs(g_bottom - top) <= NEIGHBOR_GAP_PX and g_left < right and g_right > left:
                     return True
             elif side == "bottom":
-                if abs(g.top() - bottom) <= NEIGHBOR_GAP_PX and g.left() < right and g.right() > left:
+                if abs(g_top - bottom) <= NEIGHBOR_GAP_PX and g_left < right and g_right > left:
                     return True
         return False
 
@@ -235,11 +242,13 @@ class CrossPetDock(QObject):
             "top": body.top() - work.top(),
             "bottom": work.bottom() - body.bottom(),
         }
-        # 允许轻微越界（gap 负）也算贴边；钳制后典型 gap≈0
+        # 只在真正贴近边界（[-2*EDGE_TOUCH_PX, EDGE_TOUCH_PX]）时触发，
+        # 绝不把跨屏后深度越界的负 gap 误判成"贴边"。
         hit = [
-            (side, gap)
+            (side, abs(gap))
             for side, gap in gaps.items()
-            if gap <= EDGE_TOUCH_PX and not self._neighbor_blocks(work, side)
+            if -EDGE_TOUCH_PX * 2 <= gap <= EDGE_TOUCH_PX
+            and not self._neighbor_blocks(work, side)
         ]
         if not hit:
             return None
@@ -646,6 +655,7 @@ def start_dock(
     get_sprite: Callable[[], Any],
     get_work_rect: Callable[[], QRectF],
     apply_costume: Callable[..., None],
+    get_global_offset: Callable[[], QPointF] | None = None,
     parent: QObject | None = None,
 ) -> CrossPetDock:
     global _dock
@@ -655,12 +665,14 @@ def start_dock(
             get_sprite=get_sprite,
             get_work_rect=get_work_rect,
             apply_costume=apply_costume,
+            get_global_offset=get_global_offset,
             parent=parent,
         )
     else:
         _dock.config = config
         _dock._get_sprite = get_sprite
         _dock._get_work_rect = get_work_rect
+        _dock._get_global_offset = get_global_offset
         _dock._apply_costume = apply_costume
     # 关掉旧边缘探头，避免两套贴边抢
     try:

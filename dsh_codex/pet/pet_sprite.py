@@ -130,7 +130,7 @@ class PetSprite(QObject):
         self._hit_image: QImage | None = None
         # 预缩放帧 LRU 缓存：同 clip/帧号/镜像/缩放/DPR 复播时零软件缩放、零拷贝
         self._frame_cache: OrderedDict[tuple, tuple[QPixmap, QImage]] = OrderedDict()
-        self._frame_cache_max: int = 96
+        self._frame_cache_max: int = 48
         # CrossPet 按 Agent 换装：非空时绘制立绘罩层，代替肥鱼 clip 帧
         self._crosspet_costume: QImage | None = None
         self._crosspet_costume_token: str = ""
@@ -169,6 +169,7 @@ class PetSprite(QObject):
         self.throw_speed_cap = physics_mod.MAX_THROW_SPEED
         # 播放速率（菜单「播放速率」写入口）：bind_clip 起播时应用到新 clip
         self.playback_speed = 1.0
+        self._decode_throttle = 1
         # ffmpeg 圈边界回收阈值（分钟，0=关闭；config 缺省 10）：由集成层
         # `_sync_sprite_settings` 按设置写入，bind_clip 起播时推给新 clip。
         # 归一/夹取（0=关、[2,120]）在 webm_clip.set_recycle_minutes，不在此重复。
@@ -218,6 +219,13 @@ class PetSprite(QObject):
         self._notify_dirty(rect, rect)
 
     # ---------------------------------------------------------------- 播放节拍暂停（O3）
+    def set_decode_throttle(self, divisor: int) -> None:
+        self._decode_throttle = max(1, min(4, int(divisor or 1)))
+        clip = self._clip
+        throttle = getattr(clip, "set_decode_throttle", None)
+        if callable(throttle):
+            throttle(self._decode_throttle)
+
     def pause_clip(self) -> None:
         """停当前 clip 的播放节拍（隐藏/挂起期零帧推进）。
 
@@ -932,6 +940,9 @@ class PetSprite(QObject):
         setter = getattr(clip, "set_playback_speed", None)
         if callable(setter):
             setter(self.playback_speed)
+        throttle = getattr(clip, "set_decode_throttle", None)
+        if callable(throttle):
+            throttle(self._decode_throttle)
         # 圈边界回收阈值同点推送（旧 window.py `_switch` 的同位置推送，
         # `:1558`）：纯写一个标量，不 start/spawn/重启；缺该方法的 clip
         # （Gif/测量桩）按旧 `_push_recycle` 的 hasattr 门跳过。

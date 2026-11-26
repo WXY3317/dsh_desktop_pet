@@ -5001,7 +5001,8 @@ class OverlayShell(QObject):
                 return getattr(self, "sprite", None)
 
             def _work():
-                host = getattr(self, "_main_host", None)
+                sp = _sprite()
+                host = (self._host_of(sp) if sp is not None else None) or getattr(self, "_main_host", None)
                 if host is not None and getattr(host, "bounds", None) is not None:
                     return QRectF(host.bounds)
                 ov = getattr(self, "overlay", None)
@@ -5009,10 +5010,20 @@ class OverlayShell(QObject):
                     return QRectF(ov.rect())
                 return QRectF()
 
+            def _global_offset():
+                sp = _sprite()
+                host = (self._host_of(sp) if sp is not None else None) or getattr(self, "_main_host", None)
+                ov = getattr(host, "overlay", None) if host is not None else getattr(self, "overlay", None)
+                if ov is not None:
+                    pos = ov.pos()
+                    return QPointF(pos.x(), pos.y())
+                return QPointF(0.0, 0.0)
+
             self.crosspet_dock = start_dock(
                 self._config,
                 get_sprite=_sprite,
                 get_work_rect=_work,
+                get_global_offset=_global_offset,
                 apply_costume=self.apply_crosspet_costume,
                 parent=self,
             )

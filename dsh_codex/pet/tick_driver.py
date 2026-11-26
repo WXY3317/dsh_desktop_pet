@@ -481,6 +481,18 @@ class TickDriver(QObject):
                 logger.info("tick 电源切换：T%d interval=%dms 电源=%s（触发因=power）",
                             tier, self._timer.interval(),
                             "AC" if full_speed else "电池")
+        # 同步闲置降帧：T0 交互期全速 24fps，闲置档（T1/T2）自动隔帧 12fps，
+        # 直接把全屏分层窗 UpdateLayeredWindow 刷新频率与解码负担砍半。
+        divisor = 1 if tier == TIER_ACTIVE else 2
+        for sprite in self._all_sprites():
+            sprite_throttle = getattr(sprite, "set_decode_throttle", None)
+            if callable(sprite_throttle):
+                sprite_throttle(divisor)
+            else:
+                clip = getattr(sprite, "_clip", None)
+                throttle = getattr(clip, "set_decode_throttle", None)
+                if callable(throttle):
+                    throttle(divisor)
         # 切档后首 tick 不吃历史流逝（防 dt 突变一步跨出大位移）
         self._elapsed.restart()
 
