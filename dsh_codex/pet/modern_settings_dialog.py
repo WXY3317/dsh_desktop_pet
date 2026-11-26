@@ -71,7 +71,6 @@ from PySide6.QtWidgets import (
 from . import __version__
 from . import autostart as autostart_mod
 from . import catalog
-from . import harness_launcher as harness_mod
 from .click_sound import warm_click_sound_effects
 from .config import (
     DEFAULT_CONTEXT_MENU_APPEARANCE,
@@ -165,7 +164,6 @@ from . import settings_page_guide
 from .divination import settings as settings_divination
 from . import settings_hotkeys
 from . import settings_pet_controls
-from . import settings_reset_defaults
 from . import settings_search
 
 
@@ -343,8 +341,6 @@ class ModernSettingsDialog(QDialog):
         # 导航行距 1px：与上面的侧栏间距一起把 10 个能力域收进默认窗口高度。
         self.sidebar.setSpacing(1)
         sidebar_layout.addWidget(self.sidebar, 1)
-        # 全局兜底入口（命令而非偏好项，故放侧栏底部；实现在 settings_reset_defaults.py）。
-        settings_reset_defaults.create_reset_button(self, sidebar_layout)
         self.version_footer = QLabel(f"版本 v{__version__}", sidebar_pane)
         self.version_footer.setObjectName("settingsVersion")
         self.version_footer.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -363,47 +359,6 @@ class ModernSettingsDialog(QDialog):
         settings_ai_integrate.create_ai_integrate_controls(self)
         # 「音乐播放器路径」控件同样在本模块构建（行数预算原因），见 settings_music。
         settings_music.create_music_player_controls(self)
-        # 「随桌宠启动 dsh 服务」开关（origin/main #80 合入带回）：构建留在
-        # 对话框本体（upstream 代码所在宿主），供下方 launch_rows 引用。
-        self.harness_autostart_check = ToggleSwitch(self)
-        self._harness_autostart_initial = bool(self.config.get("harness_autostart", False))
-        self.harness_autostart_check.setChecked(self._harness_autostart_initial)
-        # 自启目标下拉（2026-10 双目标；2026-10 语义收紧）：auto 与 service 都是
-        # 「只拉起 dsh 服务」（不开浏览器、不开界面），web/desktop 才是显式要界面；
-        # 只作用于「随桌宠启动」，菜单的两个启动入口是显式选择（不受本项影响）。
-        # 桌面端探测/自动拉起本轮只支持 Windows，唯一口径是
-        # harness_launcher.DESKTOP_SUPPORTED（不在设置页另写一份平台判定）。
-        # 不支持的平台上该项**保留但置灰**（能力暂不可用 ≠ 永久不支持，见
-        # docs/SETTINGS-CHANGE-GATES.md §4「暂不可用的能力保留并解释原因」），
-        # 并保证 desktop 绝不会被写回：显示与保存两处都回落 auto（auto 与平台
-        # 无关，解析就是 service），存量配置里的 desktop 因此不会变成无声死选项。
-        self._harness_desktop_available = bool(harness_mod.DESKTOP_SUPPORTED)
-        self.harness_launch_target_select = ModernSelect(self, width=190)
-        self.harness_launch_target_select.addItem("自动（仅服务，不开界面）", "auto")
-        self.harness_launch_target_select.addItem("仅 dsh 服务（不开界面）", "service")
-        self.harness_launch_target_select.addItem("dsh web 界面", "web")
-        self.harness_launch_target_select.addItem("桌面端界面", "desktop")
-        # 自绘文本区不带省略号：控件宽度按**最长项文案**算，不写死固定值
-        # （「仅 dsh 服务（不开界面）」在默认字体下要 216px，写死 190 会把尾部裁掉）。
-        self.harness_launch_target_select.setFixedWidth(
-            max(190, self.harness_launch_target_select.suggestedWidth())
-        )
-        if not self._harness_desktop_available:
-            self.harness_launch_target_select.setItemDisabled(
-                self.harness_launch_target_select.findData("desktop"), True
-            )
-            self.harness_launch_target_select.setToolTip(
-                "本平台暂不支持自动拉起桌面端（本版本仅 Windows）"
-            )
-        target = str(self.config.get("harness_launch_target", "auto") or "auto")
-        if target == "desktop" and not self._harness_desktop_available:
-            target = "auto"
-        idx = self.harness_launch_target_select.findData(target)
-        self.harness_launch_target_select.setCurrentIndex(max(0, idx))
-        # 子宠页曾经在这里置灰（"仅主桌宠可设置"）：当时子宠页保存写的是
-        # config-slot-N.json，而这两个键运行期只读主配置，改了等于没改。
-        # 独立设置进程现在按 key 分流（非 per-slot 键直写主配置，见
-        # pet/settings_slot_config.py），子宠页改的这两个键真生效，置灰随之摘除。
 
         # 灵动岛控件构建保留在对话框本体，便于上游直接修改后上传。
         island_cfg = self.config.get("dynamic_island", {})
@@ -499,32 +454,10 @@ class ModernSettingsDialog(QDialog):
         general_layout = QVBoxLayout(general_content)
         general_layout.setContentsMargins(0, 0, 0, 0)
         general_layout.setSpacing(18)
-        # 「自启目标」的说明随平台变：桌面端项在非 Windows 上置灰，文案必须
-        # 说清原因（不能留着「选桌面端界面」这种本平台做不到的话）。逐字文案
-        # 落在 settings_pet_controls.harness_target_hint（同行数预算约定）。
-        # 「开机自启」的范围声明同理：由 settings_pet_controls 的作用域 pass 拆成行内标注
+        # 「开机自启」的范围声明由 settings_pet_controls 的作用域 pass 拆成行内标注
         # （挂在标签那一行，不占额外一行），说明与拆分机制同一处（GLOBAL_SCOPE_ROWS）。
-        harness_target_hint = settings_pet_controls.harness_target_hint(
-            self._harness_desktop_available
-        )
         launch_rows = [
             SettingRow("autostart", "开机自启", "登录系统后自动启动桌宠。", self.autostart_check),
-            SettingRow(
-                "harness_autostart",
-                "随桌宠启动 dsh 服务",
-                "桌宠启动后自动拉起下面「自启目标」：dsh web 时在后台静默起服务（不开浏览器、不弹窗口），桌面端界面时直接打开桌面端应用。"
-                "本项要同时开着 DSH 联动才会自启——联动关着时 dsh web 没有消费者，拉起只是白占一个进程。"
-                "关闭本项后不再自动拉起；已经跑起来的 dsh web 不因此退出，例外是刚在拉起探测期间关掉本项——"
-                "那一次刚拉起的实例会被立刻收掉。稳态下要等桌宠退出或关闭 DSH 联动时才收口。"
-                "桌面端是你自己的应用，桌宠退出或关闭本项都不会结束它。此设置影响所有桌宠。",
-                self.harness_autostart_check,
-            ),
-            SettingRow(
-                "harness_launch_target",
-                "自启目标",
-                harness_target_hint,
-                self.harness_launch_target_select,
-            ),
         ]
         if sys.platform == "darwin":
             launch_rows.append(
@@ -1411,9 +1344,6 @@ class ModernSettingsDialog(QDialog):
                 # 直播捕获模块未激活：整组折叠不出现（行未构造时 claim 为空，不挂空组）。
                 *([("直播捕获（高级）", claim("stream_capture"), True)]
                   if _fa.is_active("stream_capture") else []),
-                # 首屏只回答"第一天会问的问题"：凡答案涉及 harness/dsh 的（自启服务、
-                # 自启目标）都是第 N 天才用的，进折叠——不是藏功能，是按"第几天用到"分层。
-                ("启动项（高级）", claim("harness_autostart", "harness_launch_target"), True),
                 # 「多开」分组已随拓扑收口 Phase A 隐藏（见上方注释）
             ]
         )
@@ -1495,7 +1425,6 @@ class ModernSettingsDialog(QDialog):
                     True,
                 ),
                 ("彩蛋入口", claim_prefix("egg_")),
-                ("菜单入口", settings_network.build_menu_rows(self)),
             ]
         )
         menu.setProperty("contentMaxWidth", 1240)
@@ -1526,7 +1455,7 @@ class ModernSettingsDialog(QDialog):
             # 视觉能力组同理：claim 照做，挂载与否由手动视觉模块决定
             vision_rows = claim("vision_same", "vision_model", "vision_url", "vision_key")
             appearance_rows = claim(
-                "chat_ui_style", "chat_background", "chat_background_file", "chat_background_opacity", "chat_background_fill", "chat_bg_crops", "modern_chat_card_opacity"
+                "chat_ui_style", "chat_background", "chat_background_file", "chat_background_opacity", "chat_background_fill", "chat_bg_crops", "modern_chat_card_opacity", "modern_chat_theme_mode"
             )
             # DSH / WorkBuddy 后端专属设置：claim 进来保有控件，挂载与否由 backend 可见性控制
             dsh_rows = claim("dsh_workspace", "dsh_permission", "dsh_bin", "dsh_sdk_path")
@@ -1706,12 +1635,6 @@ class ModernSettingsDialog(QDialog):
 
         self._proxy_panel = build_proxy_settings_content(self)
 
-        # Preserve any newly added row until it receives an explicit domain decision.
-        leftovers = [row for row in all_rows if row not in claimed and (self.ai_page is None or not self.ai_page.isAncestorOf(row))]
-        if leftovers:
-            layout = automation.layout()
-            layout.insertWidget(max(0, layout.count() - 1), SettingsSection("待分类（开发期）", leftovers, automation))
-
         while self.pages.count():
             self.pages.removeWidget(self.pages.widget(0))
         self.sidebar.clear()
@@ -1725,8 +1648,6 @@ class ModernSettingsDialog(QDialog):
             "功能": self._features_page,
             "AI 与对话": ai_sections,
             "接入 AI": ai_integrate,
-            "自动化与联动": automation,
-            "语音": voice,
             "文件识别": file_interpret,
         }
         for label, icon in SETTINGS_DOMAIN_NAV:
@@ -2121,13 +2042,6 @@ class ModernSettingsDialog(QDialog):
             settings_divination.save_divination_settings(self)
         settings_hotkeys.save_hotkey_settings(self)
         self.config.set("autostart_wanted", self.autostart_check.isChecked())
-        self.config.set("harness_autostart", self.harness_autostart_check.isChecked())
-        # 最后一道门：本平台不支持桌面端时绝不把 desktop 落盘（下拉里那项已置灰，
-        # 但存量配置/程序化设置仍可能带着它走到这里）——存下去就是无声死选项。
-        harness_target = str(self.harness_launch_target_select.currentData() or "auto")
-        if harness_target == "desktop" and not self._harness_desktop_available:
-            harness_target = "auto"
-        self.config.set("harness_launch_target", harness_target)
         # 批 C：落种占位语义——仅当用户在该子肥鱼自己的设置界面保存过才置真；
         # 位置自动保存等一切后台写盘不得置位。主配置（slot 0/主肥鱼）保存不置位。
         if self.config.instance_id:

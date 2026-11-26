@@ -631,10 +631,6 @@ class PetInstance:
         win.hidden_bubble_redirect = self.shell._island_feedback_bubble
         # 反馈面可用性探针：隐藏期联动监视器是否跳过低功耗暂停（mixin 消费）。
         win.island_feedback_available = self.shell._island_feedback_available
-        # 「恢复默认设置」后的重置级运行态对齐：进程内设置页直接调这里（独立设置
-        # 进程没有窗可依附，走 D12 指令通道 → AppShell._consume_settings_command）。
-        win.on_settings_reset = self._slot_wrap(
-            lambda: self.shell.apply_settings_reset(self))
         # 网络信息（issue #172）：右键菜单入口 → 进程级弹窗（overlay 侧由
         # SpriteMenuFacade.on_network_info 走同一方法）。
         win.on_network_info = self._slot_wrap(self.shell.open_network_info)
@@ -2043,16 +2039,6 @@ class AppShell:
         # 这里）→ 各窗 refresh_pet_settings 链里的 manager.apply_config 会按
         # 同一功能门启停 DshMonitor（桥目录唯一读方）；overlay 拓扑由上面的
         # _sync_shared_optional_services 走同一条 apply_config。
-        # 联动被关掉 → 桌宠自拉起的 dsh web 立即收口：它唯一的消费者就是这条
-        # 联动管线，关掉后留着只是常驻内存。顺序放在跟踪器停表之后（先停探测再
-        # 停服务，免得跟踪器在服务消失的那一刻又报一轮 offline）；只动自拉起
-        # 登记表里的 pid，用户手动起的实例不受影响。
-        # 进程反查（PowerShell ~10s 超时）与 taskkill（~15s 超时）是秒级阻塞：
-        # 本方法跑在配置去抖回调（GUI 线程）上，收口与后续设置同步没有依赖，
-        # 放 daemon 线程做，不许卡死所有桌宠共用的 GUI 线程（审查缺口 G2）。
-        if not self._dsh_tracker_wanted():
-            threading.Thread(target=self._stop_harness_if_still_unwanted,
-                             daemon=True, name="pet-harness-stop").start()
         for inst in getattr(self, "_instances", []):
             prewarm = getattr(inst, "_sync_animation_prewarm", None)
             if callable(prewarm):
@@ -2320,21 +2306,6 @@ class AppShell:
             if command.get("target") == 0:
                 self._apply_legacy_profile(0)
             return
-        if command.get("command") == overlay_settings_command.CMD_APPLY_SETTINGS_RESET:
-            target = command.get("target")
-            if target is None:
-                logging.info("收到设置进程指令 → 按默认值对齐主桌宠运行态")
-                self.apply_settings_reset(self.instance)
-                return
-            for inst in list(self._instances):
-                slot = overlay_settings_command.slot_from_instance_id(
-                    str(getattr(inst.config, "instance_id", "") or ""))
-                if slot == int(target):
-                    logging.info("收到设置进程指令 → 按默认值对齐 slot-%s 运行态", target)
-                    self.apply_settings_reset(inst)
-                    return
-            logging.info("收到设置进程指令 → slot-%s 已不在活跃清单，跳过", target)
-            return
 
     def _refresh_legacy_profile_if_changed(self):
         if getattr(self, "_overlay_shell", None) is not None:
@@ -2387,11 +2358,6 @@ class AppShell:
             win.set_profile_identity(character, inst.config.profile_generation())
         inst.sync_chat_character(character)
         return True
-
-    def apply_settings_reset(self, instance=None) -> None:
-        """刷新全局reset结果；宠物档案、位置与active不属于此动作。"""
-        self.config.reload()
-        self._apply_external_config_change()
 
     def _install_config_watcher(self) -> None:
         """盯 config.json 所在目录 + 文件，把外部写盘合并进运行期（幂等）。
@@ -2585,23 +2551,12 @@ class AppShell:
         self._sync_dynamic_island()
         self.instance._apply_spawn_offset()
         self._apply_balance_timer()
-        # 先同步节日服务：报时服务在 start() 里会立刻 tick 一次，那一刻就需要能问到
-        # "本分钟是否让位"。顺序反了会出现"报时先响、节日后响"从而两者都出声。
-        self._sync_festival_service()
-        self._sync_chime_service()
-        # 每日一签：**启动就同步**，让「抽签中...」与今天那段签文在后台先合好。
-        # 挂在点击那一刻已经晚了一拍——实测她点下去之后 1.2 秒合成才完成，
-        # 那 1.2 秒就是她说的"合成还是太慢"。必须排在 _sync_chime_service 之后：
-        # 预合成要用报时服务那条音频通道。
         self._sync_divination_service()
         # 设置页进程隔离：启动即装 config 目录 watcher，独立设置进程落盘后由它
         # 合并进运行期（开关关闭时不装，完全走旧路径）。
         self._install_config_watcher()
+        QTimer.singleShot(1500, self._auto_connect_proxy_on_start)
         QTimer.singleShot(3500, self.instance._check_autostart_wanted)
-        QTimer.singleShot(4000, self._maybe_autostart_harness)
-        # 启动时补一次：点击动画绑定对话框不走设置页保存信号，改动要等下次启动才被
-        # 发现（合成一句约 20 秒，放晚一点，别和首帧/动画预热抢资源）。
-        QTimer.singleShot(9000, self._precache_self_talk_voice_on_start)
         # issue #111：会话结束（Windows 关机/注销）探测器。必须在窗口就绪后安装
         # ——它要在关机窗口期到来**之前**就位，才能抢在会话拆除前关掉 ffmpeg
         # 派生（否则系统会弹 0xc0000142 阻塞关机）。
@@ -2609,6 +2564,13 @@ class AppShell:
         # 全局快捷键：壳已就绪才装（分发目标是壳的三个既有入口），默认全不绑。
         self._install_global_hotkeys()
         self._announce_slot0_profile_problem()
+
+    def _auto_connect_proxy_on_start(self) -> None:
+        try:
+            from . import clash_integration
+            clash_integration.auto_connect_on_startup()
+        except Exception:
+            logging.exception("启动自动连接代理失败")
 
     def _announce_slot0_profile_problem(self) -> None:
         """slot0 档案降级后的**可见**告知（含文件路径与恢复动作）。
@@ -2873,122 +2835,6 @@ class AppShell:
             self.config.set('character', character_id)
             self.instance._create_ui(character_id)
 
-    def _maybe_autostart_harness(self) -> None:
-        """「随桌宠启动 dsh 服务」：主窗就绪后按 ``harness_launch_target`` 拉起。
-
-        目标 auto/service 都是**只拉起 dsh 服务**：全程静默（CREATE_NO_WINDOW
-        隐藏控制台 + open_browser=False，不开浏览器、不开界面、无弹窗）——自启的
-        本意就是把服务准备好，要界面得用户显式选 web/desktop 目标（菜单里点哪项
-        起哪项）。目标是 desktop 时直接打开桌面端应用（用户的主力应用，桌宠退出
-        **不会**关它）；auto 已不再解析成 desktop（2026-10 语义收紧：否则每次
-        桌宠启动都会把整个桌面端 GUI 拉起来）。
-
-        「本机已有实例」的判定交给 ``launch_harness`` 自己做：它同时会看 web
-        端口候选与桌面端单实例；在这里按 web 端口提前 return，会把用户选的
-        桌面端目标一起挡掉（桌面端根本不上那个端口）。
-
-        机器级语义：仅主窗就绪时调度一次（进程内新窗不重复触发）。
-
-        门控见 ``_harness_autostart_wanted``（本批收紧：DSH 联动没开不拉）。
-        注：``launch_harness`` 本身不带门——菜单「启动 dsh web 界面 / 启动桌面端
-        界面」是用户明示动作，必须照常可用。
-        """
-        if not self._harness_autostart_wanted():
-            return
-
-        def _run() -> None:
-            try:
-                from . import harness_launcher as harness_mod
-                # 拉起窗口期竞态（审查缺口 G4）：慢探测期间联动可能已被关掉，
-                # 门必须在每个耗时步骤后重核，而不是只在调度时查一次。
-                # 正常退出同理（R2 第五缺口）：退出标记置位后绝不再拉起。
-                if getattr(self, "_quitting", False):
-                    return
-                if not self._harness_autostart_wanted():
-                    return
-                harness_mod.launch_harness(
-                    open_browser=False,
-                    target=str(self.config.get("harness_launch_target", "auto")),
-                    # 探测期间一切「用户已经不想要了」的状态都要能中止拉起：
-                    # 退出/会话结束之外，还要算上开关或联动被关——desktop 目标下
-                    # 这一步的代价是弹出一个用户刚说不想要的 GUI 窗口。
-                    cancel_check=lambda: (
-                        getattr(self, "_quitting", False)
-                        or getattr(self, "_session_end_done", False)
-                        or not self._harness_autostart_wanted()
-                    ),
-                )
-                if getattr(self, "_session_end_done", False):
-                    # 关机/注销窗口：只标记不补偿——补偿收口会派生 PowerShell/
-                    # taskkill，撞 issue #111「静默、快速、不再派生」纪律（ds/sol R3）
-                    return
-                if not self._harness_autostart_wanted() or getattr(self, "_quitting", False):
-                    # 拉起刚完成联动就被关/进程在退出：立刻收口，不留「关了还在跑」
-                    harness_mod.stop_self_launched_harness()
-            except Exception:
-                logging.exception("随桌宠自动拉起 dsh 服务失败")
-
-        threading.Thread(target=_run, daemon=True, name="pet-harness-autostart").start()
-
-    def _harness_autostart_wanted(self) -> bool:
-        """「随桌宠启动 dsh 服务」的功能门：三个条件同时成立才自动拉起。
-
-        1. ``system_tools`` 模块激活（2026-10-21 起替换 enable_chat 的历史误绑）；
-        2. 用户显式开了 ``harness_autostart``；
-        3. **DSH 联动确实启用**（``agent_link.dsh``，复用 ``_dsh_tracker_wanted``
-           这个单一口径）。
-
-        第 3 条是本批的收紧。dsh web 的真实消费者只有 DSH 联动这一条管线：
-        桥接插件只在开启联动时安装（关闭时卸载）、``DshMonitor``（桥目录唯一
-        读方，状态收敛也并入了它）只在联动开启时运行——联动没开时它没有任何
-        消费者，只是一个常驻的 node.exe（实机 41.9MB）。旧口径只看前两条，
-        于是"联动全关 + 开了自启"的用户白烧一份内存。
-
-        复用 ``_dsh_tracker_wanted`` 而不是就地再读一遍 config：同一个功能门在两处
-        各自实现，早晚会漂移（监视器跟联动走、服务不跟）。
-        """
-        # harness 属系统工具模块（历史误绑 enable_chat：chat 模块一关它跟着消失，
-        # 但 dsh 服务管理与 AI 对话无关）。模块关了绝不自启外部服务。
-        if not feature_activation_mod.is_active("system_tools"):
-            return False
-        if not bool(self.config.get("harness_autostart", False)):
-            return False
-        return self._dsh_tracker_wanted()
-
-    def _stop_harness_if_still_unwanted(self) -> None:
-        """G2 异步收口的门复核：窗口期内联动又被打开，则作废本次收口。
-
-        联动关闭触发的收口是 daemon 线程：PowerShell 反查 + taskkill 有秒级
-        延迟，期间用户可能已把联动重新打开——裸调 ``_stop_self_launched_harness``
-        会把用户刚恢复的服务杀掉（ds/sol R2 发现的反向竞态）。线程入口先复核。
-
-        **诚实残余（ds/sol R3）**：本复核只覆盖「派发 → 线程入口」一段；
-        复核通过后收口慢操作（命令行反查 ~0.7s 上限 10s、taskkill 上限 15s）
-        期间重开联动不在防护内——服务会被停一次，且不会自动重拉（自启只在
-        主窗就绪时调度一次），用户可从菜单手动启动。把复核嵌进逐 pid 的
-        收口循环属于另一次设计变更，本批不夹带。
-        """
-        if getattr(self, "_session_end_done", False):
-            # 关机/注销窗口：纪律是静默、快速、不再派生任何进程操作
-            # （与主退出收口的跳过语义一致，ds/sol R3）
-            return
-        if self._dsh_tracker_wanted():
-            return
-        self._stop_self_launched_harness()
-
-    def _stop_self_launched_harness(self) -> list[int]:
-        """收掉本进程自拉起的 dsh web，返回被终止的 pid（见 harness_launcher 归属收口）。
-
-        只认自拉起登记表 + 终止前命令行复核：用户自己在终端跑着的实例不在表中，
-        永远不受影响。这是**无确认**的收口路径（退出 / 联动关闭），宁可漏杀。
-        """
-        try:
-            from . import harness_launcher as harness_mod
-            return harness_mod.stop_self_launched_harness()
-        except Exception:
-            logging.exception("停止自拉起的 dsh 服务失败")
-            return []
-
     def _on_dsh_state_changed(self, from_state: str, to_state: str) -> None:
         """订阅 DSH 统一状态变化（共享 Agent 联动管理器转发；收敛器是纯逻辑，
         读方是 DshMonitor 自身）。AppShell 侧只剩灵动岛的状态点——
@@ -3118,15 +2964,6 @@ class AppShell:
         # 节日提醒同为进程级懒服务，退出必须一并停（理由同 voice_chime_service）。
         if self.festival_service is not None:
             self.festival_service.stop()
-        # 退出收口：停掉本进程自拉起的 dsh web（父进程退出不带走 CREATE_NO_WINDOW
-        # 的子进程，实机确认桌宠退出后 node 仍活着——只能由宿主自己收）。
-        # 只杀自拉起登记表里且命令行复核通过的那个：用户手动起的实例不受影响。
-        #
-        # 会话结束（关机/注销）路径整段跳过：那条路径的纪律是「静默、快速、不再
-        # 派生任何进程」（issue #111 的 0xc0000142 就是关机窗口里派生进程引起的），
-        # taskkill 与 Get-CimInstance 同样属于派生，且机器马上断电、收口无收益。
-        if not getattr(self, "_session_end_done", False):
-            self._stop_self_launched_harness()
         try:
             from .chat import session_store as _session_store
 

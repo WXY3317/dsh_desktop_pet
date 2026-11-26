@@ -217,7 +217,7 @@ _CARD_COL_GAP = 8         # 指标详情三列之间的间距
 _CARD_NAME_COL_MAX = 44   # 段名列宽上限（超宽右省略，值列左缘因此对齐）
 _CARD_ROW_PAD_Y = 2       # 指标行的上下内边距（行高 = 实测行高 + 2×它）
 _CARD_DETAIL_MIN_PX = 96   # 详情列的最小可用宽（值列取宽时给它留下的底线）
-_CARD_MESSAGE_MAX_LINES = 2   # 最近消息最多两行（k3 §5.1，沿用现状限高）
+_CARD_MESSAGE_MAX_LINES = 4   # 最近消息上限行数：全文放不下才截断（防超长说明把卡片拉成文本墙）
 _CARD_BUTTON_H = 28       # 操作行按钮高（k3 §5.1）
 _CARD_STATUS_DOT_GAP = 6  # 概览区状态点与状态文字的间距
 #: 详情列宽样本里的"更新时间"占位：宽度只吃这个固定串、不吃真实读数
@@ -2039,21 +2039,47 @@ class DynamicIsland(QWidget):
         return self._last_message or "（暂无最近消息）"
 
     def _card_message_display(self) -> str:
-        """消息的显示文案：按"两行宽"右省略，配合 wordWrap 与钉死的高度限两行。"""
-        return island_layout.elide_to_width(
-            self._card_message_text(),
-            self._card_content_width() * _CARD_MESSAGE_MAX_LINES,
-            self._metrics_for("aux"))
+        """消息的显示文案：全文在行数上限内就原样显示，放不下才截断加省略号。
 
-    def _card_message_lines(self) -> int:
-        """消息行数（1..``_CARD_MESSAGE_MAX_LINES``）：按真实度量算换行，不写死。"""
+        为什么不用 ``elide_to_width(宽×行数)`` 估算：wordWrap 按**断行机会**
+        折行，每行行尾都有吃不满的余量，横向 advance 估算会**少算一行**——
+        这正是"第三行被固定高裁掉半截"的截字根因。这里改用 boundingRect
+        按真实换行布局实测，超限时二分找"截断后恰好放得下"的最大前缀。
+        """
+        text = self._card_message_text()
+        if self._message_wrapped_lines(text) <= _CARD_MESSAGE_MAX_LINES:
+            return text
+        lo, hi = 0, len(text)
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if self._message_wrapped_lines(text[:mid] + "…") <= _CARD_MESSAGE_MAX_LINES:
+                lo = mid
+            else:
+                hi = mid - 1
+        return text[:lo].rstrip() + "…"
+
+    def _message_wrapped_lines(self, text: str) -> int:
+        """text 在卡片内容宽内按 wordWrap 实测占几行（≥1）。"""
         metrics = self._metrics_for("aux")
         bounds = metrics.boundingRect(
             QRect(0, 0, max(1, self._card_content_width()), 0),
-            int(Qt.TextFlag.TextWordWrap), self._card_message_text())
+            int(Qt.TextFlag.TextWordWrap), text)
         spacing = max(1, metrics.lineSpacing())
-        lines = -(-int(bounds.height()) // spacing)
-        return max(1, min(_CARD_MESSAGE_MAX_LINES, lines))
+        return max(1, -(-int(bounds.height()) // spacing))
+
+    def _card_message_text_height(self) -> int:
+        """消息文本的实测高：取 boundingRect 高与 行数×行距 的较大者（防下伸部被裁）。"""
+        metrics = self._metrics_for("aux")
+        display = self._card_message_display()
+        bounds = metrics.boundingRect(
+            QRect(0, 0, max(1, self._card_content_width()), 0),
+            int(Qt.TextFlag.TextWordWrap), display)
+        lines_h = self._message_wrapped_lines(display) * max(1, metrics.lineSpacing())
+        return max(int(bounds.height()), lines_h)
+
+    def _card_message_lines(self) -> int:
+        """消息行数（显示文案的实测换行数，1..``_CARD_MESSAGE_MAX_LINES``）。"""
+        return self._message_wrapped_lines(self._card_message_display())
 
     # ------------------------------------------------------------ 卡片账目（高度/宽度）
     def _card_overview_height(self) -> int:
@@ -2072,10 +2098,9 @@ class DynamicIsland(QWidget):
         return 2 * _CARD_SECTION_GAP + _CARD_SEP_PX + count * self._card_row_height()
 
     def _card_message_height(self, lines: int | None = None) -> int:
-        """C 区高 = 上下各一档分区间距 + 1px 分隔线 + 消息行高（1..2 行）。"""
-        count = self._card_message_lines() if lines is None else lines
+        """C 区高 = 上下各一档分区间距 + 1px 分隔线 + 消息实测换行高。"""
         return (2 * _CARD_SECTION_GAP + _CARD_SEP_PX
-                + count * self._metrics_for("aux").lineSpacing())
+                + self._card_message_text_height())
 
     def _card_actions_height(self) -> int:
         """D 区高 = 一档分区间距 + 按钮高。"""
@@ -2099,15 +2124,14 @@ class DynamicIsland(QWidget):
         """把各区/各行固定高按账目落下去（唯一让"账目 = 实际布局"成立的地方）。"""
         rows = self._card_metric_rows() if rows is None else rows
         metrics = self._metrics_for("aux")
-        lines = self._card_message_lines()
         self._card_overview.setFixedHeight(self._card_overview_height())
         self._card_node_label.setFixedHeight(self._metrics_for("primary").height())
         self._card_delay_label.setFixedHeight(metrics.height())
         self._card_status_row.setFixedHeight(max(metrics.height(), int(_STATUS_DOT_PX)))
         self._card_metrics.setFixedHeight(max(1, self._card_metrics_height(rows)))
         self._card_metrics.setVisible(bool(rows))
-        self._card_message_box.setFixedHeight(self._card_message_height(lines))
-        self._card_message_label.setFixedHeight(lines * metrics.lineSpacing())
+        self._card_message_box.setFixedHeight(self._card_message_height())
+        self._card_message_label.setFixedHeight(self._card_message_text_height())
         self._card_actions.setFixedHeight(self._card_actions_height())
 
     def _card_row_baseline(self) -> int:
@@ -3995,6 +4019,7 @@ class DynamicIsland(QWidget):
             self._divider_color().name() if len(segments) > 1 else "",
             self._status_dot_key() if status else "",
             self._fonts_key(), dpr, self.width(),
+            self._mode == "expanded",  # 展开态内容行居中：模式翻转必须重建位图
         )
         if self._content_pixmap is not None and self._content_cache_key == key:
             return self._content_pixmap
@@ -4012,7 +4037,27 @@ class DynamicIsland(QWidget):
         pm.fill(Qt.GlobalColor.transparent)
         painter = QPainter(pm)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        # 内容行起点：普通胶囊维持设计稿 §1.1 的左对齐固定边距（6 内缩 + 13 边距）；
+        # 展开卡片上方那行**居中**——头像/名字/时间/指示灯作为一组视觉主体水平居中。
+        # 居中量 = 干跑一遍落位拿行总宽，再把起点右移半份剩余宽度（绘制层不另算
+        # 几何：落位仍由 place_info_segments 给，只是整体平移）。
         x = _CAPSULE_INSET + 13.0
+        if self._mode == "expanded":
+            probe = 0.0
+            if icon:
+                probe += _ICON_PX + _ICON_GAP_PX
+            if name and name_text:
+                probe += plan.name_w + _NAME_GAP_PX
+            probe_placements = place_info_segments(
+                segments, start_x=probe,
+                primary_fm=self._metrics_for("primary"),
+                value_fm=self._metrics_for("value"),
+                label_fm=self._metrics_for("label"))
+            probe_right = probe_placements[-1].right if probe_placements else probe
+            if status:
+                probe_right += _STATUS_GAP_PX + _STATUS_DOT_PX
+            avail = self.width() - 2 * (_CAPSULE_INSET + 13.0)
+            x += max(0.0, (avail - probe_right) / 2.0)
         baseline = _CAPSULE_HEIGHT / 2.0 + _BASELINE_DY
         painter.setPen(Qt.PenStyle.NoPen)
         if icon:

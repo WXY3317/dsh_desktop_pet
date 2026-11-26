@@ -17,8 +17,11 @@ from __future__ import annotations
 
 import html as html_mod
 import re
+from pathlib import Path
+from urllib.parse import unquote
 
-from PySide6.QtGui import QTextDocument
+from PySide6.QtCore import QUrl
+from PySide6.QtGui import QImageReader, QTextDocument
 
 _FENCE = re.compile(r'^\s{0,3}(`{3,}|~{3,})')
 _LINK_TARGET_MAX_CHARS = 2000
@@ -52,6 +55,135 @@ _URL_TRAILING = (
 # 斜体 + 弱色：半透明灰在浅色/深色气泡里都比正文弱一档（跟随主题的对比关系，
 # 不写死某一种主题的底色）。整段（含括号）一起渲染。
 _ACTION_STYLE = 'font-style:italic; color:rgba(128,128,128,0.88);'
+
+# ---- 本地图片内联（AI 回复里的图片路径直接显示成图，而不是一串文件路径）----
+#: 允许内联的图片扩展名（正则片段，大小写不敏感）
+_IMAGE_EXT_RE = r'(?:png|jpe?g|jfif|gif|bmp|webp|svg|ico|tiff?)'
+#: 与扩展名集合同步的字面集合（存在性判断用，两处必须一起改）
+_IMAGE_EXTS = frozenset({
+    'png', 'jpg', 'jpeg', 'jfif', 'gif', 'bmp', 'webp', 'svg', 'ico', 'tif', 'tiff',
+})
+#: 路径段里不允许出现的字符：空白、引号、常见shell通配与 CJK 标点
+#: （含空格的裸路径识别不了属已知限制；行内代码里的路径走 ③ 整段判断，不受此限）
+_PATH_CHARS = r'[^\s<>`"\'|*?，。、；：！？（）【】《》〈〉「」『』“”‘’…—～·]'
+_WIN_IMG_PATH = re.compile(
+    r'[A-Za-z]:[\\/]' + _PATH_CHARS + r'*?\.' + _IMAGE_EXT_RE, re.IGNORECASE)
+_UNIX_IMG_PATH = re.compile(
+    r'(?<![\w~.])/' + _PATH_CHARS + r'*?\.' + _IMAGE_EXT_RE)
+_MD_IMAGE = re.compile(r'!\[[^\]\n]*\]\(([^()\n]+)\)')
+_IMG_TAG = re.compile(r'<img\b[^>]*\bsrc="([^"]+)"[^>]*>')
+#: 气泡内联图的最大显示尺寸（逻辑 px；原图更大时等比缩小，小图不放大）
+_INLINE_IMG_MAX_W = 280
+_INLINE_IMG_MAX_H = 300
+#: 防御上限：超长的"路径样"文本一律不当作图片路径处理
+_PATH_MAX_CHARS = 500
+
+
+def _local_image_file(path_str: str) -> Path | None:
+    """``path_str`` 指向**已存在的本地图片**时返回 Path，否则 None。
+
+    存在性判断是误判防线：正文里"提到"一个 .png 路径（比如在讨论文件名）不会
+    变成一张加载失败的破图；历史会话在别的机器上回放也自动退化为纯文本。
+    """
+    text = path_str.strip().strip('"\'')
+    if not text or len(text) > _PATH_MAX_CHARS:
+        return None
+    try:
+        path = Path(text)
+    except (OSError, ValueError):
+        return None
+    if path.suffix.lstrip('.').lower() not in _IMAGE_EXTS:
+        return None
+    if not path.is_file():
+        return None
+    return path
+
+
+def _inline_local_images(text: str) -> str:
+    """把正文里的本地图片引用统一换成 ``![图片](file:///...)`` 的 Markdown 图语法。
+
+    覆盖三种来源：① Markdown 图语法（``![](...)``）目标是本地已存在文件时，
+    把目标换成 ``file:///`` URI（含空格/中文的路径经 as_uri 百分号转义，md4c
+    才能稳定解析）；② 裸路径（``c:\\...\\x.png``、``/home/.../x.png``）直接
+    包成图语法——生成图片类回复最常落成这种"图片在: 路径"的句子；③ 行内
+    代码里的路径（模型爱用 `` `路径` `` 包文件名）：内容是真实存在的图片时
+    **整段代码区间（含反引号）**换成图语法——只换反引号里的路径会留下包住
+    图片的反引号，解析成字面代码文本。
+
+    ③ 允许路径含空格（``_local_image_file`` 按整段内容判断，不吃路径字符集
+    的亏），是对 ② 的已知限制的补位。围栏/缩进代码块仍不渲染：代码示例里的
+    路径是教学文本，变成图反而丢信息。
+    返回用于解析的新文本；落盘原文不变。
+    """
+    edits: list[tuple[int, int, str]] = []
+    for match in _MD_IMAGE.finditer(text):
+        path = _local_image_file(unquote(match.group(1)))
+        if path is not None:
+            edits.append((match.start(1), match.end(1), path.as_uri()))
+    fenced = _fenced_ranges(text)
+    if _WIN_IMG_PATH.search(text) or _UNIX_IMG_PATH.search(text):
+        # 行内代码不在保护名单里：里面的真实图片路径由下方 ③ 整段接管
+        protected = (fenced + _indented_code_ranges(text, fenced)
+                     + _link_target_ranges(text) + _link_ranges(text)[1])
+        for pattern in (_WIN_IMG_PATH, _UNIX_IMG_PATH):
+            for match in pattern.finditer(text):
+                path = _local_image_file(match.group())
+                if path is None:
+                    continue
+                start, end = match.start(), match.end()
+                if _intersect_flags([(start, end)], protected)[0]:
+                    continue
+                uri = path.as_uri()
+                edits.append((start, end, f'[![图片]({uri})]({uri})'))
+    block_code = _merge_ranges(fenced + _indented_code_ranges(text, fenced))
+    for match in _INLINE_CODE.finditer(text):
+        path = _local_image_file(match.group()[1:-1])
+        if path is None:
+            continue
+        # 围栏块里的 `` `路径` `` 是代码内容，不渲染（保守：块代码口径优先）
+        if _intersect_flags([(match.start(), match.end())], block_code)[0]:
+            continue
+        uri = path.as_uri()
+        edits.append((match.start(), match.end(), f'[![图片]({uri})]({uri})'))
+    if not edits:
+        return text
+    # 防御：编辑区间按起点排序，重叠时保留先者（正常情况下保护区间已保证不相交）
+    edits.sort(key=lambda item: (item[0], -item[1]))
+    chunks: list[str] = []
+    last = 0
+    for start, end, replacement in edits:
+        if start < last:
+            continue
+        chunks.append(text[last:start])
+        chunks.append(replacement)
+        last = end
+    chunks.append(text[last:])
+    return ''.join(chunks)
+
+
+def _resize_img_tags(html: str) -> str:
+    """给本地图片标注显示尺寸：QTextDocument 按原图像素渲染，2800px 的生成图
+    会把气泡撑成横幅。只认 ``file:`` 源（远程图不碰），等比缩进上限内，小图不放大。"""
+    def fix(match: re.Match[str]) -> str:
+        tag = match.group(0)
+        src = match.group(1)
+        if not src.lower().startswith('file:'):
+            return tag
+        local = QUrl(src).toLocalFile()
+        if not local:
+            return tag
+        size = QImageReader(local).size()
+        if not size.isValid() or size.isEmpty():
+            return tag
+        width, height = size.width(), size.height()
+        scale = min(1.0, _INLINE_IMG_MAX_W / max(1, width),
+                    _INLINE_IMG_MAX_H / max(1, height))
+        attrs = (f' width="{max(1, round(width * scale))}"'
+                 f' height="{max(1, round(height * scale))}"')
+        if tag.endswith('/>'):
+            return tag[:-2] + attrs + ' />'
+        return tag[:-1] + attrs + '>'
+    return _IMG_TAG.sub(fix, html)
 
 
 def _features():
@@ -526,8 +658,11 @@ def preserve_line_breaks(text: str) -> str:
 
 
 def markdown_to_html(text: str, *, link_color: str = '#3994ff') -> str:
+    # 本地图片引用先换成 Markdown 图语法（md4c 解析成 <img>，正文里的图片路径
+    # 直接显示成图），再走常规管线；落盘原文不变。
+    source = _inline_local_images(str(text))
     # 裸 URL 先包成 <...> 再解析：Qt 的自动链接在中文/全角标点后不生效，不包会断链。
-    source = _autolink_bare_urls(str(text))
+    source = _autolink_bare_urls(source)
     source, actions = _tokenize_actions(source)
     doc = QTextDocument()
     doc.setMarkdown(preserve_line_breaks(source), _features())
@@ -539,4 +674,5 @@ def markdown_to_html(text: str, *, link_color: str = '#3994ff') -> str:
     html = head + _FONT_DECL.sub(_MONO_STYLED, body)
     html = _HEADING_SIZE.sub(lambda m: f'font-size:{_HEADING_MAP[m.group(1)]};', html)
     html = _LINK_COLOR.sub(lambda m: f'{m.group(1)}<span style=" color:{link_color};">', html)
-    return _restore_actions(html, actions)
+    # 图片尺寸标注（原图像素太大撑爆气泡）在动作还原之前做：restore 只动 token
+    return _restore_actions(_resize_img_tags(html), actions)

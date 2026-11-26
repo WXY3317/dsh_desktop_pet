@@ -6117,19 +6117,11 @@ class OverlayShell(QObject):
                     logging.warning("overlay: profile_reset slot-%s 未应用，保留有界重试", target)
                 else:
                     logging.info("overlay: profile_reset slot-%s 已同步（位置保留/关闭目标不复活）", target)
-            elif name == overlay_settings_command.CMD_APPLY_SETTINGS_RESET:
-                self.apply_settings_reset(target)
         except Exception:
             retry = True
             logging.exception("overlay: 指令应用失败，保留有界重试")
         finally:
             overlay_settings_command.finish_command(config_dir, command, retry=retry)
-
-    def apply_settings_reset(self, slot=None) -> None:
-        """全局reset只重读全局能力与world参数，不动任何宠档案或位置。"""
-        self._config.reload()
-        self._apply_window_capabilities()
-        self._sync_collision_physics(self._config)
 
     def _teardown_settings_command_watch(self) -> None:
         """释放指令 watcher 与轮询定时器（stop / aboutToQuit / 测试收口共用）。"""

@@ -2,6 +2,15 @@
 setlocal EnableExtensions
 cd /d "%~dp0"
 
+rem ---- 自动获取管理员权限：双击即可，无需右键“以管理员身份运行” ----
+rem fltmc 只有管理员能执行成功；普通权限下通过 UAC 弹窗以管理员重启自身。
+fltmc >nul 2>nul
+if errorlevel 1 (
+  echo Requesting administrator privileges ...
+  powershell -NoProfile -Command "Start-Process -FilePath '%~f0' -Verb RunAs"
+  exit /b
+)
+
 set "PYTHONUTF8=1"
 set "PYTHONIOENCODING=utf-8"
 set "QT_PLUGIN_PATH="

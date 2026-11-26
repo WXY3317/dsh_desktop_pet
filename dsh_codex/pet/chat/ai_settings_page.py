@@ -222,6 +222,14 @@ class _AiSettingsPage(QWidget):
         for style_id, style_label in CHAT_UI_STYLE_LABELS.items():
             self.chat_ui_style.addItem(style_label, style_id)
         self.chat_ui_style.setCurrentData(str(config.get("chat_ui_style", "modern")))
+        # 对话主题（modern 窗口明暗）：浅色/深色/跟随系统；system 由窗口监听
+        # colorSchemeChanged 实时跟随 Windows 深浅色（themes.resolve_chat_surface_mode）。
+        self.theme_mode_select = ModernSelect(self, width=190)
+        self.theme_mode_select.addItem("跟随系统", "system")
+        self.theme_mode_select.addItem("浅色", "light")
+        self.theme_mode_select.addItem("深色", "dark")
+        self.theme_mode_select.setCurrentData(
+            str(config.get("modern_chat_theme_mode", "system") or "system"))
         self.vision_same = ToggleSwitch()
         self.vision_same.setChecked(bool(provider.vision_same_as_chat))
         self.vision_model = _line_edit(provider.vision_model)
@@ -519,6 +527,12 @@ class _AiSettingsPage(QWidget):
                 "chat_ui_style", "对话窗口",
                 "肥鱼版 DeepSeek 提供宽屏现代体验；肥鱼牌小手机保留紧凑经典体验。",
                 self.chat_ui_style,
+                parent=self,
+            ),
+            SettingRow(
+                "modern_chat_theme_mode", "对话主题",
+                "肥鱼版 DeepSeek 窗口的明暗外观；「跟随系统」随 Windows 深浅色模式实时切换，已设壁纸时壁纸优先、仅面板配色随明暗变化。",
+                self.theme_mode_select,
                 parent=self,
             ),
             SettingRow(
@@ -1529,6 +1543,10 @@ class _AiSettingsPage(QWidget):
         self.config.set("roleplay_cast", self._roleplay_cast)
         self._apply_web_search_settings()
         self.config.set("chat_ui_style", self.chat_ui_style.currentData())
+        theme_mode = str(self.theme_mode_select.currentData() or "system")
+        if theme_mode not in ("light", "dark", "system"):
+            theme_mode = "system"
+        self.config.set("modern_chat_theme_mode", theme_mode)
         self._capture_background_value()
         # 按风格脏标记合并：只回写本窗口编辑过的风格，未触风格保持磁盘最新值
         # （宿主 save 前已 reload），打开期间外部对它们的即存改动不被快照回滚。

@@ -3,7 +3,7 @@
 
 modern_settings_dialog.py 行数预算刚校准到零余量，所以本功能的控件与行全部在
 本模块构建，对话框只做三处接线：import 1 行、岛页挂「网络信息」小节 3 行、保存
-委托 1 行（菜单域那处挂在「菜单入口」小节；该文件预算已按实测校准并带日期注释）。
+委托 1 行（该文件预算已按实测校准并带日期注释）。
 
 归属（SETTINGS-CHANGE-GATES 的"归属唯一"）：
 
@@ -12,9 +12,7 @@ modern_settings_dialog.py 行数预算刚校准到零余量，所以本功能的
   ``island_network_enabled`` 已废弃为写入来源（归一化阶段单向迁移进列表），
   本页只读列表、只写列表。
 - ``network_probe_interval_seconds`` 是网络段的采样间隔，归属同上（唯一天然
-  属主）；
-- ``network_info_menu_enabled`` 只属于「菜单」——它决定右键菜单里那一项显不显示，
-  与岛上的指标段无关；两处不复制对方的状态。
+  属主）。
 
 依赖显隐：四个指标行跟着「岛开关 × 信息槽开关」走，间隔行只跟网络开关走。
 「信息槽内容 / 自定义短文本」两行**不受**网络开关影响——网络段自 P1 Slice D1 起
@@ -262,11 +260,6 @@ def create_network_controls(dialog) -> None:
         dialog.network_probe_interval_spin.valueChanged.connect(
             lambda _value: _sync_interval_hint(dialog))
 
-    if getattr(dialog, "network_info_menu_check", None) is None:
-        dialog.network_info_menu_check = ToggleSwitch(dialog)
-        dialog.network_info_menu_check.setChecked(
-            bool(dialog.config.get("network_info_menu_enabled", True)))
-
     # 这几个键都是**进程级**（不在 PER_SLOT_SETTING_KEYS，采样器/岛/右键菜单一律读
     # 主配置）：子宠页保存由设置进程的配置路由直写主配置
     # （pet/settings_slot_config.py），改了真生效——此前按死开关口径置灰，现摘除。
@@ -499,21 +492,6 @@ def poll_fps_permission_grant(dialog) -> None:
     button.setToolTip("" if result.outcome == "ok" else result.detail)
 
 
-def build_menu_rows(dialog) -> list[SettingRow]:
-    """菜单侧一行：右键菜单「网络信息」入口显隐。"""
-    create_network_controls(dialog)
-    return [
-        SettingRow(
-            "network_info_menu",
-            "「网络信息」菜单入口",
-            "右键菜单里显示「网络信息」：公网 IP、IP 属地（及是否在中国大陆）、"
-            "Google / GitHub 可达性。只在打开弹窗时取一次（约 1 KB），不轮询；"
-            "关掉后菜单里保留该入口并置灰，悬停能看到关闭原因。",
-            dialog.network_info_menu_check,
-        ),
-    ]
-
-
 def create_fps_controls(dialog) -> None:
     """建游戏帧率的目标控件（幂等）：模式下拉 + 程序名输入。
 
@@ -664,13 +642,10 @@ def save_network_settings(dialog) -> None:
 
     灵动岛模块未激活时（期 4c）：岛侧行（指标 5 段 + 第三方组件行、探测间隔、
     帧率两键）未挂出，这些键一律不写回——控件还在（重新激活原样回来），但
-    "没显示的行不该被这次保存改写"。菜单域的 ``network_info_menu`` 行不受岛
-    门控（它挂在「菜单 → 菜单入口」小节），照常写回。
+    "没显示的行不该被这次保存改写"。
     """
     if getattr(dialog, "island_network_check", None) is None:
         return
-    dialog.config.set("network_info_menu_enabled",
-                      bool(dialog.network_info_menu_check.isChecked()))
     if not feature_activation.is_active("dynamic_island"):
         return
     covered = _form_metric_ids(dialog)

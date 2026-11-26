@@ -1178,12 +1178,6 @@ class Config:
             "mem_skip_foreground": True,  # 跳过当前前台进程（不抖用户正在用的窗口）
             "mem_min_size_mb": 50.0,  # 工作集小于该值(MB)的进程不折腾
             "autostart_wanted": False,  # 用户曾开启过开机自启（用于启动自检：被安全软件清理时提醒）
-            "harness_autostart": False,  # 随桌宠启动自动拉起（auto/service/web 目标=只起服务不开浏览器；桌面端目标=打开界面）
-            # 自启目标：auto=只拉起 dsh 服务（不开浏览器、不开界面），与 service 同义；
-            # service 显式写「只起服务」、web/desktop 是显式要界面的选择。
-            # **只作用于「随桌宠启动」**：右键菜单/托盘的启动入口是显式选择，不受它影响；
-            # 「重启/停止服务」始终只作用于 dsh web 服务进程。
-            "harness_launch_target": "auto",
             # 手动指定 pnpm 入口（文件 / 目录 / 包装脚本都行，语义同 DSH_PNPM_BIN）。
             # 默认空 = 走内置的自动发现（PATH/注册表/各版本管理器/多布局）；
             # 面向"环境特殊又不想改环境变量"的用户，属于开发者向高级键，不进设置页。
@@ -1196,6 +1190,7 @@ class Config:
             "modern_chat_background_opacity": 100,
             "modern_chat_background_fill": "cover",
             "modern_chat_card_opacity": 84,
+            "modern_chat_theme_mode": "system",  # 肥鱼版 DeepSeek 明暗：light/dark/system（跟随系统实时切换）
             "chat_bg_crops": {},  # 每个背景的用户自定义取景框 {背景标识: [x,y,w,h] 归一化}
             "character_aliases": {},  # 角色显示名别名 {角色id: 自定义名}，空名=恢复默认
             "character_profiles": {},  # 角色档案：{角色id: {click_talk_bindings: {动画id: [台词]}}}
@@ -1232,8 +1227,6 @@ class Config:
             "island_network_enabled": False,
             # 延迟探测间隔（秒），由 net_monitor.clamp_interval 夹到 [0.5, 60]。
             "network_probe_interval_seconds": 1.0,
-            # 右键菜单「网络信息」入口显隐（弹窗只在打开时取一次数据，不轮询）。
-            "network_info_menu_enabled": True,
             "agent_link": _default_agent_link_data(),
             "file_interpret": _default_file_interpret_data(),
             "chat_ui_style": "modern",  # modern / classic（仅聊天窗口保留双实现）
@@ -1496,8 +1489,6 @@ class Config:
             "self_talk_voice_precache_enabled",
             "balance_refresh_minutes",
             "autostart_wanted",
-            "harness_autostart",
-            "harness_launch_target",
             "stream_capture_mode",
             "allow_cross_screen",
             "pnpm_bin",
@@ -1528,6 +1519,7 @@ class Config:
             "modern_chat_background_opacity",
             "modern_chat_background_fill",
             "modern_chat_card_opacity",
+            "modern_chat_theme_mode",
             "chat_bg_crops",
             "chat_ui_style",
             "chat_follow_pet",
@@ -1582,7 +1574,6 @@ class Config:
             "game_fps_process",
             "island_network_enabled",
             "network_probe_interval_seconds",
-            "network_info_menu_enabled",
             "collision_enabled",
             "collision_restitution",
             "collision_friction",
@@ -1875,8 +1866,6 @@ class Config:
                     stack.append(value)
 
     def _normalize_pet_settings(self):
-        target = str(self.data.get("harness_launch_target") or "auto").strip().lower()
-        self.data["harness_launch_target"] = target if target in ("auto", "service", "web", "desktop") else "auto"
         dialogue_mode = str(self.data.get("dialogue_mode") or "legacy").lower()
         self.data["dialogue_mode"] = dialogue_mode if dialogue_mode in {"legacy", "whale_maid", "custom"} else "legacy"
         raw_phrases = self.data.get("dialogue_phrases")
@@ -1924,7 +1913,7 @@ class Config:
         self.data["character_profiles"] = _clean_character_profiles(self.data.get("character_profiles"))
         self.data["chat_always_on_top"] = bool(self.data.get("chat_always_on_top", False))
         self.data["dynamic_island"] = _clean_dynamic_island_data(self.data.get("dynamic_island"))
-        # 网络信息（issue #172）三键：布尔同规防字符串布尔误开；探测间隔走
+        # 网络信息（issue #172）两键：布尔同规防字符串布尔误开；探测间隔走
         # net_monitor 的区间口径（0.5~60 秒）——真值与消费方共用一处实现，
         # 不在这里另写一份 0.5/60 字面量（两份迟早漂移）。
         from . import net_monitor as net_monitor_mod
@@ -1933,8 +1922,6 @@ class Config:
             self.data.get("island_network_enabled"), False)
         self.data["network_probe_interval_seconds"] = net_monitor_mod.clamp_interval(
             self.data.get("network_probe_interval_seconds"))
-        self.data["network_info_menu_enabled"] = _bool_or_default(
-            self.data.get("network_info_menu_enabled"), True)
         # 灵动岛附加指标（P1 Slice C）：列表归一化 + 旧键 island_network_enabled
         # 的**单向迁移**。迁移只在旧键判真时发生一次（把 network 追加到尾部，列表序
         # 是用户优先级，不插队），随后旧键置回 False——列表成为唯一真值，旧键不再是
@@ -2185,7 +2172,6 @@ class Config:
             "game_fps_process",
             "island_network_enabled",
             "network_probe_interval_seconds",
-            "network_info_menu_enabled",
         }:
             self._normalize_pet_settings()
             # 本次显式赋的键是**整值替换**，不是"用户删了里面的子键"：把它的规范化

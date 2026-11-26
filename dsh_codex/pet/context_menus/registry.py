@@ -16,7 +16,6 @@ from .fun_entry import add_ojingjing_entry
 from .icons import custom_file_menu_icon, vector_menu_icon
 from .shared import (
     MUSIC_ALIGN_DISABLED_REASON,
-    NETWORK_INFO_DISABLED_REASON,
     REPO_URL,
     add_action,
     add_agent_link_menu,
@@ -39,7 +38,6 @@ from .shared import (
     add_quit,
     add_submenu,
     add_network_info,
-    network_info_menu_enabled,
     build_animation_categories,
     codex_app_installed,
     CODEX_APP_MISSING_REASON,
@@ -190,16 +188,6 @@ def _flag_toggle_spec(key: str, on_label: str, off_label: str, icon: str,
     return _build
 
 
-def _network_info_enabled(pet) -> bool:
-    """「网络信息」入口的运行时启用态：设置里开着才可用（默认开）。
-
-    **只影响 enabled，不影响 available**：关掉开关时入口保留布局位置、渲染成
-    "灰掉 + 说明"（CONTEXT.md 的 Runtime Disabled），不把节点从菜单树里过滤掉——
-    过滤只用于"能力不可用"，本例里就是回调缺失（纯桌宠变体）。
-    """
-    return network_info_menu_enabled(pet)
-
-
 _build_voice_chime_toggle = _flag_toggle_spec(
     "voice_chime_enabled", "关闭语音报时", "启用语音报时", "chat",
     "on_toggle_voice_chime",
@@ -317,26 +305,12 @@ class MenuActionRegistry:
             "modern_settings": MenuActionSpec(
                 _build_settings, _callback_available("on_open_modern_settings")
             ),
-            "voice_chime_now": MenuActionSpec(
-                _build_voice_chime_now, _callback_available("on_voice_chime_now")
-            ),
-            "voice_chime_toggle": MenuActionSpec(
-                _build_voice_chime_toggle, _callback_available("on_toggle_voice_chime")
-            ),
-            "festival_now": MenuActionSpec(
-                _build_festival_now, _callback_available("on_festival_now")
-            ),
-            "festival_toggle": MenuActionSpec(
-                _build_festival_toggle, _callback_available("on_toggle_festival")
-            ),
             "divination_draw": MenuActionSpec(
                 _build_divination_draw, _callback_available("on_divination_draw")
             ),
             "network_info": MenuActionSpec(
                 add_network_info,
                 lambda _pet: False,
-                enabled=_network_info_enabled,
-                disabled_reason=NETWORK_INFO_DISABLED_REASON,
             ),
             "quit": MenuActionSpec(add_quit),
         }

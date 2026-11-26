@@ -246,15 +246,8 @@ class SessionListRow(QFrame):
         menu.setObjectName("session-action-menu")
         # popup 后无人持有菜单引用：关闭即销毁，否则每次右键泄漏一个顶层菜单
         menu.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
-        # 浅色小菜单（深色聊天主题下仍为浅色，属已知小瑕疵；无 QSS 覆盖）。
         # color 必须显式给出：深色系统 palette 文字为白色，白底上看不见。
-        menu.setStyleSheet(
-            "QMenu{background:#fff;color:#252a32;border:1px solid #e1e5eb;border-radius:10px;padding:5px;}"
-            "QMenu::item{min-height:25px;padding:3px 24px 3px 9px;border-radius:7px;color:#252a32;}"
-            "QMenu::item:selected{background:#f0f3f8;color:#252a32;}"
-            "QMenu::item:disabled{color:#9aa1ab;}"
-            "QMenu::separator{height:1px;background:#eef0f4;margin:4px 8px;}"
-        )
+        menu.setStyleSheet(chat_themes.menu_qss(_surface_mode_of(self)))
         for key, text, icon in (
             ("rename", "重命名", "rename"),
             ("pin", "置顶 / 取消置顶", "pin"),
@@ -265,6 +258,23 @@ class SessionListRow(QFrame):
                 lambda _checked=False, key=key: self.action_requested.emit(self.session_id, key)
             )
         menu.popup(self.more.mapToGlobal(self.more.rect().bottomRight()))
+
+
+def _surface_mode_of(widget) -> str:
+    """沿父链找 ChatWindow 的生效明暗模式；找不到按浅色。
+
+    ChatWindow 在 ``_style()`` 里写 ``_surface_mode``；会话菜单/删除确认/权限菜单
+    等子控件弹的顶层 QMenu/QDialog 不吃窗口 QSS，用这个取色。QDialog 自身是
+    顶层窗，``window()`` 只返回它自己，所以必须走 parentWidget 链。
+    """
+    current = widget
+    while current is not None:
+        mode = getattr(current, "_surface_mode", None)
+        if mode in ("light", "dark"):
+            return mode
+        parent = getattr(current, "parentWidget", None)
+        current = parent() if callable(parent) else None
+    return "light"
 
 
 class DeleteConversationDialog(QDialog):
@@ -317,18 +327,32 @@ class DeleteConversationDialog(QDialog):
         shadow.setColor(QColor(24, 29, 38, 65))
         self.card.setGraphicsEffect(shadow)
 
-        self.setStyleSheet(
-            "QDialog#delete-conversation-dialog{background:transparent;color:#181b20;}"
-            "QFrame#delete-dialog-card{background:#fff;border:1px solid #e2e5ea;"
-            "border-radius:18px;}"
-            "QLabel#delete-dialog-title{font-size:16px;font-weight:650;}"
-            "QLabel#delete-dialog-detail{font-size:13px;color:#505660;}"
-            "QPushButton{min-width:92px;min-height:38px;padding:0 16px;border-radius:19px;"
-            "border:1px solid #dfe2e7;background:#fff;font-size:13px;}"
-            "QPushButton:hover{background:#f5f6f8;}"
-            "QPushButton#confirm-delete-button{border:none;background:#ef2727;color:#fff;font-weight:600;}"
-            "QPushButton#confirm-delete-button:hover{background:#d91f1f;}"
-        )
+        if _surface_mode_of(self) == "dark":
+            self.setStyleSheet(
+                "QDialog#delete-conversation-dialog{background:transparent;color:#e6e9f2;}"
+                "QFrame#delete-dialog-card{background:#20263a;border:1px solid #3a4152;"
+                "border-radius:18px;}"
+                "QLabel#delete-dialog-title{font-size:16px;font-weight:650;}"
+                "QLabel#delete-dialog-detail{font-size:13px;color:#aeb6c6;}"
+                "QPushButton{min-width:92px;min-height:38px;padding:0 16px;border-radius:19px;"
+                "border:1px solid #3d4658;background:#1e2432;color:#dfe3ee;font-size:13px;}"
+                "QPushButton:hover{background:#262d3d;}"
+                "QPushButton#confirm-delete-button{border:none;background:#ef2727;color:#fff;font-weight:600;}"
+                "QPushButton#confirm-delete-button:hover{background:#d91f1f;}"
+            )
+        else:
+            self.setStyleSheet(
+                "QDialog#delete-conversation-dialog{background:transparent;color:#181b20;}"
+                "QFrame#delete-dialog-card{background:#fff;border:1px solid #e2e5ea;"
+                "border-radius:18px;}"
+                "QLabel#delete-dialog-title{font-size:16px;font-weight:650;}"
+                "QLabel#delete-dialog-detail{font-size:13px;color:#505660;}"
+                "QPushButton{min-width:92px;min-height:38px;padding:0 16px;border-radius:19px;"
+                "border:1px solid #dfe2e7;background:#fff;font-size:13px;}"
+                "QPushButton:hover{background:#f5f6f8;}"
+                "QPushButton#confirm-delete-button{border:none;background:#ef2727;color:#fff;font-weight:600;}"
+                "QPushButton#confirm-delete-button:hover{background:#d91f1f;}"
+            )
 
 
 class ChatTitleBar(QFrame):
@@ -689,6 +713,79 @@ class MessageAttachmentChip(QFrame):
         super().mouseReleaseEvent(event)
 
 
+class MessageImageThumb(QFrame):
+    """消息气泡里的图片缩略图：直接显示图片本体（不再只是文件名胶囊），点击查看大图。
+
+    尺寸上限 220×160，等比缩小、小图不放大；加载失败（文件被删/格式不支持）
+    时 ``is_valid`` 为 False，调用方回退到文件名胶囊。
+    """
+
+    THUMB_MAX_W = 220
+    THUMB_MAX_H = 160
+
+    def __init__(self, path: Path, parent=None):
+        super().__init__(parent)
+        self.attachment_path = path
+        self._pixmap: QPixmap | None = None
+        try:
+            if path.is_file():
+                reader = QImageReader(str(path))
+                reader.setAutoTransform(True)
+                image = reader.read()
+                if not image.isNull():
+                    self._pixmap = QPixmap.fromImage(image)
+        except (OSError, ValueError):
+            self._pixmap = None
+        self.is_valid = self._pixmap is not None and not self._pixmap.isNull()
+        if not self.is_valid:
+            return
+        self.setObjectName("message-image-thumb")
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setToolTip(str(path))
+        scale = min(
+            1.0,
+            self.THUMB_MAX_W / max(1, self._pixmap.width()),
+            self.THUMB_MAX_H / max(1, self._pixmap.height()),
+        )
+        thumb_w = max(1, round(self._pixmap.width() * scale))
+        thumb_h = max(1, round(self._pixmap.height() * scale))
+        thumb = self._pixmap.scaled(
+            thumb_w, thumb_h,
+            Qt.AspectRatioMode.KeepAspectRatio,
+            Qt.TransformationMode.SmoothTransformation,
+        )
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(1, 1, 1, 1)
+        layout.setSpacing(0)
+        label = QLabel(self)
+        label.setObjectName("message-image-thumb-canvas")
+        label.setPixmap(thumb)
+        label.setFixedSize(thumb_w, thumb_h)
+        label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        layout.addWidget(label)
+        self.setFixedSize(thumb_w + 2, thumb_h + 2)
+
+    def open_preview(self) -> None:
+        if not self.is_valid:
+            return
+        dlg = _ImagePreviewDialog(self.attachment_path, self.window())
+        dlg.show()
+        dlg.raise_()
+        dlg.activateWindow()
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        if (
+            event is not None
+            and event.button() == Qt.MouseButton.LeftButton
+            and self.rect().contains(event.position().toPoint())
+        ):
+            self.open_preview()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+
 class MessageBubble(QFrame):
     retry_requested = Signal()
     pin_requested = Signal()  # 「钉为记忆」：把气泡原文写进对话全局记忆（pet/chat/memory）
@@ -713,7 +810,7 @@ class MessageBubble(QFrame):
         self._attachments: list[dict[str, str]] = [
             dict(item) for item in (attachments or []) if isinstance(item, dict) and item.get("name")
         ]
-        self._attachment_chips: list[MessageAttachmentChip] = []
+        self._attachment_chips: list[MessageAttachmentChip | MessageImageThumb] = []
         self.state = "normal"
         self._hovered = False
         self._copied_active = False
@@ -764,7 +861,8 @@ class MessageBubble(QFrame):
         self.thinking_toggle = QToolButton(self.surface)
         self.thinking_toggle.setObjectName("thinking-toggle")
         self.thinking_toggle.setCheckable(True)
-        self.thinking_toggle.setChecked(True)
+        # 默认收起：思考过程（含流式期间）只显示一行摘要，用户点击才展开正文。
+        self.thinking_toggle.setChecked(False)
         self.thinking_toggle.setCursor(Qt.CursorShape.PointingHandCursor)
         self.thinking_toggle.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
         self.thinking_toggle.setStyleSheet(
@@ -831,12 +929,7 @@ class MessageBubble(QFrame):
         if role == "user" and self._attachments:
             if inline_single:
                 item = self._attachments[0]
-                chip = MessageAttachmentChip(
-                    item.get("name", ""),
-                    item.get("path", ""),
-                    item.get("kind", "file"),
-                    self.surface,
-                )
+                chip = self._make_attachment_widget(item, self.surface)
                 self._attachment_chips.append(chip)
                 inline_row = QHBoxLayout()
                 inline_row.setContentsMargins(0, 0, 0, 0)
@@ -853,12 +946,7 @@ class MessageBubble(QFrame):
                         row_layout.setContentsMargins(0, 0, 0, 0)
                         row_layout.setSpacing(6)
                         att_box_layout.addLayout(row_layout)
-                    chip = MessageAttachmentChip(
-                        item.get("name", ""),
-                        item.get("path", ""),
-                        item.get("kind", "file"),
-                        self.attachments_box,
-                    )
+                    chip = self._make_attachment_widget(item, self.attachments_box)
                     self._attachment_chips.append(chip)
                     assert row_layout is not None
                     row_layout.addWidget(chip, 0, Qt.AlignmentFlag.AlignLeft)
@@ -974,6 +1062,25 @@ class MessageBubble(QFrame):
     def content(self) -> str:
         """原始文本（Markdown 源码）；复制按钮与外部读取都用它，而不是渲染后的 HTML。"""
         return self._raw_text
+
+    def _make_attachment_widget(self, item: dict[str, str], parent) -> QWidget:
+        """按附件类型选控件：图片附件直接显示缩略图，其余回退文件名胶囊。
+
+        缩略图先无 parent 构建（加载失败时不留半成品挂在气泡上），加载成功才
+        挂进气泡；失败同样回退胶囊，气泡不出现破图。
+        """
+        raw_path = str(item.get("path") or "").strip()
+        if raw_path:
+            thumb = MessageImageThumb(Path(raw_path))
+            if thumb.is_valid:
+                thumb.setParent(parent)
+                return thumb
+        return MessageAttachmentChip(
+            item.get("name", ""),
+            item.get("path", ""),
+            item.get("kind", "file"),
+            parent,
+        )
 
     def set_content(self, text: str, *, markdown: bool | None = None) -> None:
         self._raw_text = str(text)
@@ -1693,14 +1800,12 @@ class ChatComposer(QFrame):
         menu.setObjectName("dsh-permission-menu")
         menu.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
         menu.setMinimumWidth(176)
-        menu.setStyleSheet(
-            "QMenu{background:#ffffff;color:#252a32;border:1px solid #e3e7ee;border-radius:12px;padding:6px;}"
-            "QMenu::item{min-height:30px;padding:4px 14px 4px 10px;border-radius:8px;color:#252a32;font-size:13px;}"
-            "QMenu::item:selected{background:#f2f4f8;color:#111827;}"
-        )
+        surface_mode = _surface_mode_of(self)
+        menu.setStyleSheet(chat_themes.menu_qss(surface_mode))
         for mode, label, tip in _DSH_PERMISSION_ITEMS:
             text = f"{label}\t✓" if mode == self._dsh_permission_mode else label
-            action = menu.addAction(_dsh_permission_icon(mode, 16, "#252a32"), text)
+            icon_color = "#e6e9f2" if surface_mode == "dark" else "#252a32"
+            action = menu.addAction(_dsh_permission_icon(mode, 16, icon_color), text)
             action.setToolTip(tip)
             action.triggered.connect(lambda _checked=False, m=mode: self._select_permission(m))
         cur_label, _ = _DSH_PERMISSION_META[self._dsh_permission_mode]
@@ -1937,6 +2042,7 @@ class ChatWindow(QDialog):
         self._selected_session_ids: set[str] = set()
         self.accent_color = _DEFAULT_ACCENT
         self._base_accent = _DEFAULT_ACCENT
+        self._surface_mode = "light"  # _style() 按配置/系统刷新；默认先按浅色取色
         self._bg_pixmap = None
         self._bg_theme = None
         self._bg_value = ""
@@ -1957,6 +2063,12 @@ class ChatWindow(QDialog):
         self._refresh_sessions()
         self._load()
         self._style()
+        # 跟随系统模式：Windows 深浅色切换（注册表 AppsUseLightTheme）时实时重刷
+        try:
+            QGuiApplication.styleHints().colorSchemeChanged.connect(
+                self._on_system_scheme_changed)
+        except (AttributeError, RuntimeError):
+            pass  # 旧 Qt 无此信号；跟随系统退化为启动时一次性判定
         self.set_follow_pet(self.follow_pet, persist=False)
 
     def set_pet_window(self, pet_window=None) -> None:
@@ -2423,7 +2535,13 @@ class ChatWindow(QDialog):
 
     def _style(self) -> None:
         try:
-            stylesheet = (Path(__file__).with_name("modern_styles.qss")).read_text(encoding="utf-8")
+            # 明暗模式：配置 light/dark/system，system 实时跟随系统深浅色
+            # （styleHints.colorSchemeChanged → _on_system_scheme_changed 重跑本方法）。
+            self._surface_mode = chat_themes.resolve_chat_surface_mode(
+                self.config.get("modern_chat_theme_mode", "system"))
+            qss_name = ("modern_styles_dark.qss" if self._surface_mode == "dark"
+                        else "modern_styles.qss")
+            stylesheet = (Path(__file__).with_name(qss_name)).read_text(encoding="utf-8")
             self._bg_pixmap = self._resolve_bg_pixmap()
             self._bg_scaled = None
             self._set_background_surface_transparency(self._bg_pixmap is not None)
@@ -2433,6 +2551,7 @@ class ChatWindow(QDialog):
                 stylesheet += chat_themes.build_modern_custom_overlay_qss(
                     self.accent_color,
                     self.config.get("modern_chat_card_opacity", 84),
+                    mode=self._surface_mode,
                 )
             else:
                 self.accent_color = self._base_accent
@@ -2443,6 +2562,11 @@ class ChatWindow(QDialog):
         for bubble in self._bubbles:
             self._apply_avatar_style(bubble.avatar, self.accent_color if bubble.role == "assistant" else "#2b75d6")
         self.update()
+
+    def _on_system_scheme_changed(self, *_args) -> None:
+        """系统深浅色切换：仅「跟随系统」时重刷样式，固定浅/深的配置不受打扰。"""
+        if str(self.config.get("modern_chat_theme_mode", "system") or "system").strip().lower() == "system":
+            self._style()
 
     def _set_background_surface_transparency(self, enabled: bool) -> None:
         """Prevent palette auto-fill from painting over a configured wallpaper."""
@@ -2481,7 +2605,8 @@ class ChatWindow(QDialog):
         clip = QPainterPath()
         clip.addRoundedRect(QRectF(target), 20.0, 20.0)
         painter.setClipPath(clip)
-        painter.fillPath(clip, QColor("#ffffff"))
+        # 壁纸未铺满（contain）或透明区域露出的底色随明暗模式走，避免深色下泛白边
+        painter.fillPath(clip, QColor("#171c29" if self._surface_mode == "dark" else "#ffffff"))
         if self._bg_scaled is None or self._bg_scaled_size != target.size():
             self._bg_scaled = chat_themes.scale_background_pixmap(
                 self._bg_pixmap, target.width(), target.height(), self._bg_fill,

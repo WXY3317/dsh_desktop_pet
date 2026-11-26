@@ -89,10 +89,6 @@ STREAM_CAPTURE_RESTART_HINT = (
 #: 子宠设置页对这些键的补充说明（窗口级键：一窗多宠里作用于整窗）。
 ALL_PETS_SCOPE_NOTE = "（对所有桌宠生效）"
 
-#: 全局键行里逐字写着的那句范围声明（原本拼在说明末尾）。拆成独立标注时**逐字保留**：
-#: 措辞与规范 §五同源，改字就是改语义。
-ALL_PETS_SCOPE_SENTENCE = "此设置影响所有桌宠。"
-
 #: 「允许桌宠跨屏」基础文案。全局键、重启级（进程快照）——本行随时可改，但下一次
 #: 启动才按新值建窗；关闭态下**屏归属与归属那块屏上的位置**都原样保留（临时承载在
 #: 启动那块屏上的几何一个键都不写），所以关掉再开回来，各宠仍回到各自那块屏的
@@ -115,15 +111,12 @@ CROSS_SCREEN_HINT = (
 #: 因此文案仍然只有说明表一份来源，这里一个字的文案都不新写。
 #:
 #: - ``stream_capture`` 只 Windows 有行（非 Windows 找不到就跳过）；
-#: - harness 两行在任何身份下都影响全局（dsh 服务与登录项都只有一份）；
 #: - 全部行的说明末尾都逐字带着这句原文（``STREAM_CAPTURE_RESTART_HINT`` /
-#:   ``HARNESS_TARGET_HINT_*`` / 主文件里「开机自启」那一行），所以削得掉、不用另抄。
+#:   主文件里「开机自启」那一行），所以削得掉、不用另抄。
 GLOBAL_SCOPE_ROWS: tuple[tuple[str, str], ...] = (
     ("autostart", GLOBAL_SCOPE_NOTE),
     ("stream_capture", GLOBAL_SCOPE_NOTE),
     ("cross_screen", GLOBAL_SCOPE_NOTE),
-    ("harness_autostart", ALL_PETS_SCOPE_SENTENCE),
-    ("harness_launch_target", ALL_PETS_SCOPE_SENTENCE),
 )
 
 #: 「省电模式」（idle_low_fps_enabled）文案，按拓扑分流：
@@ -137,25 +130,6 @@ IDLE_LOW_FPS_OVERLAY_HINT = (
 IDLE_LOW_FPS_LEGACY_HINT = (
     "一段时间不操作桌宠时，动画按半帧率呈现（24fps 素材 → 12fps 效果）"
     "并停止后台动画预热，任何交互立即恢复全帧率。"
-)
-
-#: 「自启目标」（harness_launch_target）说明文案，按桌面端能力分流（能力口径是
-#: ``harness_launcher.DESKTOP_SUPPORTED``，设置页不另写一份平台判定）。
-#:
-#: 两句共用首句与末句，差别只在桌面端能不能自动拉起：支持时如实说可选
-#: web / 桌面端；不支持时该项在设置页保留但置灰（"暂不可用 ≠ 永久不支持"），
-#: 文案必须给出原因——不能留着「选桌面端界面」这种本平台做不到的话，也不能
-#: 反过来说成「只有服务可选」（dsh web 界面在本平台仍可选，见下方分流函数）。
-HARNESS_TARGET_HINT_DESKTOP = (
-    "「自动」和「仅 dsh 服务」都会只拉起 dsh 后台服务（不打开界面）；"
-    "也可以显式选择打开 web 界面或桌面端。右键菜单的手动启动不受此设置影响。"
-    "此设置影响所有桌宠。"
-)
-HARNESS_TARGET_HINT_UNSUPPORTED = (
-    "「自动」和「仅 dsh 服务」都会只拉起 dsh 后台服务（不打开界面）；"
-    "本平台暂不支持自动拉起桌面端（本版本仅 Windows），「桌面端界面」置灰，"
-    "想在自启时进界面只能显式选「dsh web 界面」。"
-    "右键菜单的手动启动不受此设置影响。此设置影响所有桌宠。"
 )
 
 #: overlay 单合成窗下物理上只能整窗生效的窗口级键（一窗多宠）：一套窗旗标
@@ -205,21 +179,6 @@ def idle_low_fps_hint() -> str:
     if _is_overlay_topology():
         return IDLE_LOW_FPS_OVERLAY_HINT
     return IDLE_LOW_FPS_LEGACY_HINT
-
-
-def harness_target_hint(desktop_available: bool) -> str:
-    """「自启目标」说明文案（按桌面端能力分流）。
-
-    ``desktop_available`` 由调用方从 ``harness_launcher.DESKTOP_SUPPORTED`` 读入
-    （该常量是桌面端能力的唯一平台口径，设置页不另写一份判定）：本函数只做文案
-    选择，不自己探平台，两个分支都能脱离真实平台直接测。
-
-    文案落在本模块（与 ``stream_capture_hint`` 同一先例）而不是
-    ``modern_settings_dialog``：后者的行数预算只随实测校准，能不加行就不加。
-    """
-    if desktop_available:
-        return HARNESS_TARGET_HINT_DESKTOP
-    return HARNESS_TARGET_HINT_UNSUPPORTED
 
 
 def _apply_window_scope_rows(host) -> None:

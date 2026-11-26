@@ -125,7 +125,7 @@ FEATURES: dict[str, FeatureSpec] = {
         category=CATEGORY_LIFE,
         search_aliases=("抽签", "每日一签", "求签", "运势", "divination", "fortune"),
         requires=(),
-        optional_deps=("voice",),
+        optional_deps=(),
         menu_action_ids=("divination_draw",),
         config_keys=(
             "divination_enabled",
@@ -138,91 +138,6 @@ FEATURES: dict[str, FeatureSpec] = {
         needs_external_process=False,
         batch=BATCH_FIRST,
         entry_names=("「抽支签」",),
-    ),
-    # 节日 festival —— ENTRY-INVENTORY §节日
-    #   菜单：registry.py:383-388（festival_now / festival_toggle，默认布局 visible:false）
-    #   配置：config.py:1292-1308（13 键，全全局键）
-    #   ⚠️ festival_reminder_animation 与 festival_birthday 是既有「死开关」
-    #   （清单附录 1：除设置页与默认值外零读点）——仍如实登记，停用时要连行一起藏。
-    "festival": FeatureSpec(
-        id="festival",
-        name="节日提醒",
-        desc="节日与节气提醒，支持自定义文案和生日提醒。",
-        category=CATEGORY_LIFE,
-        search_aliases=("节日", "节气", "生日", "农历", "festival", "holiday"),
-        requires=(),
-        optional_deps=("voice",),
-        menu_action_ids=("festival_now", "festival_toggle"),
-        config_keys=(
-            "festival_reminder_enabled",
-            "festival_reminder_cn",
-            "festival_reminder_solar_terms",
-            "festival_reminder_west",
-            "festival_reminder_mode",
-            "festival_reminder_count",
-            "festival_reminder_times",
-            "festival_reminder_show_quote",
-            "festival_reminder_speak",
-            "festival_reminder_animation",
-            "festival_birthday",
-            "festival_custom_quotes_cn",
-            "festival_custom_quotes_west",
-        ),
-        needs_network=False,
-        needs_paid=False,
-        needs_external_process=False,
-        batch=BATCH_FIRST,
-        entry_names=("「节日提醒」设置组与提醒气泡",),
-    ),
-    # ============================================================ 第二批：声音
-    # 语音 voice —— ENTRY-INVENTORY §语音报时 + §点击朗读 + §TTS 注册表
-    #   菜单：registry.py:377-382（voice_chime_now / voice_chime_toggle）
-    #   配置：config.py:1263-1289（20 个 voice_chime_*，含各 TTS 后端字段键）
-    #         + config.py:1155-1157/1116（点击朗读四键）
-    #   点击朗读的「使能半边」click_show_self_talk 本体属互动域的核心行为，
-    #   朗读部分归本模块（SPEC §5.2 点名的那类拆行）；预缓存名单第二来源是
-    #   character_profiles.<角色>.click_talk_bindings（每宠嵌套，不登记为配置键）。
-    #   needs_paid：默认引擎 edge 免费，MiMo/豆包要用户自备凭据——按主路径记 False。
-    "voice": FeatureSpec(
-        id="voice",
-        name="语音",
-        desc="语音报时与台词朗读，可切换多种语音引擎。",
-        category=CATEGORY_VOICE,
-        search_aliases=("语音", "报时", "朗读", "朗读台词", "音色", "TTS", "voice", "speech"),
-        requires=(),
-        optional_deps=(),
-        menu_action_ids=("voice_chime_now", "voice_chime_toggle"),
-        config_keys=(
-            "voice_chime_enabled",
-            "voice_chime_schedule",
-            "voice_chime_custom_times",
-            "voice_chime_volume",
-            "voice_chime_show_bubble",
-            "voice_chime_show_quote",
-            "voice_chime_custom_quotes_zh",
-            "voice_chime_custom_quotes_en",
-            "voice_chime_tts_backend",
-            "voice_chime_tts_fallback",
-            "voice_chime_voice",
-            "voice_chime_rate",
-            "voice_chime_pitch",
-            "voice_chime_mimo_model",
-            "voice_chime_mimo_voice",
-            "voice_chime_mimo_style",
-            "voice_chime_sapi_voice",
-            "voice_chime_sapi_rate",
-            "voice_chime_doubao_speaker",
-            "voice_chime_doubao_pitch",
-            "self_talk_speak_enabled",
-            "click_show_self_talk",
-            "self_talk_voice_precache_enabled",
-            "self_talk_texts",
-        ),
-        needs_network=True,  # edge / MiMo / 豆包三个后端都在合成线程里联网
-        needs_paid=False,
-        needs_external_process=True,  # 豆包本地变调拉 ffmpeg（pet/tts/doubao.py:199-216）
-        batch=BATCH_SECOND,
-        entry_names=("「语音报时」「点击台词朗读」「助手回复朗读」",),
     ),
     # 音乐 music —— ENTRY-INVENTORY §音乐
     #   菜单：registry.py:327-343（9 个注册动作）。`music`「音乐」子菜单容器只是
@@ -289,6 +204,7 @@ FEATURES: dict[str, FeatureSpec] = {
             "modern_chat_background_opacity",
             "modern_chat_background_fill",
             "modern_chat_card_opacity",
+            "modern_chat_theme_mode",
             "chat_bg_crops",
             "chat_ui_style",
             "chat_follow_pet",
@@ -396,7 +312,6 @@ FEATURES: dict[str, FeatureSpec] = {
             "dynamic_island",
             "island_metrics",
             "network_probe_interval_seconds",
-            "network_info_menu_enabled",
             "game_fps_target_mode",
             "game_fps_process",
             "balance_refresh_minutes",
@@ -455,7 +370,6 @@ FEATURES: dict[str, FeatureSpec] = {
     #         （registry.py:358）——chat 一停连带 harness 消失，这是现存耦合，
     #         模块化时要显式解绑（SPEC §6 期 4 的验收项）。
     #   配置：config.py:1192-1193（mem_*，无设置行，只存在于 config.json）
-    #         + config.py:1195/1200（harness_autostart / harness_launch_target）
     #         + config.py:1204（pnpm_bin，与 agent_link 共用）
     "system_tools": FeatureSpec(
         id="system_tools",
@@ -469,8 +383,6 @@ FEATURES: dict[str, FeatureSpec] = {
         config_keys=(
             "mem_skip_foreground",
             "mem_min_size_mb",
-            "harness_autostart",
-            "harness_launch_target",
         ),  # pnpm_bin 唯一归 agent_link（归属守卫：一键一主）
         needs_network=False,
         needs_paid=False,
@@ -490,8 +402,6 @@ FEATURES: dict[str, FeatureSpec] = {
 #: 负证据）。所以这张表只增不改：新模块进来时**不动它**。
 MIGRATION_BASELINE: tuple[str, ...] = (
     "divination",
-    "festival",
-    "voice",
     "music",
     "chat",
     "file_interpret",

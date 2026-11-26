@@ -1,15 +1,19 @@
-"""Use the bundled mihomo engine from the desktop pet UI.
+"""Use the bundled mihomo engine from the desktop pet UI (Clash Verge Rev style).
 
 The engine lives in ``clash_engine/`` inside this project and owns its own
-core/data/settings.  No separate ClashOne tree, window, tray icon or pet
-artwork is required.
+core/data/settings.  Connections use Windows WinINET System Proxy by default
+(no administrator privileges required), preserve the subscription's native
+proxy-groups and rules, and support optional TUN mode.
 """
 from __future__ import annotations
 
+import json
+import re
 import sys
+import time
 import urllib.request
-from email.message import Message
 from concurrent.futures import ThreadPoolExecutor
+from email.message import Message
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
@@ -20,14 +24,11 @@ from PySide6.QtWidgets import (
     QLineEdit, QListWidget, QMessageBox, QPushButton, QVBoxLayout, QWidget,
 )
 
+from . import http_util
+
 
 def _modules():
-    """加载项目内置的代理引擎（原 ClashOne 的运行时部分）。
-
-    四个模块之间用顶层模块名互相 import（``from countries import ...``），
-    所以仍要把 ``clash_engine/src`` 加进 ``sys.path``；路径相对本文件解析，
-    不再依赖仓库根下那个独立的 ClashOne 目录。
-    """
+    """加载项目内置的代理引擎（Clash Verge Rev 连接方式）。"""
     source = Path(__file__).resolve().parents[1] / "clash_engine" / "src"
     if not source.is_dir():
         raise RuntimeError(f"找不到内置代理引擎：{source}")
@@ -105,6 +106,46 @@ def _source_key(source):
     return ("file", path) if path else None
 
 
+def _allowances_path(core):
+    return Path(core.SETTINGS_PATH).with_name("allowances.json")
+
+
+def _load_allowances(core):
+    """上次刷到的订阅余量：{订阅URL: {"remaining": "24.19 GB", "updated": 时间戳}}。"""
+    try:
+        data = json.loads(_allowances_path(core).read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _persist_allowances(core, entries):
+    """把成功读到的余量并进 allowances.json（原子写；失败静默——余量只是展示）。"""
+    path = _allowances_path(core)
+    try:
+        store = _load_allowances(core)
+        now = int(time.time())
+        for url, remaining in entries.items():
+            store[url] = {"remaining": str(remaining), "updated": now}
+        tmp = path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(store, ensure_ascii=False, indent=2),
+                       encoding="utf-8")
+        tmp.replace(path)
+    except Exception:
+        pass
+
+
+def _good_allowances(pairs, core):
+    """[(source, text)] -> {url: text}，只保留成功读到余量的条目。"""
+    good = {}
+    for source, text in pairs:
+        if text and text not in ("更新失败", "未提供"):
+            url = core.subscription_url(source)
+            if url:
+                good[url] = text
+    return good
+
+
 def _with_source_enabled(settings, index):
     """把第 index 条订阅设为唯一启用项，返回新的 settings；无需改动时返回 None。
 
@@ -124,13 +165,7 @@ def _with_source_enabled(settings, index):
 
 
 class _ProxyStatus(QObject):
-    """岛卡片 / 右键菜单读的代理状态快照：连接态 + 忙标志 + 当前线路（地区 / 节点 / 延迟）。
-
-    故意不提供"节点变了"的信号：卡片展开时本来就有每秒 tick 走
-    ``_sync_card_labels``，收起时那张卡没人看；为 10 秒一次的轮询再加一条信号，
-    只会白刷一次看不见的界面。连接态与忙标志翻转才值得发信号——前者点灯改文案，
-    后者让岛卡上的代理开关在异步连接期间置灰，避免连点。
-    """
+    """岛卡片 / 右键菜单读的代理状态快照：连接态 + 忙标志 + 当前线路（地区 / 节点 / 延迟）。"""
 
     changed = Signal(bool)
     busy_changed = Signal(bool)
@@ -168,15 +203,17 @@ proxy_status = _ProxyStatus()
 class ClashService(QObject):
     changed = Signal()
     completed = Signal(str, object, object)
-    monitored = Signal(object)
+    polled = Signal(object, object)
     allowance_ready = Signal(object)
 
     def __init__(self):
         super().__init__()
         self.core, self.countries = _modules()
+        from usage import SessionUsage
         self.settings = self.core.load_settings()
         self._settings_mtime = self._settings_timestamp()
-        self.engine = self.core.Core()
+        self.engine = self.core.ClashCore()
+        self._usage = SessionUsage()
         self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="pet-clash")
         self.checks = ThreadPoolExecutor(max_workers=1, thread_name_prefix="pet-clash-quota")
         self.connected = False
@@ -187,34 +224,34 @@ class ClashService(QObject):
         self.node = ""
         self.region = ""
         self.delay = None
+        self.proxy_mode = self.settings.get("proxy_mode", "rule")
+        self.primary_group = ""
+        self.current_selection = ""
+        self.cached_nodes: list[dict] = []
         self.session_bytes = 0
         self.error = ""
+        self._silent_connect = False
         self.changed.connect(self._publish_proxy_status)
         self.completed.connect(self._finished)
         self.polled.connect(self._apply_poll)
-        self.monitored.connect(self._apply_monitor)
         self.poll_timer = QTimer(self)
         self.poll_timer.setInterval(10000)
         self.poll_timer.timeout.connect(self.poll)
         self.poll_timer.start()
-        self.monitor_timer = QTimer(self)
-        self.monitor_timer.setInterval(45000)
-        self.monitor_timer.timeout.connect(self.monitor)
-        self.monitor_timer.start()
         self.settings_timer = QTimer(self)
         self.settings_timer.setInterval(2000)
         self.settings_timer.timeout.connect(self._sync_external_settings)
         self.settings_timer.start()
+        self.allowance_timer = QTimer(self)
+        self.allowance_timer.setInterval(3 * 60 * 60 * 1000)
+        self.allowance_timer.timeout.connect(self._refresh_allowances)
+        self.allowance_timer.start()
+        QTimer.singleShot(2000, self._refresh_allowances)
         app = QApplication.instance()
         if app is not None:
             app.aboutToQuit.connect(self.shutdown)
 
     def _publish_proxy_status(self):
-        """把当前线路与连接态同步进全局快照（岛卡片 / 右键菜单读它）。
-
-        先写线路再写连接态：``set_connected`` 是唯一会点灯的那个，翻成"已连接"
-        的那一刻卡片拿到的必须是同一批新线路，不能先看到上一条。
-        """
         proxy_status.set_busy(self.busy)
         proxy_status.set_node(self.region, self.node, self.delay)
         proxy_status.set_connected(self.connected)
@@ -225,6 +262,41 @@ class ClashService(QObject):
         except OSError:
             return None
 
+    def _snapshot_runtime(self):
+        """Read current active node, group node list, mode, and traffic from mihomo."""
+        proxies = self.engine.get_proxies()
+        mode = self.engine.get_mode()
+        group = self.engine.primary_group(proxies, mode=mode)
+        region, node, delay = self.engine.resolve_active_node(proxies, group=group)
+        if delay is None and node and node not in self.core.BUILTINS:
+            delay = self.engine.test_node_delay(node)
+        _, current_sel, nodes = self.engine.list_nodes(group=group)
+        up, down = self.engine.get_connections_traffic()
+        total = self._usage.sample(up, down, self.engine.generation)
+        return {
+            "region": region,
+            "node": node,
+            "delay": delay,
+            "mode": mode,
+            "group": group,
+            "selection": current_sel,
+            "nodes": nodes,
+            "session_bytes": total,
+        }
+
+    def _apply_snapshot(self, snap: dict):
+        if not isinstance(snap, dict):
+            return
+        self.region = snap.get("region", "")
+        self.node = snap.get("node", "")
+        self.delay = snap.get("delay")
+        self.proxy_mode = snap.get("mode", self.proxy_mode)
+        self.primary_group = snap.get("group", "")
+        self.current_selection = snap.get("selection", "")
+        self.cached_nodes = list(snap.get("nodes") or [])
+        if "session_bytes" in snap:
+            self.session_bytes = snap["session_bytes"]
+
     def _sync_external_settings(self):
         timestamp = self._settings_timestamp()
         if timestamp == self._settings_mtime or self.busy or self.closing:
@@ -234,18 +306,18 @@ class ClashService(QObject):
         if updated == self.settings:
             return
         self.settings = updated
+        self.proxy_mode = updated.get("proxy_mode", "rule")
         self.changed.emit()
-        if self.engine.alive():
+        if self.engine.is_running():
             was_connected = self.connected
 
             def reload():
-                self.engine.stop()
                 if was_connected and _active_sources(self.core, self.settings):
-                    picked = self._prepare()
-                    self.engine.set_tun(True)
-                    if not self.engine.tun_on():
-                        raise RuntimeError("虚拟网卡未开启")
-                    return picked
+                    self.engine.start(self.settings)
+                    self.engine.connect(self.settings)
+                    self._select_preferred_country_node()
+                    return self._snapshot_runtime()
+                self.engine.stop()
                 return None
 
             self._submit("reload", reload)
@@ -254,9 +326,17 @@ class ClashService(QObject):
         if self.busy or self.closing:
             return
         self.busy = True
-        self.status = {"connect": "连接中", "disconnect": "断开中",
-                       "switch": "切换中", "reload": "应用设置中",
-                       "source": "切换订阅中"}[kind]
+        self.status = {
+            "connect": "连接中",
+            "disconnect": "断开中",
+            "switch": "切换中",
+            "mode": "切换模式中",
+            "reload": "应用设置中",
+            "source": "切换订阅中",
+            "refresh": "刷新订阅中",
+            "delay": "测速中",
+            "tun": "切换 TUN 中",
+        }.get(kind, "处理中")
         self.error = ""
         self.changed.emit()
         future = self.pool.submit(operation)
@@ -270,62 +350,126 @@ class ClashService(QObject):
 
         future.add_done_callback(done)
 
-    def _prepare(self, country=None):
-        sources = _active_sources(self.core, self.settings)
-        if not sources:
-            raise RuntimeError("请先添加并启用订阅")
-        if not self.engine.alive():
-            self.engine.write_config(
-                sources, bool(self.settings.get("direct_cn")),
-                country_priority=self.settings.get("country_priority"))
-            self.engine.start()
-            self.engine.wait_ready(20)
-        picked = self.engine.pick_best(budget=3, priority=[country] if country else None)
-        if not picked[1] or not self.engine.select_node(picked[1]):
-            raise RuntimeError("没有可用节点，请检查订阅和国家优先级")
-        return picked
+    def auto_connect(self):
+        """Connect automatically on pet startup if an active subscription exists."""
+        if self.connected or self.busy or self.closing:
+            return False
+        if not _active_sources(self.core, self.settings):
+            return False
+        self._silent_connect = True
+        self.toggle()
+        return True
 
     def toggle(self, country=None):
+        """Connect or disconnect via Clash Verge Rev Windows System Proxy (no admin required)."""
         if self.busy or self.closing:
             return
         if self.connected:
             def disconnect():
-                self.engine.set_tun(False)
+                self.engine.disconnect()
+                return None
             self._submit("disconnect", disconnect)
             return
         if not _active_sources(self.core, self.settings):
+            self._silent_connect = False
             QMessageBox.information(None, "请先启用订阅", "请在桌宠设置 → 代理中勾选要使用的订阅并保存。")
-            return
-        if not self.core.is_admin():
-            QMessageBox.warning(None, "代理需要管理员权限", "请以管理员身份启动桌宠后再连接。")
             return
 
         def connect():
             try:
-                if self.engine.alive() and self.node and country is None:
-                    picked = (self.region, self.node, self.delay)
+                self.engine.connect(self.settings)
+                if country:
+                    self._select_country_node(country)
                 else:
-                    picked = self._prepare(country)
-                try:
-                    self.engine.set_tun(True)
-                    if not self.engine.tun_on():
-                        raise RuntimeError("虚拟网卡未开启")
-                except Exception:
-                    self.engine.stop()
-                    self.engine.write_config(
-                        _active_sources(self.core, self.settings),
-                        bool(self.settings.get("direct_cn")), tun_on=True,
-                        country_priority=self.settings.get("country_priority"))
-                    self.engine.start()
-                    self.engine.wait_ready(20)
-                    picked = self.engine.pick_best(budget=4, priority=[country] if country else None)
-                    if not picked[1] or not self.engine.select_node(picked[1]) or not self.engine.tun_on():
-                        raise RuntimeError("连接失败，请检查权限和订阅")
-                return picked
+                    self._select_preferred_country_node()
+                snap = self._snapshot_runtime()
+                return snap
             except Exception:
-                self.engine.stop()
+                try:
+                    self.engine.disconnect()
+                except Exception:
+                    pass
                 raise
+
         self._submit("connect", connect)
+
+    def _select_preferred_country_node(self):
+        """Pick the fastest reachable node following the configured country priority."""
+        codes = self.countries.normalize_priority(self.settings.get("country_priority"))
+        for code in codes:
+            try:
+                self._select_country_node(code)
+                return
+            except RuntimeError:
+                continue
+
+    def _select_country_node(self, code: str):
+        pattern = self.countries.country_pattern(code)
+        label = self.countries.country_name(code)
+        group, _, nodes = self.engine.list_nodes()
+        if not group:
+            raise RuntimeError("当前订阅没有可切换的策略组")
+        all_matches = [n for n in nodes if re.search(pattern, n["name"])]
+        leaf_matches = [
+            n for n in all_matches
+            if n.get("type") not in self.core.GROUP_TYPES
+            and n["name"] not in self.core.BUILTINS
+        ]
+        matches = leaf_matches or all_matches
+        if not matches:
+            raise RuntimeError(f"当前订阅中没有「{label}」可用节点，已保留当前线路")
+
+        # Actively probe all matching nodes in parallel so we always pick the fastest one.
+        if len(matches) == 1:
+            target = matches[0]["name"]
+            self.engine.test_node_delay(target, timeout=3000)
+        else:
+            def _probe(entry):
+                live = self.engine.test_node_delay(entry["name"], timeout=3000)
+                return (entry["name"], live, entry.get("delay"))
+
+            with ThreadPoolExecutor(max_workers=min(8, len(matches))) as pool:
+                probed = list(pool.map(_probe, matches))
+
+            live_ok = [(name, d) for name, d, _ in probed if isinstance(d, (int, float)) and d > 0]
+            if live_ok:
+                live_ok.sort(key=lambda item: item[1])
+                target = live_ok[0][0]
+            else:
+                cached_ok = [
+                    (name, d) for name, _, d in probed if isinstance(d, (int, float)) and d > 0
+                ]
+                if cached_ok:
+                    cached_ok.sort(key=lambda item: item[1])
+                    target = cached_ok[0][0]
+                else:
+                    raise RuntimeError(f"「{label}」节点均测速超时，已保留当前线路")
+
+        self.engine.select_node(group, target)
+        self._remember_node(group, target)
+
+    def _remember_node(self, group: str, node_name: str):
+        try:
+            updated = dict(self.settings)
+            selected = dict(updated.get("selected_nodes") or {})
+            selected[group] = node_name
+            updated["selected_nodes"] = selected
+            self.core.save_settings(updated)
+            self.settings = self.core.load_settings()
+            self._settings_mtime = self._settings_timestamp()
+        except OSError:
+            pass
+
+    def switch_node(self, group: str, node_name: str):
+        if self.busy or self.closing or not self.connected:
+            return
+
+        def switch():
+            self.engine.select_node(group, node_name)
+            self._remember_node(group, node_name)
+            return self._snapshot_runtime()
+
+        self._submit("switch", switch)
 
     def switch_country(self, code):
         if self.busy or self.closing:
@@ -335,18 +479,91 @@ class ClashService(QObject):
             return
 
         def switch():
-            picked = self.engine.pick_best(budget=3, priority=[code])
-            if not picked[1] or not self.engine.select_node(picked[1]):
-                raise RuntimeError("该国家没有可用节点，已保留当前线路")
-            return picked
+            self._select_country_node(code)
+            return self._snapshot_runtime()
+
         self._submit("switch", switch)
 
-    def switch_source(self, index):
-        """换一条订阅：它成为唯一启用项，已连接时用新订阅重建内核。
+    def switch_mode(self, mode: str):
+        if self.busy or self.closing:
+            return
+        mode = str(mode or "rule").strip().lower()
+        if mode not in self.core.VALID_MODES:
+            return
+        try:
+            updated = dict(self.settings, proxy_mode=mode)
+            self.core.save_settings(updated)
+            self.settings = self.core.load_settings()
+            self._settings_mtime = self._settings_timestamp()
+        except OSError:
+            pass
+        self.proxy_mode = mode
+        if not self.connected:
+            self.changed.emit()
+            return
 
-        与设置页是同一份真相——只改 ``settings.json``，界面上的勾选由文件变更回读；
-        已连接时内核配置是从旧订阅写出来的，必须停了重写，光改勾选不生效。
-        """
+        def apply_mode():
+            self.engine.set_mode(mode)
+            return self._snapshot_runtime()
+
+        self._submit("mode", apply_mode)
+
+    def test_delays(self):
+        if self.busy or self.closing or not self.connected:
+            return
+
+        def run_test():
+            self.engine.test_group_delay()
+            return self._snapshot_runtime()
+
+        self._submit("delay", run_test)
+
+    def refresh_subscription(self):
+        if self.busy or self.closing:
+            return
+        if not _active_sources(self.core, self.settings):
+            return
+
+        def refresh():
+            self.engine.start(self.settings, force_refresh=True)
+            if self.connected:
+                self.engine.connect(self.settings)
+                return self._snapshot_runtime()
+            return None
+
+        self._submit("refresh", refresh)
+
+    def toggle_tun(self, enabled: bool):
+        if self.busy or self.closing:
+            return
+        enabled = bool(enabled)
+        if enabled and not self.core.is_admin():
+            QMessageBox.warning(
+                None,
+                "TUN 模式需要管理员权限",
+                "当前的系统代理模式无需管理员权限即可正常使用。\n"
+                "如需开启 TUN 虚拟网卡接管非代理应用，请以管理员身份运行桌宠。",
+            )
+            return
+        try:
+            updated = dict(self.settings, tun_mode=enabled)
+            self.core.save_settings(updated)
+            self.settings = self.core.load_settings()
+            self._settings_mtime = self._settings_timestamp()
+        except OSError:
+            pass
+        if not self.connected:
+            self.changed.emit()
+            return
+
+        def apply_tun():
+            self.engine.set_tun(enabled)
+            return self._snapshot_runtime()
+
+        self._submit("tun", apply_tun)
+
+    def switch_source(self, index):
+        """换一条订阅：它成为唯一启用项，已连接时用新订阅热重载内核。"""
         if self.busy or self.closing:
             return
         sources = _stored_sources(self.settings)
@@ -366,48 +583,51 @@ class ClashService(QObject):
         self.changed.emit()
 
         def apply():
-            if not self.engine.alive():
-                return None
-            self.engine.stop()
             if not self.connected:
-                # 断开状态只需把旧内核收掉：下次连接会按新订阅重写配置。
+                if self.engine.is_running():
+                    self.engine.stop()
                 return None
             try:
-                picked = self._prepare()
-                self.engine.set_tun(True)
-                if not self.engine.tun_on():
-                    raise RuntimeError("虚拟网卡未开启")
-            except Exception as exc:  # 附带"已切到哪条"的上下文再上抛
+                self.engine.start(self.settings)
+                self.engine.connect(self.settings)
+                self._select_preferred_country_node()
+                return self._snapshot_runtime()
+            except Exception as exc:
                 raise RuntimeError(f"已切到「{name}」，但新订阅连不上：{exc}") from exc
-            return picked
 
         self._submit("source", apply)
 
     def _finished(self, kind, value, error):
         if self.closing:
             return
+        silent = self._silent_connect
+        self._silent_connect = False
         self.busy = False
         self.error = error or ""
         if error:
             if kind in ("connect", "reload", "source"):
                 self.connected = False
-        elif kind in ("connect", "switch") or (kind in ("reload", "source") and value):
+        elif kind in ("connect", "switch", "mode", "delay", "tun") or (
+            kind in ("reload", "source", "refresh") and value
+        ):
             self.connected = True
-            self.region, self.node, self.delay = value
+            self._apply_snapshot(value)
         elif kind in ("disconnect", "reload", "source"):
             self.connected = False
         self.status = "已连接" if self.connected else ("连接失败" if error else "未连接")
+        http_util.reset_transport()
         self.changed.emit()
-        if error:
+        if error and not silent:
             QMessageBox.warning(None, "代理操作失败", error[:400])
 
     def poll(self):
         if not self.connected or self.busy or self.closing or self.poll_pending:
             return
         self.poll_pending = True
-        # No Qt state is touched by this worker; the GUI receives one queued result.
+
         def read():
-            return self.engine.state(), self.engine.traffic_total()
+            return self._snapshot_runtime()
+
         future = self.pool.submit(read)
 
         def done(f):
@@ -419,56 +639,54 @@ class ClashService(QObject):
 
         future.add_done_callback(done)
 
-    polled = Signal(object, object)
-
     def _apply_poll(self, value, error):
         self.poll_pending = False
         if self.closing or not self.connected:
             return
-        if not self.engine.alive():
+        if not self.engine.is_running():
             self.connected = False
             self.status = "内核已停止"
             self.error = "mihomo 进程已退出"
+            try:
+                self.engine.disconnect()
+            except Exception:
+                pass
+            http_util.reset_transport()
             self.changed.emit()
             return
         if error:
             self.error = "暂时无法读取代理状态"
         else:
-            state, self.session_bytes = value
-            self.region, self.node, self.delay = state[:3]
+            self._apply_snapshot(value)
             self.error = ""
         self.changed.emit()
 
-    def monitor(self):
-        if not self.connected or self.busy or self.closing:
+    def _refresh_allowances(self):
+        if self.closing:
+            return
+        sources = [s for s in _stored_sources(self.settings)
+                   if s.get("type") == "http"]
+        if not sources:
             return
 
-        def check():
-            if self.core.probe_via_mixed() or self.core.probe_via_mixed():
-                return None
-            old = self.engine.state()[1]
-            delays = self.engine.provider_nodes()
-            delays.pop(old, None)
-            picked = self.engine._best_in(delays)
-            if picked[1] and self.engine.select_node(picked[1]):
-                return picked
-            return None
+        def read():
+            from usage import Allowances
+            allowances = Allowances()
+            return [(source, allowances.read(self.core.subscription_url(source)))
+                    for source in sources]
 
-        future = self.pool.submit(check)
+        future = self.checks.submit(read)
 
         def done(f):
             try:
-                picked = f.result()
+                result = f.result()
             except Exception:
-                picked = None
-            self.monitored.emit(picked)
+                return
+            good = _good_allowances(result, self.core)
+            if good:
+                _persist_allowances(self.core, good)
 
         future.add_done_callback(done)
-
-    def _apply_monitor(self, picked):
-        if picked and self.connected and not self.closing:
-            self.region, self.node, self.delay = picked
-            self.changed.emit()
 
     def shutdown(self):
         if self.closing:
@@ -478,9 +696,12 @@ class ClashService(QObject):
         proxy_status.set_node("", "", None)
         proxy_status.set_connected(False)
         self.poll_timer.stop()
-        self.monitor_timer.stop()
         self.settings_timer.stop()
-        self.engine.shutdown()
+        self.allowance_timer.stop()
+        try:
+            self.engine.stop()
+        finally:
+            http_util.reset_transport()
         self.pool.shutdown(wait=False, cancel_futures=True)
         self.checks.shutdown(wait=False, cancel_futures=True)
 
@@ -526,8 +747,9 @@ class ClashSettingsPanel(QWidget):
             button.clicked.connect(callback)
             row.addWidget(button)
         layout.addLayout(row)
-        self.direct = QCheckBox("国内域名/IP 直连")
-        self.direct.setChecked(bool(self.settings.get("direct_cn")))
+
+        self.direct = QCheckBox("国内域名/IP 直连（无自带规则的订阅生效）")
+        self.direct.setChecked(bool(self.settings.get("direct_cn", True)))
         layout.addWidget(self.direct)
         layout.addWidget(QLabel("国家优先级（选中后上移/下移）"))
         self.priority = QListWidget()
@@ -546,8 +768,7 @@ class ClashSettingsPanel(QWidget):
         self.allowance_ready.connect(self._show_allowances)
         self.name_ready.connect(self._apply_detected_name)
         self._refresh()
-        # 订阅也可能在别处被改（右键「代理 → 切换订阅」、或另一个设置进程）：
-        # 盯 settings.json 的 mtime，把蓝色对勾跟到盘上的启用项。
+        self._apply_stored_allowances()
         self._settings_mtime = self._settings_timestamp()
         self._watch = QTimer(self)
         self._watch.setInterval(2000)
@@ -576,11 +797,6 @@ class ClashSettingsPanel(QWidget):
             return None
 
     def _sync_external_selection(self):
-        """外部改了订阅选择：只搬勾选态，不重建列表（别把用户未保存的编辑冲掉）。
-
-        盘上没有启用项时按兵不动——那种状态多来自「刚加了链接还没保存」，
-        这时动手只会把用户正勾着的新条目清掉。
-        """
         stamp = self._settings_timestamp()
         if stamp == self._settings_mtime:
             return
@@ -689,6 +905,12 @@ class ClashSettingsPanel(QWidget):
             except Exception:
                 result = []
             if shiboken6.isValid(self):
+                try:
+                    good = _good_allowances(result, self.core)
+                except Exception:
+                    good = {}
+                if good:
+                    _persist_allowances(self.core, good)
                 self.allowance_ready.emit(result)
 
         future.add_done_callback(done)
@@ -700,6 +922,19 @@ class ClashSettingsPanel(QWidget):
             label = source.get("label") or source.get("url") or source.get("path") or "订阅"
             remaining = next((amount for s, amount in values if s == source), None)
             item.setText(f"{label} · 剩余 {remaining}" if remaining else str(label))
+
+    def _apply_stored_allowances(self):
+        store = _load_allowances(self.core)
+        if not store:
+            return
+        for i in range(self.sources.count()):
+            item = self.sources.item(i)
+            source = item.data(Qt.ItemDataRole.UserRole)
+            info = store.get(str(source.get("url") or ""))
+            remaining = str((info or {}).get("remaining") or "")
+            if remaining:
+                label = source.get("label") or source.get("url") or source.get("path") or "订阅"
+                item.setText(f"{label} · 剩余 {remaining}")
 
     def _add_country(self):
         from PySide6.QtWidgets import QInputDialog
@@ -749,14 +984,20 @@ class ClashSettingsPanel(QWidget):
                 and priority == self.countries.normalize_priority(current.get("country_priority"))):
             return
         active = [source for source in sources if source["enabled"]]
-        current.update(sources=sources, source=active[0] if active else None,
-                       direct_cn=self.direct.isChecked(), country_priority=priority)
+        current.update(
+            sources=sources,
+            source=active[0] if active else None,
+            direct_cn=self.direct.isChecked(),
+            country_priority=priority,
+            proxy_mode="rule",
+            tun_mode=True,
+        )
         self.core.save_settings(current)
         self.settings = current
         self._settings_mtime = self._settings_timestamp()
 
     def _refresh(self):
-        self.status.setText("订阅与路由设置 · 连接状态请查看桌宠右键「代理」菜单")
+        self.status.setText("Clash Verge 规则模式（系统代理 + 默认启用 TUN） · 连接与切换国家请查看右键「代理」菜单")
 
 
 def build_proxy_settings_content(parent=None):
@@ -781,6 +1022,16 @@ def service():
     return _service
 
 
+def auto_connect_on_startup() -> bool:
+    """Best-effort proxy auto-connect triggered after the desktop pet finishes starting."""
+    if sys.platform != "win32":
+        return False
+    try:
+        return bool(service().auto_connect())
+    except Exception:
+        return False
+
+
 def add_proxy_menu(menu):
     """Build a fresh menu snapshot; callbacks resolve the process singleton."""
     proxy = menu.addMenu("代理")
@@ -793,7 +1044,13 @@ def add_proxy_menu(menu):
     title = current.status
     if current.connected:
         delay = f"{current.delay} ms" if isinstance(current.delay, (int, float)) and current.delay > 0 else "延迟待测"
-        title += f" · {current.region} · {current.node} · {delay}"
+        parts = [current.status]
+        if current.region:
+            parts.append(current.region)
+        if current.node:
+            parts.append(current.node)
+        parts.append(delay)
+        title = " · ".join(parts)
     status = proxy.addAction(title)
     status.setEnabled(False)
     if current.connected:
@@ -802,13 +1059,22 @@ def add_proxy_menu(menu):
     toggle = proxy.addAction("断开代理" if current.connected else "连接代理")
     toggle.setEnabled(not current.busy)
     toggle.triggered.connect(lambda: current.toggle())
-    if current.connected:
-        countries = proxy.addMenu("切换国家")
-        for code in current.countries.normalize_priority(current.settings.get("country_priority")):
-            label = current.countries.country_name(code)
-            action = countries.addAction(label)
-            action.setEnabled(not current.busy)
-            action.triggered.connect(lambda _checked=False, c=code: current.switch_country(c))
+
+    if hasattr(current, "switch_country"):
+        country_codes = current.countries.normalize_priority(
+            (getattr(current, "settings", None) or {}).get("country_priority")
+        )
+        if country_codes:
+            countries = proxy.addMenu("切换国家")
+            for code in country_codes:
+                label = current.countries.country_name(code)
+                action = countries.addAction(label)
+                action.setCheckable(True)
+                action.setChecked(bool(current.connected and current.region == label))
+                action.setEnabled(not current.busy)
+                action.setProperty("closeOnTrigger", True)
+                action.triggered.connect(lambda _checked=False, c=code: current.switch_country(c))
+
     _add_source_menu(proxy, current)
     return proxy
 
@@ -824,7 +1090,6 @@ def _add_source_menu(proxy, current):
         action.setCheckable(True)
         action.setChecked(bool(source.get("enabled", True)))
         action.setEnabled(not current.busy)
-        # 触发即收菜单：这是一次提交，不像音乐开关那样连点调整。
         action.setProperty("closeOnTrigger", True)
         action.triggered.connect(lambda _checked=False, i=index: current.switch_source(i))
     return menu

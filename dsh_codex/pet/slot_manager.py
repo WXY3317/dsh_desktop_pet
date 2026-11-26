@@ -114,7 +114,6 @@ def seed_slot_config_from_main(config_dir: Path | str, slot_id: int) -> bool:
     seed["version"] = 4
     # 副槽不继承主桌宠的位置/屏幕，避免新鱼叠在旧鱼身上；自启仍仅主槽。
     seed["autostart_wanted"] = False
-    seed["harness_autostart"] = False
     island = seed.get("dynamic_island")
     if isinstance(island, dict):
         island["enabled"] = False

@@ -1352,8 +1352,7 @@ def restart_harness(port: int = DEFAULT_PORT, *, open_browser: bool = True) -> t
     status, info = stop_harness(port)
     if status not in ("stopped", "not-running"):
         return status, info
-    # 同 GUI 的「重启服务」：重启的是 web 服务进程，不跟随 harness_launch_target
-    # （跟随会让装了桌面端的机器重启出桌面端，或直接报「桌面端已在运行」）。
+    # 重启的是 web 服务进程：显式 target="web"，无论菜单入口还是编程调用都不歧义。
     return launch_harness(port, open_browser=open_browser, target="web")
 
 

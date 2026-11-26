@@ -100,6 +100,55 @@ THEMES: dict[str, dict] = {
 
 ANCHOR_RATIO = {'left': 0.0, 'center': 0.5, 'right': 1.0}
 
+# ---- 明暗模式（modern 窗口）：light / dark / system（跟随系统深浅色）----
+#: system 模式的能力口径是 Qt styleHints 的 colorScheme（Qt 6.5+，Windows 读
+#: 注册表 AppsUseLightTheme，系统切换时发 colorSchemeChanged，可实时跟随）。
+
+
+def system_prefers_dark() -> bool:
+    """系统当前是否处于深色模式；API 不可用或未知时按浅色处理。"""
+    try:
+        from PySide6.QtGui import QGuiApplication
+        return QGuiApplication.styleHints().colorScheme() == Qt.ColorScheme.Dark
+    except Exception:
+        return False
+
+
+def resolve_chat_surface_mode(setting) -> str:
+    """把配置值（light/dark/system）解析成实际生效的 'light' | 'dark'。
+
+    system 跟随系统实时值；非法值按 system 处理（默认行为）。
+    """
+    value = str(setting or 'system').strip().lower()
+    if value not in ('light', 'dark', 'system'):
+        value = 'system'
+    if value == 'system':
+        return 'dark' if system_prefers_dark() else 'light'
+    return value
+
+
+# 弹出菜单（会话操作 / 权限选择）的明暗两套 QSS：主窗口 QSS 不作用在 QMenu 上，
+# 必须逐处内联；集中到这里避免多处字面量走样。
+_MENU_QSS_LIGHT = (
+    "QMenu{background:#fff;color:#252a32;border:1px solid #e1e5eb;border-radius:10px;padding:5px;}"
+    "QMenu::item{min-height:25px;padding:3px 24px 3px 9px;border-radius:7px;color:#252a32;}"
+    "QMenu::item:selected{background:#f0f3f8;color:#252a32;}"
+    "QMenu::item:disabled{color:#9aa1ab;}"
+    "QMenu::separator{height:1px;background:#eef0f4;margin:4px 8px;}"
+)
+_MENU_QSS_DARK = (
+    "QMenu{background:#232936;color:#e6e9f2;border:1px solid #3a4152;border-radius:10px;padding:5px;}"
+    "QMenu::item{min-height:25px;padding:3px 24px 3px 9px;border-radius:7px;color:#e6e9f2;}"
+    "QMenu::item:selected{background:#303a4e;color:#ffffff;}"
+    "QMenu::item:disabled{color:#8b93a5;}"
+    "QMenu::separator{height:1px;background:#3a4152;margin:4px 8px;}"
+)
+
+
+def menu_qss(mode: str) -> str:
+    """modern 聊天窗弹出菜单的 QSS，按生效明暗模式取用。"""
+    return _MENU_QSS_DARK if mode == 'dark' else _MENU_QSS_LIGHT
+
 # 明/暗两套面板叠加层模板；{accent} 由主题 accent 替换
 _OVERLAY_LIGHT = """
 QDialog#chat-window { background: transparent; }
@@ -203,9 +252,37 @@ def build_overlay_qss(theme: dict) -> str:
                .replace('{title1}', _mix_white(base, 0.48)))
 
 
-def build_modern_custom_overlay_qss(accent: str, card_opacity: int = 84) -> str:
-    """Make the modern workspace surfaces translucent over a custom image."""
+def build_modern_custom_overlay_qss(accent: str, card_opacity: int = 84, mode: str = 'light') -> str:
+    """Make the modern workspace surfaces translucent over a custom image.
+
+    ``mode`` 是解析后的生效明暗模式（resolve_chat_surface_mode）：深色模式下
+    半透明面板换成深墨底，消息卡片仍透出壁纸，但正文可读性由深底保证。
+    """
     alpha = round(255 * max(10, min(100, int(card_opacity))) / 100)
+    if mode == 'dark':
+        return f"""
+QFrame#phone-shell, QFrame#chat-main {{ background: transparent; }}
+QFrame#deepseek-sidebar {{ background: rgba(18, 22, 34, 218); }}
+QFrame#chat-main-header {{ background: rgba(18, 22, 34, 205); }}
+QScrollArea#message-scroll,
+QScrollArea#message-scroll QWidget#qt_scrollarea_viewport,
+QWidget#message-view,
+QWidget#message-timeline {{ background: transparent; }}
+QFrame#floating-composer {{ background: transparent; }}
+QFrame#message-bubble {{ background: transparent; }}
+QFrame#message-surface {{
+    padding: 12px 16px;
+    border: 1px solid rgba(255, 255, 255, 70);
+    border-radius: 12px;
+    background: rgba(26, 31, 46, {alpha});
+}}
+QFrame#message-surface[role="user"] {{ background: rgba(42, 50, 72, {alpha}); }}
+QFrame#message-surface[state="error"] {{
+    border-color: rgba(225, 97, 86, 185);
+    background: rgba(66, 32, 30, {alpha});
+}}
+QFrame#chat-composer {{ background: rgba(22, 27, 42, 235); border-color: {accent}; }}
+"""
     return f"""
 QFrame#phone-shell, QFrame#chat-main {{ background: transparent; }}
 QFrame#deepseek-sidebar {{ background: rgba(248, 250, 253, 218); }}

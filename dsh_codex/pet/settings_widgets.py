@@ -82,8 +82,6 @@ SETTINGS_DOMAIN_NAV = (
     ("功能", "template"),
     ("AI 与对话", "chat"),
     ("接入 AI", "automation"),
-    ("自动化与联动", "automation"),
-    ("语音", "sound"),
     ("文件识别", "file"),
 )
 
@@ -1044,8 +1042,8 @@ class SettingRow(QFrame):
         （「登录系统后自动启动桌宠。（影响所有桌宠）」），读起来仍像在讲"这一项做什么"，
         而它讲的是**改了谁受影响**——两件事该分开。拆法：
 
-        - 说明里**已经带着这句**时（文案表里逐字写着，如 ``STREAM_CAPTURE_RESTART_HINT``、
-          ``HARNESS_TARGET_HINT_*``）：从说明末尾削掉，挪到标注里。文案表因此仍是唯一
+        - 说明里**已经带着这句**时（文案表里逐字写着，如 ``STREAM_CAPTURE_RESTART_HINT``）：
+          从说明末尾削掉，挪到标注里。文案表因此仍是唯一
           来源，不必在别处再抄一份。
         - 说明里没有这句时（overlay 窗口级键是运行期按拓扑补的）：只挂标注。
 

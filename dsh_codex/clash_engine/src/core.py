@@ -1,901 +1,963 @@
-#!/usr/bin/env python3
-# -*- coding: utf-8 -*-
-"""
-Windows mihomo controller: configuration, owned-process lifecycle and API access.
-Country order is user-configurable; latency ranks nodes within each country.
-Ordinary traffic uses the selected node; the AI group tests availability independently.
+"""Clash Verge Rev-style mihomo lifecycle, profile merging, and system proxy control.
+
+Architecture modeled after clash-verge-rev:
+- Sidecar mihomo core (`verge-mihomo.exe`) running on mixed-port + external-controller
+- Preserves subscription YAML (`proxies`, `proxy-groups`, `rules`, `proxy-providers`)
+  and merges control-plane/runtime settings on top (no destructive config rewrite)
+- Validates generated config with `verge-mihomo.exe -t` before applying
+- Default connection uses Windows WinINET System Proxy (no administrator required)
+- Optional TUN mode (off by default, requires administrator)
+- Supports Rule / Global / Direct proxy modes and native group/node selection
 """
 
+from __future__ import annotations
+
+import atexit
+import base64
+import copy
+import ctypes
+import hashlib
 import json
 import os
 import re
 import secrets
 import shutil
 import socket
-import string
 import subprocess
 import sys
-import time
 import threading
-from countries import CATALOG, DEFAULT_PRIORITY, normalize_priority, regions, region_filter
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
 
-# 源码放在 src/ 下，运行期数据仍在项目根目录（data/ logs/ core/），
-# 这样源码可整体搬移而不用动已生成的数据和正在运行的内核。
-SRC_DIR = os.path.dirname(os.path.abspath(__file__))
-APP_DIR = (
-    os.path.dirname(sys.executable) if getattr(sys, "frozen", False) else os.path.dirname(SRC_DIR)
+import yaml
+
+from countries import (
+    CATALOG,
+    DEFAULT_PRIORITY,
+    country_name,
+    country_pattern,
+    normalize_priority,
+    region_filter,
+    regions,
 )
-DATA_DIR = os.path.join(APP_DIR, "data")
-LOG_DIR = os.path.join(APP_DIR, "logs")
-ASSETS_DIR = os.path.join(APP_DIR, "assets")
-CORE_EXE = os.path.join(APP_DIR, "core", "verge-mihomo.exe")
-CONFIG_PATH = os.path.join(DATA_DIR, "config.yaml")
-PID_PATH = os.path.join(DATA_DIR, "core.pid")
-SETTINGS_PATH = os.path.join(APP_DIR, "settings.json")
-ICON_PATH = os.path.join(ASSETS_DIR, "app-blue.ico")
+import sysproxy as _sysproxy
+from win_lifecycle import ensure_process_job
 
-CTRL_PORT = 9091
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+DATA_DIR = os.path.join(
+    os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), "ClashOne"
+)
+RUNTIME_DIR = os.path.join(DATA_DIR, "runtime")
+PROFILES_DIR = os.path.join(RUNTIME_DIR, "profiles")
+SETTINGS_PATH = os.path.join(DATA_DIR, "settings.json")
+CHECK_CONFIG_NAME = "clash-verge-check.yaml"
+RUNTIME_CONFIG_NAME = "clash-verge.yaml"
+
 MIXED_PORT = 7891
-MAIN_GROUP = "自动选择"
-
-TEST_URL = "https://www.gstatic.com/generate_204"
-
-# Legacy names retained for scripts; active policy belongs to each Core instance.
-REGIONS = regions()
-
-DEFAULT_SETTINGS = {
-    # 可同时启用多份订阅，节点合并进同一个池子。
-    # 每项：{"type":"http","url":...} 或 {"type":"file","path":...}，均可带 "label"
-    "sources": [],
-    "source": None,  # 旧版单订阅字段，读取时自动并入 sources
-    "discover_verge": False,  # 默认不自动读取本机第三方客户端目录，保持纯净
-    "country_priority": list(DEFAULT_PRIORITY),
-    "direct_cn": False,  # True: 国内域名/IP 直连；False: 全部走代理
-    "gh_proxy": "",  # 预留
-}
-
-REGION_FILTER = region_filter()
-
-# ---------------------------------------------------------------- AI 出口
-# 为什么单独建一个组：
-#   节点能上 Google（gstatic 200）不代表能上 OpenAI —— 不少机场的新加坡出口 IP
-#   被 OpenAI 静默丢包，表现为 TLS 握手无响应。用 gstatic 做健康检查永远发现不了。
-#   所以给 OpenAI 系域名单独一个组，健康检查直接打 api.openai.com，
-#   期望状态码 401（没带 key 时 OpenAI 正常返回 401，说明链路是通的）。
-AI_GROUP = "AI 出口"
-AI_TEST_URL = "https://api.openai.com/v1/models"
-AI_EXPECT_STATUS = 401
-
-AI_DOMAINS = [
-    "openai.com",
-    "chatgpt.com",
-    "oaistatic.com",
-    "oaiusercontent.com",
-    "openai.org",
-    "sora.com",
-    "anthropic.com",
-    "claude.ai",
-]
-
-
-# ---------------------------------------------------------------- settings
-def load_settings():
-    if os.path.exists(SETTINGS_PATH):
-        try:
-            with open(SETTINGS_PATH, "r", encoding="utf-8") as f:
-                s = json.load(f)
-            merged = dict(DEFAULT_SETTINGS)
-            merged.update(s or {})
-            return merged
-        except Exception:
-            pass
-    return dict(DEFAULT_SETTINGS)
-
-
-def source_path(path):
-    """Relative subscription paths belong to the app, not the launch directory."""
-    return os.path.abspath(path if os.path.isabs(path) else os.path.join(APP_DIR, path))
-
-
-def save_settings(s):
-    s = dict(s)
-
-    def portable_source(source):
-        source = dict(source)
-        if source.get("type") == "file" and source.get("path"):
-            path = source_path(source["path"])
-            try:
-                if os.path.commonpath([APP_DIR, path]) == APP_DIR:
-                    source["path"] = os.path.relpath(path, APP_DIR).replace("\\", "/")
-            except ValueError:
-                pass  # A different drive is an external subscription.
-        return source
-
-    if isinstance(s.get("sources"), list):
-        s["sources"] = [portable_source(v) for v in s["sources"]]
-    if isinstance(s.get("source"), dict):
-        s["source"] = portable_source(s["source"])
-    with open(SETTINGS_PATH, "w", encoding="utf-8") as f:
-        json.dump(s, f, ensure_ascii=False, indent=2)
-
-
-def normalize_sources(settings):
-    """把设置里的订阅源统一成列表，兼容旧版单订阅字段 source。"""
-    raw = settings.get("sources")
-    if not raw:
-        raw = [settings["source"]] if settings.get("source") else []
-    out, seen = [], set()
-    for s in raw or []:
-        if not isinstance(s, dict):
-            continue
-        t = s.get("type")
-        if t == "http" and s.get("url"):
-            key = ("http", s["url"].strip())
-        elif t == "file" and s.get("path"):
-            s = dict(s, path=source_path(s["path"]))
-            key = ("file", os.path.normcase(s["path"]))
-        else:
-            continue
-        if key in seen:  # 同一份订阅选了两次，只算一次
-            continue
-        seen.add(key)
-        out.append(dict(s))
-    return out
-
-
-def rand_secret(n=24):
-    alphabet = string.ascii_letters + string.digits
-    return "".join(secrets.choice(alphabet) for _ in range(n))
-
-
-# ------------------------------------------------------- Clash Verge 订阅发现
-def verge_profiles():
-    """扫描本机 Clash Verge 的远程订阅，返回 [(uid, name, url)]。"""
-    roaming = os.environ.get("APPDATA") or ""
-    base = os.path.join(roaming, "io.github.clash-verge-rev.clash-verge-rev")
-    pfile = os.path.join(base, "profiles.yaml")
-    if not os.path.exists(pfile):
-        return []
-    with open(pfile, "r", encoding="utf-8", errors="replace") as f:
-        text = f.read()
-    try:
-        return _verge_profiles_yaml(text)
-    except Exception:
-        return _verge_profiles_lines(text)
-
-
-def _verge_profiles_yaml(text):
-    import yaml
-
-    data = yaml.safe_load(text) or {}
-    items = data.get("items") if isinstance(data, dict) else None
-    if not isinstance(items, list):
-        raise ValueError("profiles.yaml has no items list")
-    out = []
-    for item in items:
-        if not isinstance(item, dict) or item.get("type") != "remote" or not item.get("uid"):
-            continue
-        uid = str(item["uid"]).strip()
-        name = str(item.get("name") or "").strip() or uid
-        url = str(item.get("url") or "").strip()
-        out.append((uid, name, url))
-    return out
-
-
-def _verge_profiles_lines(text):
-    """Fallback for malformed files: tolerant line scan of top-level item fields."""
-    out = []
-    cur = {}
-    for line in text.splitlines():
-        s = line.strip()
-        if s.startswith("- uid:"):
-            if cur.get("uid") and cur.get("type") == "remote":
-                out.append((cur["uid"], cur.get("name") or cur["uid"], cur.get("url") or ""))
-            cur = {"uid": s.split(":", 1)[1].strip(), "type": "", "name": "", "url": ""}
-        elif s.startswith("type:"):
-            cur["type"] = s.split(":", 1)[1].strip()
-        elif s.startswith("name:") and not cur.get("name"):
-            cur["name"] = s.split(":", 1)[1].strip()
-        elif s.startswith("url:") and not cur.get("url"):
-            cur["url"] = s.split(":", 1)[1].strip()
-    if cur.get("uid") and cur.get("type") == "remote":
-        out.append((cur["uid"], cur.get("name") or cur["uid"], cur.get("url") or ""))
-    return out
-
-
-def verge_profile_file(uid):
-    roaming = os.environ.get("APPDATA") or ""
-    p = os.path.join(
-        roaming, "io.github.clash-verge-rev.clash-verge-rev", "profiles", uid + ".yaml"
-    )
-    return p if os.path.exists(p) else None
-
-
-# ------------------------------------------------------------------- config
-def _q(s):
-    """YAML 双引号字符串（转义反斜杠与引号）。"""
-    return '"' + str(s).replace("\\", "\\\\").replace('"', '\\"') + '"'
-
-
-def _sync_file(src, dst):
-    """大小和修改时间都没变就不重复拷贝 —— 每次连接都搬 300KB 订阅没必要。"""
-    try:
-        ss, ds = os.stat(src), os.stat(dst)
-        if ss.st_size == ds.st_size and int(ss.st_mtime) == int(ds.st_mtime):
-            return
-    except OSError:
-        pass
-    shutil.copy2(src, dst)
-
-
-def build_config(sources, direct_cn=False, secret=None, tun_on=False, country_priority=None):
-    """生成 mihomo 配置文本。
-
-    sources 可以是单个 dict，也可以是列表 —— 列表时每份订阅各建一个 provider，
-    所有 provider 同时挂到每个策略组上，节点合并成一个池子统一选路。
-
-    tun_on: 默认 False —— 内核启动时先不建网卡，由程序 PATCH /configs 热开关。
-    这样关开关时内核可以继续常驻，再打开是秒开。
-    """
-    selected_filter = region_filter(country_priority)
-    secret = secret or rand_secret()
-    if isinstance(sources, dict):
-        sources = [sources]
-    sources = [s for s in sources if isinstance(s, dict) and (s.get("url") or s.get("path"))]
-    if not sources:
-        raise RuntimeError("没有可用的订阅源")
-
-    multi = len(sources) > 1
-    prov_blocks = []
-    prov_ids = []
-
-    for i, src in enumerate(sources):
-        pid = "sub%d" % i
-        prov_ids.append(pid)
-
-        # 多订阅时给节点加来源前缀：两份订阅出现同名节点时不会互相覆盖，
-        # 界面上一眼也能看出节点来自哪家。单订阅不加，保持节点名干净。
-        label = re.sub(r"^Clash Verge\s*[·:：\-]\s*", "", (src.get("label") or "")).strip()
-        if not label:
-            label = "源%d" % (i + 1) if multi else ""
-        prefix = "[%s] " % label if (multi and label) else ""
-        override = ""
-        if prefix:
-            override = "    override:\n      additional-prefix: %s\n" % _q(prefix)
-
-        if src.get("type") == "http":
-            block = f"""  {pid}:
-    type: http
-    url: {_q(src["url"])}
-    path: ./providers/{pid}.yaml
-    interval: 3600
-    filter: {_q(selected_filter)}
-    header:
-      User-Agent:
-        - "clash-verge/v2.4.2"
-        - "mihomo/1.19.33"
-{override}    health-check:
-      enable: true
-      url: {TEST_URL}
-      interval: 600
-"""
-        else:
-            # mihomo 的安全路径限制：file provider 必须位于 -d 目录内，
-            # 因此把本地订阅复制进 data/providers/ 再引用相对路径。
-            src_path = source_path(src["path"]) if src.get("path") else None
-            if not src_path or not os.path.exists(src_path):
-                raise RuntimeError(f"订阅文件不存在：{src_path}")
-            os.makedirs(os.path.join(DATA_DIR, "providers"), exist_ok=True)
-            dst = os.path.join(DATA_DIR, "providers", pid + ".yaml")
-            if os.path.abspath(src_path) != os.path.abspath(dst):
-                _sync_file(src_path, dst)
-            block = f"""  {pid}:
-    type: file
-    path: ./providers/{pid}.yaml
-    filter: {_q(selected_filter)}
-{override}    health-check:
-      enable: true
-      url: {TEST_URL}
-      interval: 600
-"""
-        prov_blocks.append(block)
-
-    prov = "".join(prov_blocks)
-    use = "[" + ", ".join(prov_ids) + "]"
-
-    # 主组：select + 直接挂 provider 节点，由程序按「新加坡 > 韩国 > 美国」选路。
-    # 为什么不用 fallback / url-test 自动组：mihomo 的自动组要等一轮完整健康检查
-    # 结束才写 now，实测无论怎么调 timeout 都固定拖 10 秒（三个地区组其实 1 秒内
-    # 就测完了）。换成 select 后程序一拿到延迟就 PUT 切换，1~2 秒即可用。
-    groups = [
-        f"""  - name: {_q(MAIN_GROUP)}
-    type: select
-    use: {use}
-    filter: {_q(selected_filter)}
-"""
-    ]
-
-    # AI 出口：健康检查直接打 api.openai.com（没带 key 返回 401 说明链路通）。
-    # lazy: true —— 启动时先不测，由程序连上后后台触发，不拖慢开关。
-    groups.append(f"""  - name: {_q(AI_GROUP)}
-    type: url-test
-    use: {use}
-    filter: {_q(selected_filter)}
-    url: {AI_TEST_URL}
-    expected-status: {AI_EXPECT_STATUS}
-    interval: 600
-    tolerance: 120
-    lazy: true
-    timeout: 4000
-""")
-
-    rules = """rules:
-  # 局域网 / 本机回环直连
-  - IP-CIDR,127.0.0.0/8,DIRECT,no-resolve
-  - IP-CIDR,10.0.0.0/8,DIRECT,no-resolve
-  - IP-CIDR,172.16.0.0/12,DIRECT,no-resolve
-  - IP-CIDR,192.168.0.0/16,DIRECT,no-resolve
-  - IP-CIDR,100.64.0.0/10,DIRECT,no-resolve
-  - IP-CIDR,169.254.0.0/16,DIRECT,no-resolve
-  - IP-CIDR6,fe80::/10,DIRECT,no-resolve
-"""
-    # OpenAI / Anthropic：走「AI 出口」组（只选真正能通过的节点）
-    for _d in AI_DOMAINS:
-        rules += f"  - DOMAIN-SUFFIX,{_d},{AI_GROUP}\n"
-    rules += f"  - DOMAIN-KEYWORD,openai,{AI_GROUP}\n"
-    if direct_cn:
-        rules += """  - GEOSITE,private,DIRECT
-  - GEOSITE,cn,DIRECT
-  - GEOIP,CN,DIRECT
-"""
-    rules += f"  - MATCH,{MAIN_GROUP}\n"
-
-    return f"""# ClashOne 自动生成配置 —— 请勿手工修改（每次连接会覆盖）
-mixed-port: {MIXED_PORT}
-allow-lan: false
-bind-address: 127.0.0.1
-mode: rule
-log-level: info
-ipv6: false
-unified-delay: true
-tcp-concurrent: true
-find-process-mode: "off"
-keep-alive-interval: 30
-# 用本地 geoip.dat / geosite.dat 作为地理库，避免启动时联网下载 MMDB
-# （下载超时会让 GEOIP 规则初始化失败，导致整个内核起不来）
-geodata-mode: true
-geodata-loader: memconservative
-geo-auto-update: false
-external-controller: 127.0.0.1:{CTRL_PORT}
-secret: {_q(secret)}
-
-profile:
-  store-selected: false
-  store-fake-ip: true
-
-sniffer:
-  enable: true
-  force-dns-mapping: true
-  parse-pure-ip: true
-  override-destination: false
-  sniff:
-    HTTP:
-      ports: [80, 8080-8880]
-      override-destination: true
-    TLS:
-      ports: [443, 8443]
-    QUIC:
-      ports: [443, 8443]
-
-dns:
-  enable: true
-  # 仅本机监听；TUN 的 dns-hijack 在内核内部处理，不依赖对外端口。
-  listen: 127.0.0.1:1053
-  ipv6: false
-  enhanced-mode: fake-ip
-  fake-ip-range: 198.18.0.1/16
-  fake-ip-filter:
-    - "*.lan"
-    - "*.local"
-    - "*.localdomain"
-    - "*.localhost"
-    - "+.msftconnecttest.com"
-    - "+.msftncsi.com"
-    - "localhost.ptlogin2.qq.com"
-    - "time.*.com"
-    - "ntp.*.com"
-  default-nameserver:
-    - 223.5.5.5
-    - 119.29.29.29
-  nameserver:
-    - https://doh.pub/dns-query
-    - https://dns.alidns.com/dns-query
-  proxy-server-nameserver:
-    - https://doh.pub/dns-query
-    - https://dns.alidns.com/dns-query
-  nameserver-policy:
-    "geosite:cn":
-      - https://doh.pub/dns-query
-      - https://dns.alidns.com/dns-query
-
-tun:
-  # 开关由程序通过 external-controller 热控制（PATCH /configs），
-  # 内核因此可以常驻：关开关只关 TUN，再打开是秒开，不用重启内核重测速。
-  enable: {"true" if tun_on else "false"}
-  stack: mixed
-  device: ClashOne
-  auto-route: true
-  auto-detect-interface: true
-  strict-route: false
-  dns-hijack:
-    - any:53
-  mtu: 9000
-
-proxy-providers:
-{prov}
-proxy-groups:
-{"".join(groups)}
-{rules}"""
-
-
-# ------------------------------------------------------------------ process
-def _no_window():
-    if os.name == "nt":
-        return 0x08000000  # CREATE_NO_WINDOW
-    return 0
-
-
-def port_free(port, host="127.0.0.1"):
-    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    s.settimeout(0.4)
-    try:
-        return s.connect_ex((host, port)) != 0
-    finally:
-        s.close()
-
-
-def kill_stale():
-    """结束上次没退干净的实例（按 pid 文件）。"""
-    if not os.path.exists(PID_PATH):
-        return
-    try:
-        pid = int(open(PID_PATH).read().strip())
-    except Exception:
-        pid = 0
-    if pid:
-        subprocess.run(
-            ["taskkill", "/PID", str(pid), "/F", "/T"],
-            capture_output=True,
-            creationflags=_no_window(),
-        )
-    try:
-        os.remove(PID_PATH)
-    except Exception:
-        pass
-
-
-def subscription_url(source):
-    if source.get("url"):
-        return source["url"]
-    path = source.get("path")
-    if path:
-        for uid, _, url in verge_profiles():
-            candidate = verge_profile_file(uid)
-            if candidate and os.path.normcase(os.path.abspath(candidate)) == os.path.normcase(
-                os.path.abspath(source_path(path))
-            ):
-                return url.strip("\"'")
-    return ""
-
-
-class Core:
-    def __init__(self, secret=None):
-        # secret 持久化到 settings：多次生成的配置沿用同一个 secret，
-        # 这样改了订阅/策略后可以直接调 /configs 热重载，不用重启内核。
-        if secret is None:
-            s = load_settings()
-            secret = s.get("secret")
-            if not secret:
-                secret = rand_secret()
-                s["secret"] = secret
-                save_settings(s)
-        self.country_priority = normalize_priority(load_settings().get("country_priority"))
-        self.source_prefixes = []
-        self.secret = secret
-        self.proc = None
-        from usage import SessionUsage
-
-        self.usage = SessionUsage()
-        self._process_lock = threading.RLock()
-        self._shutdown_event = threading.Event()
-        self.log_path = os.path.join(LOG_DIR, "core.log")
-
-    # ---- lifecycle
-    def set_priority(self, priority):
-        self.country_priority = normalize_priority(priority)
-
-    def write_config(self, sources, direct_cn, tun_on=False, country_priority=None):
-        os.makedirs(DATA_DIR, exist_ok=True)
-        os.makedirs(os.path.join(DATA_DIR, "providers"), exist_ok=True)
-        os.makedirs(LOG_DIR, exist_ok=True)
-        if country_priority is not None:
-            self.set_priority(country_priority)
-        source_list = [sources] if isinstance(sources, dict) else sources
-        self.source_prefixes = []
-        if len(source_list) > 1:
-            for i, source in enumerate(source_list):
-                name = (
-                    re.sub(r"^Clash Verge\s*[·:：\-]\s*", "", source.get("label") or "").strip()
-                    or f"源{i + 1}"
-                )
-                self.source_prefixes.append(f"[{name}] ")
-        text = build_config(
-            sources,
-            direct_cn=direct_cn,
-            secret=self.secret,
-            tun_on=tun_on,
-            country_priority=self.country_priority,
-        )
-        with open(CONFIG_PATH, "w", encoding="utf-8", newline="\n") as f:
-            f.write(text)
-        self._prune_providers(sources)
-        return text
-
-    @staticmethod
-    def _prune_providers(sources):
-        """删掉已不再使用的 provider 缓存（订阅减少或换源时留下的旧文件）。"""
-        if isinstance(sources, dict):
-            sources = [sources]
-        keep = {"sub%d.yaml" % i for i in range(len(sources or []))}
-        pdir = os.path.join(DATA_DIR, "providers")
-        try:
-            for fn in os.listdir(pdir):
-                if not fn.startswith("sub") or not fn.endswith(".yaml"):
-                    continue
-                if fn in keep:
-                    continue
-                try:
-                    os.remove(os.path.join(pdir, fn))
-                except OSError:
-                    pass
-        except OSError:
-            pass
-
-    def start(self):
-        with self._process_lock:
-            if self._shutdown_event.is_set():
-                raise RuntimeError("程序正在退出")
-            from win_lifecycle import ensure_process_job
-
-            ensure_process_job()
-            kill_stale()
-            if not os.path.exists(CORE_EXE):
-                raise RuntimeError(f"内核不存在：{CORE_EXE}")
-            with open(self.log_path, "ab", buffering=0) as logf:
-                logf.write(f"\n===== {time.strftime('%Y-%m-%d %H:%M:%S')} start =====\n".encode())
-                self.proc = subprocess.Popen(
-                    [CORE_EXE, "-d", DATA_DIR, "-f", CONFIG_PATH],
-                    cwd=APP_DIR,
-                    stdout=logf,
-                    stderr=subprocess.STDOUT,
-                    stdin=subprocess.DEVNULL,
-                    creationflags=_no_window(),
-                )
-            try:
-                with open(PID_PATH, "w") as f:
-                    f.write(str(self.proc.pid))
-            except OSError:
-                pass
-            return self.proc
-
-    def traffic_total(self):
-        with self._process_lock:
-            if self.alive():
-                data = self._api("/connections", timeout=1)
-                self.usage.sample(data["uploadTotal"], data["downloadTotal"], self.proc)
-            return self.usage.total
-
-    def stop(self, timeout=6):
-        with self._process_lock:
-            proc = self.proc
-            if proc is None:
-                return
-            if proc.poll() is None:
-                try:
-                    self.traffic_total()
-                except Exception:
-                    pass
-                try:
-                    proc.terminate()
-                    proc.wait(timeout=timeout)
-                except (OSError, subprocess.TimeoutExpired):
-                    proc.kill()
-                    proc.wait(timeout=1)
-            self.proc = None
-            # Never remove a PID belonging to another running instance.
-            try:
-                with open(PID_PATH) as f:
-                    ours = f.read().strip() == str(proc.pid)
-                if ours:
-                    os.remove(PID_PATH)
-            except OSError:
-                pass
-
-    def shutdown(self):
-        """Permanently stop this instance, including concurrent startup attempts."""
-        self._shutdown_event.set()
-        try:
-            if self.alive():
-                self.set_tun(False, timeout=0.8)
-        except Exception:
-            pass
-        finally:
-            self.stop(timeout=1)
-
-    def alive(self):
-        return self.proc is not None and self.proc.poll() is None
-
-    # ---- controller API
-    def _api(self, path, timeout=2.5, method="GET", body=None):
-        url = f"http://127.0.0.1:{CTRL_PORT}{path}"
-        data = json.dumps(body).encode("utf-8") if body is not None else None
-        req = urllib.request.Request(
-            url,
-            data=data,
-            method=method,
-            headers={"Authorization": f"Bearer {self.secret}", "Content-Type": "application/json"},
-        )
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        with opener.open(req, timeout=timeout) as r:
-            raw = r.read().decode("utf-8") or "{}"
-            return json.loads(raw) if raw.strip() else {}
-
-    def version(self):
-        try:
-            return self._api("/version", timeout=1.5)
-        except Exception:
-            return None
-
-    def wait_ready(self, timeout=20):
-        t0 = time.time()
-        while time.time() - t0 < timeout:
-            if self.version():
-                return True
-            if self.proc is not None and self.proc.poll() is not None:
-                raise RuntimeError("内核启动失败，详见 logs/core.log\n" + self.tail_log())
-            time.sleep(0.15)
-        raise RuntimeError("内核启动超时，详见 logs/core.log\n" + self.tail_log())
-
-    # ---- TUN 热开关（内核常驻的关键）
-    def set_tun(self, on, timeout=6):
-        """不重启内核，直接开关虚拟网卡。"""
-        if on and self._shutdown_event.is_set():
-            raise RuntimeError("程序正在退出")
-        self._api("/configs", timeout=timeout, method="PATCH", body={"tun": {"enable": bool(on)}})
-        if on and self._shutdown_event.is_set():
-            self.stop(timeout=1)
-            raise RuntimeError("程序正在退出")
-        return True
-
-    def tun_on(self):
-        try:
-            return bool((self._api("/configs", timeout=2).get("tun") or {}).get("enable"))
-        except Exception:
-            return False
-
-    def proxies(self):
-        return self._api("/proxies", timeout=3)
-
-    # ---- 节点池 / 选路
-    def provider_nodes(self):
-        """{节点名: 延迟ms}；延迟为 0 表示当前不可用。
-
-        注意：provider 里的节点不会出现在 /proxies 顶层，只能从
-        /providers/proxies 读，且它的延迟就是 provider 健康检查的结果。
-        """
-        d = self._api("/providers/proxies", timeout=3)
-        out = {}
-        for _pid, pv in (d.get("providers") or {}).items():
-            for px in pv.get("proxies") or []:
-                name = px.get("name")
-                if not name:
-                    continue
-                h = px.get("history") or []
-                dl = (h[-1].get("delay") if h else 0) or 0
-                out[name] = dl if 0 < dl < 5000 else 0
-        return out
-
-    def _node_name(self, name):
-        for prefix in self.source_prefixes:
-            if name.startswith(prefix):
-                return name[len(prefix) :]
-        return name
-
-    @staticmethod
-    def region_of(name, priority=None):
-        for _k, disp, pat in regions(priority if priority is not None else [c[0] for c in CATALOG]):
-            if name and re.search(pat, name):
-                return disp
-        return ""
-
-    def _best_in(self, delays, priority=None):
-        """Respect country order first, then choose lowest latency within it."""
-        for _k, disp, pat in regions(self.country_priority if priority is None else priority):
-            cand = [(v, n) for n, v in delays.items() if v and re.search(pat, self._node_name(n))]
-            if cand:
-                v, n = min(cand)
-                return disp, n, v
-        return "", "", None
-
-    def pick_best(self, budget=2.6, need=3, priority=None):
-        policy = normalize_priority(self.country_priority if priority is None else priority)
-        first = regions(policy)[0][1]
-        t0 = time.monotonic()
-        while True:
-            delays = self.provider_nodes()
-            picked = self._best_in(delays, policy)
-            usable = sum(1 for v in delays.values() if v)
-            elapsed = time.monotonic() - t0
-            # Wait the budget before falling to a lower country whose test finished first.
-            if picked[1] and picked[0] == first and (usable >= need or elapsed >= budget * 0.65):
-                return picked
-            if elapsed >= budget:
-                return picked
-            time.sleep(0.1)
-
-    def select_node(self, name):
-        if not name:
-            return False
-        q = urllib.parse.quote(name, safe="")
-        g = urllib.parse.quote(MAIN_GROUP, safe="")
-        self._api(f"/proxies/{g}", timeout=4, method="PUT", body={"name": name})
-        now = (self.proxies().get("proxies") or {}).get(MAIN_GROUP, {}).get("now")
-        return now == name
-
-    def warm_ai(self):
-        """后台触发一次 AI 出口的健康检查，等用户真开 ChatGPT 时已经选好。"""
-        try:
-            g = urllib.parse.quote(AI_GROUP, safe="")
-            u = urllib.parse.quote(AI_TEST_URL, safe="")
-            self._api(f"/proxies/{g}/delay?timeout=4000&url={u}", timeout=12)
-            return True
-        except Exception:
-            return False
-
-    def state(self):
-        """返回 (region_display, node_name, delay_ms, counts, ok)。"""
-        data = self.proxies()
-        allp = data.get("proxies") or {}
-        node = (allp.get(MAIN_GROUP) or {}).get("now") or ""
-        region = self.region_of(self._node_name(node), self.country_priority)
-        try:
-            delays = self.provider_nodes()
-        except Exception:
-            delays = {}
-        counts = {}
-        for _k, disp, pat in regions(self.country_priority):
-            counts[disp] = sum(1 for n in delays if re.search(pat, self._node_name(n)))
-        return region, node, delays.get(node) or None, counts, bool(node)
-
-    def tail_log(self, n=25):
-        try:
-            with open(self.log_path, "rb") as f:
-                f.seek(0, os.SEEK_END)
-                size = f.tell()
-                f.seek(max(0, size - 6000))
-                lines = f.read().decode("utf-8", "replace").splitlines()
-            return "\n".join(lines[-n:])
-        except Exception:
-            return ""
-
-
-# ------------------------------------------------------------------ helpers
-def probe_via_mixed(timeout=8):
-    """从本机混合端口发一次探测，走的就是当前选中的节点 —— 用它判断线路是否还活着。"""
-    proxy = f"http://127.0.0.1:{MIXED_PORT}"
-    opener = urllib.request.build_opener(
-        urllib.request.ProxyHandler({"http": proxy, "https": proxy})
-    )
-    try:
-        req = urllib.request.Request(TEST_URL, method="HEAD")
-        with opener.open(req, timeout=timeout) as r:
-            return 200 <= r.status < 400
-    except Exception:
-        return False
-
-
-def is_admin():
+CTRL_PORT = 9091
+VALID_MODES = ("rule", "global", "direct")
+GROUP_TYPES = {"Selector", "URLTest", "Fallback", "LoadBalance", "Relay"}
+BUILTINS = {"DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE"}
+DEFAULT_DELAY_URL = "http://www.gstatic.com/generate_204"
+VERGE_UA = "clash-verge/v2.4.2"
+
+# Keys that conflict with our managed mixed-port / controller on Windows.
+STRIPPED_PROFILE_KEYS = (
+    "port",
+    "socks-port",
+    "redir-port",
+    "tproxy-port",
+    "external-controller-unix",
+    "external-controller-pipe",
+)
+
+
+def is_admin() -> bool:
     if os.name != "nt":
-        return True
+        return os.geteuid() == 0
     try:
-        import ctypes
-
         return bool(ctypes.windll.shell32.IsUserAnAdmin())
     except Exception:
         return False
 
 
-def elevate_and_run(script, args=""):
-    """以管理员身份重启自身（优先使用 pythonw，避免弹黑框）。"""
-    if os.name != "nt":
-        return False
-    exe = sys.executable
-    pyw = os.path.join(os.path.dirname(exe), "pythonw.exe")
-    if os.path.basename(exe).lower() == "python.exe" and os.path.exists(pyw):
-        exe = pyw
-    try:
-        import ctypes
-
-        params = (
-            args if getattr(sys, "frozen", False) else f'"{script}"' + (f" {args}" if args else "")
-        )
-        rc = ctypes.windll.shell32.ShellExecuteW(None, "runas", exe, params, APP_DIR, 1)
-        return rc > 32
-    except Exception:
-        return False
+def core_path() -> str:
+    return os.path.join(ROOT, "core", "verge-mihomo.exe")
 
 
-def running_conflicts():
-    """检测会抢网卡的其它代理客户端。"""
-    names = []
-    try:
-        out = subprocess.run(
-            ["tasklist", "/FO", "CSV", "/NH"],
-            capture_output=True,
-            text=True,
-            encoding="mbcs",
-            errors="replace",
-            creationflags=_no_window(),
-        ).stdout.lower()
-    except Exception:
-        return names
-    for proc, label in (
-        ("clash-verge.exe", "Clash Verge"),
-        ("verge-mihomo.exe", "Clash Verge 内核"),
-    ):
-        if proc in out:
-            names.append(label)
-    return names
+def ensure_runtime_dir() -> str:
+    os.makedirs(PROFILES_DIR, exist_ok=True)
+    # Seed GeoIP / GeoSite / MMDB databases from bundled clash_engine/data, core/,
+    # and Clash Verge Rev's AppData directory if present so mihomo never blocks on
+    # downloading geoip.metadb from GitHub before the proxy is up.
+    appdata = os.environ.get("APPDATA") or ""
+    search_dirs = [
+        os.path.join(ROOT, "data"),
+        os.path.join(ROOT, "core"),
+    ]
+    if appdata:
+        search_dirs.append(os.path.join(appdata, "io.github.clash-verge-rev.clash-verge-rev"))
 
-
-if __name__ == "__main__":
-    # 自检：生成配置并做 -t 语法校验
-    import argparse
-
-    ap = argparse.ArgumentParser()
-    ap.add_argument(
-        "--source-url", action="append", default=None, help="订阅链接，可重复传入以合并多个订阅"
+    db_names = (
+        "GeoIP.dat",
+        "GeoSite.dat",
+        "geoip.dat",
+        "geosite.dat",
+        "Country.mmdb",
+        "country.mmdb",
+        "ASN.mmdb",
     )
-    ap.add_argument(
-        "--source-file", action="append", default=None, help="本地订阅 YAML，可重复传入"
-    )
-    ap.add_argument("--settings", action="store_true", help="使用 settings.json 里已保存的订阅源")
-    ap.add_argument("--test", action="store_true")
-    a = ap.parse_args()
+    for src_dir in search_dirs:
+        if not os.path.isdir(src_dir):
+            continue
+        for name in db_names:
+            src = os.path.join(src_dir, name)
+            dst = os.path.join(RUNTIME_DIR, name)
+            if os.path.isfile(src) and not os.path.isfile(dst):
+                try:
+                    shutil.copy2(src, dst)
+                except OSError:
+                    pass
+    return RUNTIME_DIR
 
-    if a.settings:
-        srcs = normalize_sources(load_settings())
+
+def default_settings() -> dict:
+    return {
+        "sources": [],
+        "source": None,
+        "country_priority": list(DEFAULT_PRIORITY),
+        "direct_cn": True,
+        "proxy_mode": "rule",
+        "tun_mode": True,
+        "allow_lan": False,
+        "system_proxy_bypass": "",
+        "selected_nodes": {},
+    }
+
+
+def valid_source(source) -> bool:
+    if not isinstance(source, dict):
+        return False
+    kind = source.get("type")
+    if kind == "http":
+        url = str(source.get("url") or "").strip()
+        return url.startswith(("http://", "https://"))
+    if kind == "file":
+        return bool(str(source.get("path") or "").strip())
+    return False
+
+
+def source_key(source: dict) -> str:
+    if not isinstance(source, dict):
+        return ""
+    if source.get("type") == "http":
+        return "http:" + str(source.get("url") or "").strip()
+    if source.get("type") == "file":
+        return "file:" + str(source.get("path") or "").strip()
+    return ""
+
+
+def subscription_url(source: dict) -> str:
+    if isinstance(source, dict) and source.get("type") == "http":
+        return str(source.get("url") or "").strip()
+    return ""
+
+
+def source_path(path: str) -> str:
+    return os.path.abspath(os.path.expanduser(str(path or "").strip()))
+
+
+def normalize_sources(raw_sources=None, legacy_source=None) -> list[dict]:
+    if isinstance(raw_sources, dict):
+        legacy_source = raw_sources.get("source")
+        raw_sources = raw_sources.get("sources")
+    items = []
+    seen = set()
+    candidates = list(raw_sources) if isinstance(raw_sources, list) else []
+    if legacy_source and valid_source(legacy_source):
+        candidates.append(legacy_source)
+    for item in candidates:
+        if not valid_source(item):
+            continue
+        key = source_key(item)
+        if key in seen:
+            continue
+        seen.add(key)
+        entry = dict(item)
+        entry["enabled"] = bool(entry.get("enabled", True))
+        items.append(entry)
+    return items
+
+
+def active_source(settings: dict) -> dict | None:
+    sources = normalize_sources(settings.get("sources"), settings.get("source"))
+    for item in sources:
+        if item.get("enabled", True):
+            return item
+    return sources[0] if sources else None
+
+
+def load_settings() -> dict:
+    data = default_settings()
+    try:
+        with open(SETTINGS_PATH, "r", encoding="utf-8") as fh:
+            raw = json.load(fh)
+        if isinstance(raw, dict):
+            data.update(raw)
+    except (OSError, json.JSONDecodeError):
+        pass
+    data["sources"] = normalize_sources(data.get("sources"), data.get("source"))
+    data["country_priority"] = normalize_priority(data.get("country_priority"))
+    data["direct_cn"] = bool(data.get("direct_cn", True))
+    mode = str(data.get("proxy_mode") or "rule").strip().lower()
+    data["proxy_mode"] = mode if mode in VALID_MODES else "rule"
+    data["tun_mode"] = bool(data.get("tun_mode", True))
+    data["allow_lan"] = bool(data.get("allow_lan", False))
+    data["system_proxy_bypass"] = str(data.get("system_proxy_bypass") or "")
+    if not isinstance(data.get("selected_nodes"), dict):
+        data["selected_nodes"] = {}
+    return data
+
+
+def save_settings(settings: dict) -> dict:
+    merged = default_settings()
+    if isinstance(settings, dict):
+        merged.update(settings)
+    merged["sources"] = normalize_sources(merged.get("sources"), merged.get("source"))
+    merged["country_priority"] = normalize_priority(merged.get("country_priority"))
+    mode = str(merged.get("proxy_mode") or "rule").strip().lower()
+    merged["proxy_mode"] = mode if mode in VALID_MODES else "rule"
+    merged["tun_mode"] = bool(merged.get("tun_mode", False))
+    merged["allow_lan"] = bool(merged.get("allow_lan", False))
+    merged["system_proxy_bypass"] = str(merged.get("system_proxy_bypass") or "")
+    if not isinstance(merged.get("selected_nodes"), dict):
+        merged["selected_nodes"] = {}
+    os.makedirs(os.path.dirname(SETTINGS_PATH), exist_ok=True)
+    tmp = SETTINGS_PATH + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(merged, fh, ensure_ascii=False, indent=2)
+    os.replace(tmp, SETTINGS_PATH)
+    return merged
+
+
+def detect_region(node_name: str) -> str:
+    """Infer a human-readable Chinese region label from a proxy node name."""
+    name = str(node_name or "").strip()
+    if not name or name in BUILTINS:
+        return ""
+    for code, label, _ in CATALOG:
+        if re.search(country_pattern(code), name):
+            return label
+    return ""
+
+
+def _profile_cache_path(source: dict) -> str:
+    ensure_runtime_dir()
+    digest = hashlib.sha256(source_key(source).encode("utf-8")).hexdigest()[:16]
+    return os.path.join(PROFILES_DIR, f"profile_{digest}.yaml")
+
+
+def _try_parse_clash_yaml(raw_text: str) -> dict | None:
+    """Parse raw text (or base64-wrapped YAML) into a Clash config mapping."""
+    text = (raw_text or "").lstrip("\ufeff").strip()
+    if not text:
+        return None
+    for candidate in (text, _try_base64_decode(text)):
+        if not candidate:
+            continue
+        try:
+            parsed = yaml.safe_load(candidate)
+        except yaml.YAMLError:
+            continue
+        if isinstance(parsed, dict) and any(
+            k in parsed for k in ("proxies", "proxy-groups", "proxy-providers", "rules")
+        ):
+            return parsed
+    return None
+
+
+def _try_base64_decode(text: str) -> str:
+    compact = "".join(text.split())
+    if len(compact) < 16 or ":" in compact[:40]:
+        return ""
+    padded = compact + "=" * (-len(compact) % 4)
+    try:
+        decoded = base64.b64decode(padded, validate=True).decode("utf-8")
+        return decoded
+    except Exception:
+        return ""
+
+
+def _download_subscription(url: str, timeout: float = 15.0) -> str:
+    """Download subscription text directly (bypassing any stale system proxy first)."""
+    req = urllib.request.Request(url, headers={"User-Agent": VERGE_UA})
+    direct_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with direct_opener.open(req, timeout=timeout) as resp:
+            return resp.read().decode("utf-8", errors="replace")
+    except Exception as first_err:
+        # If direct download failed (e.g. blocked subscription domain), retry via local proxy if up.
+        try:
+            proxy_opener = urllib.request.build_opener(
+                urllib.request.ProxyHandler(
+                    {"http": f"http://127.0.0.1:{MIXED_PORT}", "https": f"http://127.0.0.1:{MIXED_PORT}"}
+                )
+            )
+            with proxy_opener.open(req, timeout=timeout) as resp:
+                return resp.read().decode("utf-8", errors="replace")
+        except Exception:
+            raise first_err
+
+
+def load_profile_config(source: dict, force_refresh: bool = False) -> dict | None:
+    """Load and parse a subscription profile as a Clash YAML dict (with local cache)."""
+    if not valid_source(source):
+        return None
+    kind = source.get("type")
+    if kind == "file":
+        path = str(source.get("path") or "").strip()
+        if not os.path.isfile(path):
+            raise FileNotFoundError(f"订阅文件不存在: {path}")
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            return _try_parse_clash_yaml(fh.read())
+
+    cache_path = _profile_cache_path(source)
+    if not force_refresh and os.path.isfile(cache_path):
+        try:
+            with open(cache_path, "r", encoding="utf-8", errors="replace") as fh:
+                cached = _try_parse_clash_yaml(fh.read())
+            if cached is not None:
+                return cached
+        except OSError:
+            pass
+
+    url = str(source.get("url") or "").strip()
+    try:
+        raw = _download_subscription(url)
+    except Exception:
+        if os.path.isfile(cache_path):
+            with open(cache_path, "r", encoding="utf-8", errors="replace") as fh:
+                cached = _try_parse_clash_yaml(fh.read())
+            if cached is not None:
+                return cached
+        raise
+
+    parsed = _try_parse_clash_yaml(raw)
+    if parsed is not None:
+        try:
+            tmp = cache_path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                fh.write(raw)
+            os.replace(tmp, cache_path)
+        except OSError:
+            pass
+    return parsed
+
+
+def build_fallback_provider_config(settings: dict) -> dict:
+    """Fallback Clash config using proxy-providers when a subscription isn't full Clash YAML."""
+    src = active_source(settings)
+    if not src:
+        raise ValueError("未配置代理订阅源")
+    provider: dict = {
+        "type": src["type"],
+        "path": "./providers/sub.yaml",
+        "health-check": {
+            "enable": True,
+            "url": DEFAULT_DELAY_URL,
+            "interval": 300,
+        },
+    }
+    if src["type"] == "http":
+        provider["url"] = src["url"]
+        provider["interval"] = 3600
+        provider["header"] = {"User-Agent": [VERGE_UA]}
     else:
-        srcs = [{"type": "http", "url": u} for u in (a.source_url or [])]
-        srcs += [{"type": "file", "path": p} for p in (a.source_file or [])]
-    if not srcs:
-        srcs = normalize_sources(load_settings())
+        provider["path"] = src["path"]
 
-    print("sources:", [s.get("label") or s.get("path") or s.get("url") for s in srcs])
-    c = Core()
-    c.write_config(srcs, direct_cn=False)
-    print("config written:", CONFIG_PATH)
-    if a.test:
-        r = subprocess.run(
-            [CORE_EXE, "-t", "-d", DATA_DIR, "-f", CONFIG_PATH],
+    rules = [
+        "IP-CIDR,127.0.0.0/8,DIRECT,no-resolve",
+        "IP-CIDR,192.168.0.0/16,DIRECT,no-resolve",
+        "IP-CIDR,10.0.0.0/8,DIRECT,no-resolve",
+        "IP-CIDR,172.16.0.0/12,DIRECT,no-resolve",
+    ]
+    if settings.get("direct_cn", True):
+        rules.append("GEOIP,CN,DIRECT")
+    rules.append("MATCH,节点选择")
+
+    return {
+        "proxy-providers": {"default": provider},
+        "proxy-groups": [
+            {
+                "name": "节点选择",
+                "type": "select",
+                "proxies": ["自动选择", "DIRECT"],
+                "use": ["default"],
+            },
+            {
+                "name": "自动选择",
+                "type": "url-test",
+                "use": ["default"],
+                "url": DEFAULT_DELAY_URL,
+                "interval": 300,
+                "tolerance": 50,
+            },
+        ],
+        "rules": rules,
+    }
+
+
+def _ensure_groups_and_rules(config: dict, settings: dict) -> dict:
+    """Ensure a profile that only defines `proxies` still has usable groups & rules."""
+    has_groups = isinstance(config.get("proxy-groups"), list) and len(config["proxy-groups"]) > 0
+    has_rules = isinstance(config.get("rules"), list) and len(config["rules"]) > 0
+    if not has_groups and isinstance(config.get("proxies"), list) and config["proxies"]:
+        names = [
+            p["name"] for p in config["proxies"] if isinstance(p, dict) and p.get("name")
+        ]
+        if names:
+            config["proxy-groups"] = [
+                {"name": "节点选择", "type": "select", "proxies": ["自动选择", *names, "DIRECT"]},
+                {
+                    "name": "自动选择",
+                    "type": "url-test",
+                    "proxies": names,
+                    "url": DEFAULT_DELAY_URL,
+                    "interval": 300,
+                    "tolerance": 50,
+                },
+            ]
+            has_groups = True
+    if not has_rules and has_groups:
+        primary = config["proxy-groups"][0].get("name", "DIRECT")
+        rules = []
+        if settings.get("direct_cn", True):
+            rules.append("GEOIP,CN,DIRECT")
+        rules.append(f"MATCH,{primary}")
+        config["rules"] = rules
+    return config
+
+
+def merge_verge_config(
+    profile_cfg: dict,
+    settings: dict,
+    secret: str,
+    tun_enable: bool = False,
+) -> dict:
+    """Merge Clash Verge Rev control-plane & runtime settings over a subscription profile.
+
+    Mirrors clash-verge-rev's `IClashTemp::template()` + `enhance::merge_default_config()`:
+    preserves the subscription's `proxies`, `proxy-groups`, `rules`, `rule-providers`,
+    and `proxy-providers` while enforcing safe local ports, external-controller, mode,
+    and TUN configuration.
+    """
+    config = copy.deepcopy(profile_cfg) if isinstance(profile_cfg, dict) else {}
+    config = _ensure_groups_and_rules(config, settings)
+
+    for key in STRIPPED_PROFILE_KEYS:
+        config.pop(key, None)
+
+    mode = str(settings.get("proxy_mode") or "rule").strip().lower()
+    if mode not in VALID_MODES:
+        mode = "rule"
+
+    config["mixed-port"] = MIXED_PORT
+    config["allow-lan"] = bool(settings.get("allow_lan", False))
+    config["mode"] = mode
+    config["log-level"] = "info"
+    config["ipv6"] = True
+    config["unified-delay"] = True
+    # Use bundled GeoIP.dat / GeoSite.dat instead of trying to download geoip.metadb from GitHub.
+    config["geodata-mode"] = True
+    config["external-controller"] = f"127.0.0.1:{CTRL_PORT}"
+    config["secret"] = secret
+
+    profile_section = config.get("profile")
+    if not isinstance(profile_section, dict):
+        profile_section = {}
+    profile_section.setdefault("store-selected", True)
+    profile_section.setdefault("store-fake-ip", True)
+    config["profile"] = profile_section
+
+    existing_tun = config.get("tun") if isinstance(config.get("tun"), dict) else {}
+    tun_cfg = dict(existing_tun)
+    tun_cfg["enable"] = bool(tun_enable)
+    tun_cfg.setdefault("stack", "mixed")
+    tun_cfg.setdefault("auto-route", True)
+    tun_cfg.setdefault("strict-route", False)
+    tun_cfg.setdefault("auto-detect-interface", True)
+    tun_cfg.setdefault("dns-hijack", ["any:53"])
+    config["tun"] = tun_cfg
+
+    return config
+
+
+def _extract_selector_order(config: dict) -> list[str]:
+    groups = config.get("proxy-groups")
+    if not isinstance(groups, list):
+        return []
+    out = []
+    for item in groups:
+        if isinstance(item, dict) and item.get("name"):
+            gtype = str(item.get("type") or "").lower()
+            if gtype == "select":
+                out.append(str(item["name"]))
+    return out
+
+
+class ClashCore:
+    """Manages the bundled verge-mihomo.exe sidecar, REST API, and Windows system proxy."""
+
+    def __init__(self):
+        self.proc: subprocess.Popen | None = None
+        self.secret: str = secrets.token_hex(16)
+        self.generation: int = 0
+        self.sysproxy_active: bool = False
+        self.tun_active: bool = False
+        self._selector_order: list[str] = []
+        self._lock = threading.RLock()
+        self._cleanup_registered = False
+
+    @property
+    def controller_url(self) -> str:
+        return f"http://127.0.0.1:{CTRL_PORT}"
+
+    def is_admin(self) -> bool:
+        return is_admin()
+
+    def is_running(self) -> bool:
+        return self.proc is not None and self.proc.poll() is None
+
+    def _register_atexit(self) -> None:
+        if not self._cleanup_registered:
+            self._cleanup_registered = True
+            atexit.register(self._safe_atexit)
+
+    def _safe_atexit(self) -> None:
+        try:
+            self.stop()
+        except Exception:
+            pass
+
+    def api(self, method: str, path: str, body=None, timeout: float = 5.0):
+        """Send a request to mihomo's external-controller REST API (always bypassing proxies)."""
+        url = f"{self.controller_url}{path}"
+        headers = {"Authorization": f"Bearer {self.secret}"}
+        data = None
+        if body is not None:
+            data = json.dumps(body).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        req = urllib.request.Request(url, data=data, headers=headers, method=method)
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(req, timeout=timeout) as resp:
+            raw = resp.read()
+            if not raw:
+                return {}
+            try:
+                return json.loads(raw.decode("utf-8"))
+            except json.JSONDecodeError:
+                return {"raw": raw.decode("utf-8", errors="replace")}
+
+    def _wait_ready(self, timeout: float = 10.0) -> None:
+        deadline = time.monotonic() + timeout
+        last_err = None
+        while time.monotonic() < deadline:
+            if not self.is_running():
+                code = self.proc.poll() if self.proc else None
+                raise RuntimeError(f"mihomo 内核启动失败（退出码 {code}）")
+            try:
+                self.api("GET", "/version", timeout=1.0)
+                return
+            except Exception as exc:
+                last_err = exc
+                time.sleep(0.15)
+        raise RuntimeError(f"mihomo 控制端口未就绪: {last_err}")
+
+    def validate_config_file(self, config_path: str) -> None:
+        """Validate a YAML config with `verge-mihomo.exe -t`, mirroring clash-verge-rev."""
+        exe = core_path()
+        if not os.path.isfile(exe):
+            raise FileNotFoundError(f"缺少内核文件: {exe}")
+        kwargs = {}
+        if os.name == "nt":
+            kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        proc = subprocess.run(
+            [exe, "-t", "-d", RUNTIME_DIR, "-f", config_path],
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
+            timeout=15,
+            **kwargs,
         )
-        print("exit:", r.returncode)
-        print(r.stdout[-2000:])
-        print(r.stderr[-2000:])
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout or "").strip()
+            lines = [line for line in detail.splitlines() if "level=error" in line or "error" in line.lower()]
+            summary = lines[-1] if lines else (detail.splitlines()[-1] if detail else f"exit={proc.returncode}")
+            raise RuntimeError(f"配置校验失败: {summary}")
+
+    def prepare_runtime_config(
+        self,
+        settings: dict,
+        *,
+        force_refresh: bool = False,
+        tun_enable: bool = False,
+    ) -> str:
+        """Fetch/merge/validate runtime YAML and write `clash-verge.yaml`."""
+        ensure_runtime_dir()
+        src = active_source(settings)
+        if not src:
+            raise ValueError("请先在「代理设置」中添加并启用一条订阅")
+
+        profile_cfg = load_profile_config(src, force_refresh=force_refresh)
+        if profile_cfg is None:
+            profile_cfg = build_fallback_provider_config(settings)
+
+        merged = merge_verge_config(
+            profile_cfg,
+            settings,
+            secret=self.secret,
+            tun_enable=tun_enable,
+        )
+        self._selector_order = _extract_selector_order(merged)
+
+        yaml_text = "# Generated by Clash Verge style engine\n\n" + yaml.safe_dump(
+            merged,
+            allow_unicode=True,
+            sort_keys=False,
+        )
+        check_path = os.path.join(RUNTIME_DIR, CHECK_CONFIG_NAME)
+        runtime_path = os.path.join(RUNTIME_DIR, RUNTIME_CONFIG_NAME)
+        with open(check_path, "w", encoding="utf-8") as fh:
+            fh.write(yaml_text)
+
+        self.validate_config_file(check_path)
+
+        with open(runtime_path, "w", encoding="utf-8") as fh:
+            fh.write(yaml_text)
+        return runtime_path
+
+    def start(self, settings: dict | None = None, *, force_refresh: bool = False) -> None:
+        with self._lock:
+            settings = settings if settings is not None else load_settings()
+            ensure_process_job()
+            self._register_atexit()
+            # Clear any orphaned system proxy left by a previous crashed run.
+            if not self.sysproxy_active:
+                _sysproxy.cleanup_stale_proxy("127.0.0.1", MIXED_PORT)
+
+            tun_enable = bool(settings.get("tun_mode", True)) and self.is_admin()
+            config_path = self.prepare_runtime_config(
+                settings,
+                force_refresh=force_refresh,
+                tun_enable=tun_enable,
+            )
+
+            if self.is_running():
+                try:
+                    self.api("PUT", "/configs?force=true", {"path": config_path}, timeout=10.0)
+                    self.tun_active = tun_enable
+                    self._restore_selected_nodes(settings)
+                    return
+                except Exception:
+                    self._terminate_process()
+
+            exe = core_path()
+            if not os.path.isfile(exe):
+                raise FileNotFoundError(f"缺少内核文件: {exe}")
+
+            self._wait_port_free(CTRL_PORT)
+            kwargs = {
+                "stdout": subprocess.DEVNULL,
+                "stderr": subprocess.DEVNULL,
+                "cwd": RUNTIME_DIR,
+            }
+            if os.name == "nt":
+                kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+
+            self.proc = subprocess.Popen(
+                [exe, "-d", RUNTIME_DIR, "-f", config_path],
+                **kwargs,
+            )
+            self.generation += 1
+            self._wait_ready()
+            self.tun_active = tun_enable
+            self._restore_selected_nodes(settings)
+
+    def _wait_port_free(self, port: int, timeout: float = 2.0) -> None:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+                sock.settimeout(0.2)
+                if sock.connect_ex(("127.0.0.1", port)) != 0:
+                    return
+            time.sleep(0.1)
+
+    def _restore_selected_nodes(self, settings: dict) -> None:
+        selected = settings.get("selected_nodes")
+        if not isinstance(selected, dict) or not selected:
+            return
+        try:
+            proxies = self.get_proxies()
+        except Exception:
+            return
+        for group, node in selected.items():
+            info = proxies.get(group)
+            if (
+                isinstance(info, dict)
+                and info.get("type") == "Selector"
+                and node in (info.get("all") or [])
+            ):
+                try:
+                    self.select_node(group, node)
+                except Exception:
+                    pass
+
+    def connect(self, settings: dict | None = None, *, force_refresh: bool = False) -> None:
+        """Start mihomo (if needed) and enable Windows System Proxy (no admin required)."""
+        with self._lock:
+            settings = settings if settings is not None else load_settings()
+            if not self.is_running() or force_refresh:
+                self.start(settings, force_refresh=force_refresh)
+
+            bypass = _sysproxy.format_bypass(
+                use_default=True,
+                custom_bypass=settings.get("system_proxy_bypass", ""),
+            )
+            _sysproxy.enable_system_proxy("127.0.0.1", MIXED_PORT, bypass=bypass)
+            self.sysproxy_active = True
+
+            if settings.get("tun_mode") and self.is_admin() and not self.tun_active:
+                try:
+                    self.api("PATCH", "/configs", {"tun": {"enable": True}})
+                    self.tun_active = True
+                except Exception:
+                    pass
+
+    def disconnect(self) -> None:
+        """Disable Windows System Proxy (and TUN if active) while keeping core warm."""
+        with self._lock:
+            try:
+                _sysproxy.disable_system_proxy()
+            finally:
+                self.sysproxy_active = False
+
+            if self.tun_active and self.is_running():
+                try:
+                    self.api("PATCH", "/configs", {"tun": {"enable": False}})
+                except Exception:
+                    pass
+                self.tun_active = False
+
+    def _terminate_process(self) -> None:
+        proc = self.proc
+        self.proc = None
+        if proc is None:
+            return
+        try:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=3.0)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=2.0)
+        except Exception:
+            pass
+
+    def stop(self) -> None:
+        with self._lock:
+            if self.sysproxy_active or _sysproxy.is_our_proxy(
+                _sysproxy.get_system_proxy(), "127.0.0.1", MIXED_PORT
+            ):
+                try:
+                    _sysproxy.disable_system_proxy()
+                except Exception:
+                    pass
+            self.sysproxy_active = False
+            if self.tun_active and self.is_running():
+                try:
+                    self.api("PATCH", "/configs", {"tun": {"enable": False}}, timeout=2.0)
+                except Exception:
+                    pass
+            self.tun_active = False
+            self._terminate_process()
+
+    def is_connected(self) -> bool:
+        if not self.is_running():
+            return False
+        return bool(self.sysproxy_active or self.tun_active)
+
+    def set_mode(self, mode: str) -> str:
+        mode = str(mode or "rule").strip().lower()
+        if mode not in VALID_MODES:
+            raise ValueError(f"不支持的代理模式: {mode}")
+        if self.is_running():
+            self.api("PATCH", "/configs", {"mode": mode})
+        return mode
+
+    def get_mode(self) -> str:
+        if not self.is_running():
+            return load_settings().get("proxy_mode", "rule")
+        try:
+            cfg = self.api("GET", "/configs", timeout=2.0)
+            mode = str(cfg.get("mode") or "rule").strip().lower()
+            return mode if mode in VALID_MODES else "rule"
+        except Exception:
+            return load_settings().get("proxy_mode", "rule")
+
+    def set_tun(self, enabled: bool) -> bool:
+        enabled = bool(enabled)
+        if enabled and not self.is_admin():
+            raise PermissionError("TUN 模式需要管理员权限；默认的系统代理无需管理员权限即可使用")
+        if self.is_running():
+            self.api("PATCH", "/configs", {"tun": {"enable": enabled}})
+        self.tun_active = enabled if self.is_running() else False
+        return self.tun_active
+
+    def get_proxies(self) -> dict:
+        if not self.is_running():
+            return {}
+        data = self.api("GET", "/proxies", timeout=3.0)
+        return data.get("proxies") or {}
+
+    def primary_group(self, proxies: dict | None = None, mode: str | None = None) -> str:
+        """Select the main user-facing Selector group, Clash Verge Rev style."""
+        proxies = proxies if proxies is not None else self.get_proxies()
+        if not proxies:
+            return ""
+        current_mode = (mode or self.get_mode()).lower()
+        if current_mode == "global" and "GLOBAL" in proxies:
+            return "GLOBAL"
+
+        # Prefer the first Selector group in the loaded profile's order.
+        for name in self._selector_order:
+            info = proxies.get(name)
+            if isinstance(info, dict) and info.get("type") == "Selector":
+                return name
+
+        # Fallback: any Selector group other than GLOBAL.
+        for name, info in proxies.items():
+            if name != "GLOBAL" and isinstance(info, dict) and info.get("type") == "Selector":
+                return name
+
+        return "GLOBAL" if "GLOBAL" in proxies else ""
+
+    def resolve_active_node(
+        self, proxies: dict | None = None, group: str | None = None
+    ) -> tuple[str, str, int | None]:
+        """Follow `now` pointers from the primary group down to the active leaf node."""
+        proxies = proxies if proxies is not None else self.get_proxies()
+        if not proxies:
+            return ("", "", None)
+
+        mode = self.get_mode()
+        if mode == "direct":
+            return ("直连", "DIRECT", None)
+
+        current = group or self.primary_group(proxies, mode=mode)
+        seen = set()
+        while current and current not in seen and current in proxies:
+            seen.add(current)
+            info = proxies[current]
+            if info.get("type") not in GROUP_TYPES:
+                break
+            nxt = info.get("now")
+            if not nxt or nxt in BUILTINS:
+                current = nxt or current
+                break
+            current = nxt
+
+        if not current:
+            return ("", "", None)
+        if current == "DIRECT":
+            return ("直连", "DIRECT", None)
+        if current in BUILTINS:
+            return ("", current, None)
+
+        info = proxies.get(current) or {}
+        delay = _latest_delay(info)
+        region = detect_region(current)
+        return (region, current, delay)
+
+    def list_nodes(self, group: str | None = None) -> tuple[str, str, list[dict]]:
+        """Return `(group_name, current_selection, [{name, type, delay}, ...])`."""
+        proxies = self.get_proxies()
+        target = group or self.primary_group(proxies)
+        if not target or target not in proxies:
+            return ("", "", [])
+        info = proxies[target]
+        current = str(info.get("now") or "")
+        nodes = []
+        for name in info.get("all") or []:
+            node_info = proxies.get(name) or {}
+            nodes.append(
+                {
+                    "name": name,
+                    "type": str(node_info.get("type") or ""),
+                    "delay": _latest_delay(node_info),
+                }
+            )
+        return (target, current, nodes)
+
+    def select_node(self, group: str, node_name: str) -> None:
+        encoded = urllib.parse.quote(group, safe="")
+        self.api("PUT", f"/proxies/{encoded}", {"name": node_name}, timeout=5.0)
+
+    def test_group_delay(
+        self,
+        group: str | None = None,
+        url: str = DEFAULT_DELAY_URL,
+        timeout: int = 5000,
+    ) -> dict:
+        target = group or self.primary_group()
+        if not target:
+            return {}
+        encoded = urllib.parse.quote(target, safe="")
+        query = urllib.parse.urlencode({"url": url, "timeout": timeout})
+        return self.api("GET", f"/group/{encoded}/delay?{query}", timeout=timeout / 1000.0 + 3.0)
+
+    def test_node_delay(
+        self,
+        node_name: str,
+        url: str = DEFAULT_DELAY_URL,
+        timeout: int = 5000,
+    ) -> int | None:
+        encoded = urllib.parse.quote(node_name, safe="")
+        query = urllib.parse.urlencode({"url": url, "timeout": timeout})
+        try:
+            data = self.api(
+                "GET", f"/proxies/{encoded}/delay?{query}", timeout=timeout / 1000.0 + 2.0
+            )
+            delay = data.get("delay")
+            return int(delay) if isinstance(delay, (int, float)) and delay > 0 else None
+        except Exception:
+            return None
+
+    def get_connections_traffic(self) -> tuple[int, int]:
+        if not self.is_running():
+            return (0, 0)
+        try:
+            data = self.api("GET", "/connections", timeout=2.0)
+            return (
+                int(data.get("uploadTotal") or 0),
+                int(data.get("downloadTotal") or 0),
+            )
+        except Exception:
+            return (0, 0)
+
+
+def _latest_delay(proxy_info: dict) -> int | None:
+    history = proxy_info.get("history")
+    if isinstance(history, list) and history:
+        last = history[-1]
+        if isinstance(last, dict):
+            delay = last.get("delay")
+            if isinstance(delay, (int, float)) and delay > 0:
+                return int(delay)
+    return None
+
+
+Core = ClashCore

@@ -76,7 +76,6 @@ _ROW_DEFAULT_PATHS: dict[str, str | tuple[str, float]] = {
     "egg_enabled": "menu_easter_egg.enabled",
     "egg_title": "menu_easter_egg.title",
     "egg_hint": "menu_easter_egg.hint",
-    "network_info_menu": "network_info_menu_enabled",
     # 互动
     "self_talk": "self_talk_enabled",
     "click_sound": "click_sound_enabled",

@@ -88,6 +88,12 @@ QFrame#message-surface[state="error"] {
 }
 QFrame#message-surface[state="error"] QLabel#bubble-body { color: #7f2e29; font-weight: 600; }
 QFrame#message-attachments { background: transparent; border: none; }
+QFrame#message-image-thumb {
+    background: transparent;
+    border: 1px solid #d7e0ee;
+    border-radius: 8px;
+}
+QLabel#message-image-thumb-canvas { background: transparent; border: none; }
 QFrame#message-attachment-chip {
     min-height: 26px; max-height: 28px;
     border: 1px solid #d7e0ee; border-radius: 10px;
