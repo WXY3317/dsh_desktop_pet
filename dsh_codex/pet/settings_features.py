@@ -33,15 +33,14 @@ log = logging.getLogger(__name__)
 
 #: 「推荐套件」：一键勾上的模块（纯 UI 捷径，改的就是 pending 集）。
 RECOMMENDED_SUITE: tuple[str, ...] = (
-    "divination", "festival", "voice", "chat",
+    "divination", "chat", "dynamic_island",
 )
 
 #: 顶部说明条（如实写：本页改动重启才生效，本次运行不受影响）。
 INFO_LINE = "勾选的功能重启桌宠后生效；没勾的功能不会出现菜单和设置，后台也不会运行。"
 RESTART_NOTE = "重启后生效：本页的改动只写进配置，重启桌宠后才生效；当前正在运行的功能不受影响。"
 CORE_NOTE = ("始终开启的核心能力（不可关闭）：动画播放与素材角色、拖拽/点击/碰撞/弹弓互动、"
-             "自言自语（文字气泡）、多桌宠、全局快捷键、菜单自定义、设置与更新。"
-             "直播捕获与跨屏是既有设置项，以卡片形式列在下方（可关闭）。")
+             "自言自语（文字气泡）、多桌宠、全局快捷键、菜单自定义、设置与更新。")
 
 
 def _badge_text(spec) -> str:

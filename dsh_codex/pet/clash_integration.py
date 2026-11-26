@@ -419,7 +419,8 @@ class ClashService(QObject):
         if not matches:
             raise RuntimeError(f"当前订阅中没有「{label}」可用节点，已保留当前线路")
 
-        # Actively probe all matching nodes in parallel so we always pick the fastest one.
+        # Two-pass concurrent latency probe: pass 1 filters & warms TLS/VLESS,
+        # pass 2 confirms the top candidates to eliminate cold-start jitter.
         if len(matches) == 1:
             target = matches[0]["name"]
             self.engine.test_node_delay(target, timeout=3000)
@@ -434,7 +435,25 @@ class ClashService(QObject):
             live_ok = [(name, d) for name, d, _ in probed if isinstance(d, (int, float)) and d > 0]
             if live_ok:
                 live_ok.sort(key=lambda item: item[1])
-                target = live_ok[0][0]
+                top = [name for name, _ in live_ok[:3]]
+                if len(top) > 1:
+                    with ThreadPoolExecutor(max_workers=len(top)) as pool:
+                        confirmed = list(
+                            pool.map(
+                                lambda n: (n, self.engine.test_node_delay(n, timeout=3000)),
+                                top,
+                            )
+                        )
+                    confirmed_ok = [
+                        (n, d) for n, d in confirmed if isinstance(d, (int, float)) and d > 0
+                    ]
+                    if confirmed_ok:
+                        confirmed_ok.sort(key=lambda item: item[1])
+                        target = confirmed_ok[0][0]
+                    else:
+                        target = live_ok[0][0]
+                else:
+                    target = live_ok[0][0]
             else:
                 cached_ok = [
                     (name, d) for name, _, d in probed if isinstance(d, (int, float)) and d > 0

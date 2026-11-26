@@ -60,7 +60,7 @@ CTRL_PORT = 9091
 VALID_MODES = ("rule", "global", "direct")
 GROUP_TYPES = {"Selector", "URLTest", "Fallback", "LoadBalance", "Relay"}
 BUILTINS = {"DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE"}
-DEFAULT_DELAY_URL = "http://www.gstatic.com/generate_204"
+DEFAULT_DELAY_URL = "https://www.gstatic.com/generate_204"
 VERGE_UA = "clash-verge/v2.4.2"
 
 # Keys that conflict with our managed mixed-port / controller on Windows.

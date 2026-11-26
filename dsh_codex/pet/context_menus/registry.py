@@ -253,26 +253,6 @@ class MenuActionRegistry:
             ),
             "chat": MenuActionSpec(_build_chat, _callback_available("on_open_chat")),
             "animations_hub": MenuActionSpec(_build_animations),
-            "music_pause": MenuActionSpec(add_music_pause, _music_lyric_configured),
-            "music_next": MenuActionSpec(add_music_next, _music_lyric_configured),
-            "music_prev": MenuActionSpec(add_music_prev, _music_lyric_configured),
-            "music_quit": MenuActionSpec(add_music_quit, _music_lyric_configured),
-            "music_lyric_align": MenuActionSpec(
-                add_music_lyric_align,
-                _music_lyric_configured,
-                enabled=_music_align_ready,
-                disabled_reason=MUSIC_ALIGN_DISABLED_REASON,
-            ),
-            "music_open_netease": MenuActionSpec(add_music_open_netease),
-            "music_open_qqmusic": MenuActionSpec(add_music_open_qqmusic),
-            # 酷狗 / 汽水与上面两条同源：同一个建造器 + 同一个启动 worker，只有
-            # player_key 不同。可用性一律 True（入口位置由布局树保留），装没装由
-            # 运行时启用态表达（CONTEXT.md：Runtime Disabled 保留位置 + 解释原因）。
-            "music_open_kugou": MenuActionSpec(add_music_open_kugou),
-            "music_open_soda": MenuActionSpec(add_music_open_soda),
-            # 平台门在 menu_layout 的 available_actions 过滤里生效（非 Windows
-            # 整条不出现）；builder 自身也有同一道门，legacy 扁平布局直接调它。
-            "memory_trim": MenuActionSpec(add_memory_trim, _memory_trim_available),
             "balance": MenuActionSpec(add_balance, _callback_available("on_show_balance")),
             # WorkBuddy 积分与 DeepSeek 余额并列但**互不依赖**：前者读本机
             # WorkBuddy 登录态（pet/workbuddy_credit.py），后者读 DeepSeek API Key。
@@ -280,14 +260,6 @@ class MenuActionRegistry:
             "workbuddy_balance": MenuActionSpec(
                 add_workbuddy_balance,
                 _callback_available("on_show_workbuddy_balance"),
-            ),
-            # harness 属系统工具模块：可用性按**构建变体能力**判（no-chat 变体
-            # 不出场是既有语义，test_sprite_menu_parity 钉着），不再误绑 chat 的
-            # 运行回调——chat 模块停用时它照常出现，模块显隐归功能投影
-            # （system_tools）负责。
-            "harness": MenuActionSpec(
-                add_harness,
-                lambda pet: bool(getattr(pet, "chat_build_capable", True)),
             ),
             "deepseek_web": MenuActionSpec(lambda menu, pet: add_deepseek_web(menu)),
             "chatgpt_web": MenuActionSpec(lambda menu, pet: add_chatgpt_web(menu)),

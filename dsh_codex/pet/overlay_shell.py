@@ -1098,18 +1098,8 @@ class OverlayShell(QObject):
         # wrapper、或建壳期直接传入的屏对象）以它为唯一屏：活动区塌成空集比
         # "少认一块屏"更糟。
         self._screen_list = self._seed_screens(self._initial_screen)
-        # 允许桌宠跨屏（主配置全局键、**重启级**）：进程内快照一次，运行期不重读
-        # ——设置页改的是磁盘，勾一下就让正在跑的进程多出/收掉一块活动区不是这个
-        # 开关的语义（与 stream_capture_mode 同口径）。关闭时：窗仍铺满整个虚拟
-        # 桌面，但活动区只剩启动时选定的那块屏（见 ``_activity_rects`` /
-        # ``_restore_screen`` / ``move_sprite_to_screen``）。
-        # 跨屏模块未激活（功能页）与配置关闭同义：活动区只剩家屏。
-        from . import feature_activation as _fa
-
-        self._cross_screen_allowed = (
-            bool(self._config.get("allow_cross_screen", False))
-            and _fa.is_active("cross_screen")
-        )
+        # 默认始终允许桌宠跨屏（设置页已移除该开关）。
+        self._cross_screen_allowed = True
         self._sprite_factory = sprite_factory or (
             lambda lib, pos, scale: PetSprite(lib, pos=pos, scale=scale))
         self._started = False

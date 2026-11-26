@@ -136,14 +136,8 @@ def build_self_talk_rows(dialog) -> list[SettingRow]:
     ]
 
 
-def build_interaction_domain(dialog) -> QWidget:
-    """「互动」域整页：一个页内任务标签容器（四个标签各含自己的组）。
-
-    组名 ``输入`` / ``点击反馈`` / ``自言自语`` / ``天气`` / ``抽签`` 保持不变——
-    它们是对外契约，既有用例（test_menu_layout / test_desktop_pet_features /
-    test_requested_regressions / test_settings_interaction_tabs）按组名硬编码断言。
-    """
-    tabs = SettingsTabContainer(dialog)
+def add_interaction_tabs(dialog, tabs: SettingsTabContainer) -> SettingsTabContainer:
+    """将「互动」各标签页（点击与音效 / 自言自语 / 趣味）挂载到指定标签容器。"""
     tabs.addTab(
         TAB_KEYS[0],
         TAB_LABELS[0],
@@ -177,3 +171,8 @@ def build_interaction_domain(dialog) -> QWidget:
     if _fa.is_active("divination"):
         tabs.addTab(TAB_KEYS[2], TAB_LABELS[2], build_divination_tab(dialog))
     return tabs
+
+
+def build_interaction_domain(dialog) -> QWidget:
+    """兼容入口：独立构造含互动标签页的容器。"""
+    return add_interaction_tabs(dialog, SettingsTabContainer(dialog))

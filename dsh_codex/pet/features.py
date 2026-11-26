@@ -33,17 +33,13 @@ from typing import Iterable, NamedTuple
 #: 功能页的分组（顺序即 `all_features()` 组内排序的依据）。
 #: 分组只影响卡片落在哪一栏，与门控无关——模块的可运行性只看 `requires`。
 CATEGORY_LIFE = "生活"
-CATEGORY_VOICE = "声音"
 CATEGORY_INTELLIGENCE = "智能"
 CATEGORY_LINK = "联动"
-CATEGORY_SYSTEM = "系统"
 #: 分组全集（新增分组必须登记在这里，否则 `all_features()` 排到末尾）。
 CATEGORY_ORDER: tuple[str, ...] = (
     CATEGORY_LIFE,
-    CATEGORY_VOICE,
     CATEGORY_INTELLIGENCE,
     CATEGORY_LINK,
-    CATEGORY_SYSTEM,
 )
 
 #: 批次（SPEC §3 的分批就是实施与评审顺序）：1=天气/抽签/待办/节日，
@@ -103,7 +99,7 @@ class FeatureSpec:
 #:
 #: 把它登记成白名单而不是编一个假的动作 id：编出来的 id 在注册表里查不到，
 #: 门控会静默失效（菜单编辑器里也点不到），比空着更危险。
-MENU_LESS_FEATURES = frozenset({"file_interpret", "stream_capture", "cross_screen"})
+MENU_LESS_FEATURES = frozenset()
 
 
 # ---------------------------------------------------------------- 模块清单
@@ -139,53 +135,7 @@ FEATURES: dict[str, FeatureSpec] = {
         batch=BATCH_FIRST,
         entry_names=("「抽支签」",),
     ),
-    # 音乐 music —— ENTRY-INVENTORY §音乐
-    #   菜单：registry.py:327-343（9 个注册动作）。`music`「音乐」子菜单容器只是
-    #         布局节点（menu_templates/modern-default-v1.json:15-26），不在注册表
-    #         SPECS 里，所以不登记为 menu_action_id。
-    #   配置：config.py:1163-1184（9 键，全全局键）
-    "music": FeatureSpec(
-        id="music",
-        name="音乐",
-        desc="跟着音乐唱歌、显示同步歌词，并能联动常见播放器。",
-        category=CATEGORY_VOICE,
-        search_aliases=("音乐", "唱歌", "歌词", "播放器", "foobar", "music", "lyrics"),
-        requires=(),
-        optional_deps=(),
-        menu_action_ids=(
-            "music_pause",
-            "music_next",
-            "music_prev",
-            "music_quit",
-            "music_lyric_align",
-            "music_open_netease",
-            "music_open_qqmusic",
-            "music_open_kugou",
-            "music_open_soda",
-        ),
-        config_keys=(
-            "music_sing_enabled",
-            "music_sing_grace_seconds",
-            "music_lyric_enabled",
-            "music_lyric_lead_seconds",
-            "music_lyric_cache_limit",
-            "music_browser_media_enabled",
-            "foobar_lyrics_enabled",
-            "foobar_title_format",
-            "music_player_paths",
-        ),
-        needs_network=True,  # 取词三源并发（pet/music_lyric.py:772-775）
-        needs_paid=False,
-        needs_external_process=True,  # 拉起外部播放器（shared.py:1237-1242）
-        batch=BATCH_SECOND,
-        entry_names=("「音乐」子菜单（唱歌/歌词/播放器）",),
-    ),
     # ============================================================ 第三批：智能
-    # AI 对话 chat —— ENTRY-INVENTORY §AI 对话
-    #   菜单：registry.py:303（chat）
-    #   配置：config.py:414-445（`chat` 整棵字典：provider/历史预算/联网搜索）
-    #         + config.py:1206-1216、1254-1256（聊天窗 UI 键）+ 1327（hotkey_open_chat）
-    #   chat 不依赖 voice（SPEC §3：免打扰/音频是被别人消费的通道，不是它的前置）。
     "chat": FeatureSpec(
         id="chat",
         name="AI 对话",
@@ -213,44 +163,12 @@ FEATURES: dict[str, FeatureSpec] = {
             "hotkey_open_chat",
         ),
         needs_network=True,
-        needs_paid=True,  # 主路径必须自备模型服务凭据
+        needs_paid=True,
         needs_external_process=False,
         batch=BATCH_THIRD,
         entry_names=("「AI 对话」聊天窗口与快捷聊天",),
     ),
-    # 文件解读 file_interpret —— ENTRY-INVENTORY §文件解读
-    #   菜单：**无**（唯一入口是拖文件，见 MENU_LESS_FEATURES）
-    #   配置：config.py:397-404（`file_interpret` 字典：enabled / progress_interval_seconds）
-    #   硬依赖 chat：它自建 ChatService（file_interpret.py:236-296），chat 缺失时
-    #   只降级成一句气泡（:236-244）——所以模块层面是硬依赖，不是可选增强。
-    "file_interpret": FeatureSpec(
-        id="file_interpret",
-        name="文件解读",
-        desc="把文件拖到桌宠身上，让它读一遍并告诉你里面写了什么。",
-        category=CATEGORY_INTELLIGENCE,
-        search_aliases=("文件解读", "拖文件", "读文件", "文件识别", "file", "document"),
-        requires=("chat",),
-        optional_deps=(),
-        menu_action_ids=(),
-        config_keys=(
-            "file_interpret.enabled",
-            "file_interpret.progress_interval_seconds",
-        ),
-        needs_network=True,
-        needs_paid=True,  # 复用 chat 的 provider
-        needs_external_process=False,
-        batch=BATCH_THIRD,
-        entry_names=("拖文件到桌宠身上解读",),
-    ),
     # ============================================================ 第三批：联动
-    # Agent 联动 agent_link —— ENTRY-INVENTORY §agent_link
-    #   菜单：registry.py:363（agent_link）；消费统计 agent_cost 按清单归属本模块
-    #         （registry.py:326，恒可用），位置在「桌宠控制」子菜单。
-    #   配置：config.py:253-272（`agent_link` 字典，14 个子键）
-    #         + config.py:1185（agent_cost_enabled）+ config.py:1204（pnpm_bin，与
-    #         系统工具的 Harness 共用）
-    #   needs_network：监视器本身只读本地，但消费统计线程会直接拉余额
-    #   （agent_link.py:5547-5579），所以记 True。
     "agent_link": FeatureSpec(
         id="agent_link",
         name="接入 AI（后台）",
@@ -280,7 +198,7 @@ FEATURES: dict[str, FeatureSpec] = {
         ),
         needs_network=True,
         needs_paid=False,
-        needs_external_process=True,  # 装桥走 pnpm 子进程（agent_link.py:2622-2711）
+        needs_external_process=True,
         batch=BATCH_THIRD,
         entry_names=("设置「接入 AI」、CrossPet 状态桥",),
     ),
@@ -327,69 +245,6 @@ FEATURES: dict[str, FeatureSpec] = {
         entry_names=("桌面胶囊（灵动岛）、「DeepSeek 余额」「网络信息」",),
     ),
     # ============================================================ 第四批：工具
-    # 直播捕获 stream_capture —— 重启级渲染拓扑开关（legacy 单窗供 OBS 捕获）。
-    #   不是服务，关闭无后台成本；模块化藏的是设置行与切换入口（设置页 clutter 治理）。
-    #   现有捕获模式用户经迁移基线继承本模块，行为不变；停用后拓扑判定按未开启处理。
-    "stream_capture": FeatureSpec(
-        id="stream_capture",
-        name="直播捕获",
-        desc="让 OBS 等直播软件能单独捕获桌宠窗口（兼容模式，重启后生效）。",
-        category=CATEGORY_SYSTEM,
-        search_aliases=("直播", "捕获", "OBS", "推流", "capture", "stream"),
-        requires=(),
-        optional_deps=(),
-        menu_action_ids=(),
-        config_keys=("stream_capture_mode",),
-        needs_network=False,
-        needs_paid=False,
-        needs_external_process=False,
-        batch=BATCH_TOOLS,
-        entry_names=("常规页「直播捕获（高级）」与捕获兼容模式",),
-    ),
-    # 多屏跨屏 cross_screen —— 多显示器活动区开关（默认关、重启级、进程快照）。
-    #   同样无后台成本；藏的是设置行。既有跨屏用户经迁移基线继承，行为不变。
-    "cross_screen": FeatureSpec(
-        id="cross_screen",
-        name="多屏跨屏",
-        desc="允许桌宠被拖到其他显示器、在多个屏幕之间活动（重启后生效）。",
-        category=CATEGORY_SYSTEM,
-        search_aliases=("跨屏", "多屏", "副屏", "显示器", "多显示器", "cross screen"),
-        requires=(),
-        optional_deps=(),
-        menu_action_ids=(),
-        config_keys=("allow_cross_screen",),
-        needs_network=False,
-        needs_paid=False,
-        needs_external_process=False,
-        batch=BATCH_TOOLS,
-        entry_names=("常规页「允许桌宠跨屏」",),
-    ),
-    # 系统工具 system_tools —— ENTRY-INVENTORY §系统工具（D1 回收内存 + D2 Harness）
-    #   菜单：registry.py:346（memory_trim，非 Windows 整条不出现）、
-    #         358（harness）。⚠️ harness 的可用性今天绑在 on_open_chat 上
-    #         （registry.py:358）——chat 一停连带 harness 消失，这是现存耦合，
-    #         模块化时要显式解绑（SPEC §6 期 4 的验收项）。
-    #   配置：config.py:1192-1193（mem_*，无设置行，只存在于 config.json）
-    #         + config.py:1204（pnpm_bin，与 agent_link 共用）
-    "system_tools": FeatureSpec(
-        id="system_tools",
-        name="系统工具",
-        desc="回收内存、启动或停止 DSH Harness 服务。",
-        category=CATEGORY_SYSTEM,
-        search_aliases=("系统工具", "回收内存", "内存", "harness", "dsh 服务", "memory"),
-        requires=(),
-        optional_deps=(),
-        menu_action_ids=("memory_trim", "harness"),
-        config_keys=(
-            "mem_skip_foreground",
-            "mem_min_size_mb",
-        ),  # pnpm_bin 唯一归 agent_link（归属守卫：一键一主）
-        needs_network=False,
-        needs_paid=False,
-        needs_external_process=True,  # 拉起 dsh 子进程（harness_launcher.py:503-556）
-        batch=BATCH_TOOLS,
-        entry_names=("「回收内存」「DeepSeek Harness」",),
-    ),
 }
 
 
@@ -402,17 +257,9 @@ FEATURES: dict[str, FeatureSpec] = {
 #: 负证据）。所以这张表只增不改：新模块进来时**不动它**。
 MIGRATION_BASELINE: tuple[str, ...] = (
     "divination",
-    "music",
     "chat",
-    "file_interpret",
     "agent_link",
     "dynamic_island",
-    # 直播捕获/跨屏是**既有**设置项不是新功能：升级用户必须继承（开着捕获
-    # 模式/跨屏的老用户被静默关掉就是事故）；「新增模块默认关」只适用于
-    # 老版本里不存在的能力。
-    "stream_capture",
-    "cross_screen",
-    "system_tools",
 )
 
 

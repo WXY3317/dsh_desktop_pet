@@ -1129,7 +1129,7 @@ class Config:
             # 允许桌宠跨屏（全局键、重启级）：开启后每块有桌宠的屏各一张合成窗，
             # 拖动可以跨显示器；关闭时全部桌宠只留在启动时那块屏。默认关 =
             # 单显示器用户与旧行为逐位相同（见 overlay_shell._cross_screen_allowed）。
-            "allow_cross_screen": False,
+            "allow_cross_screen": True,
             "click_sound_enabled": True,  # 点击 Q 弹音效
             "click_sound_pack": _default_click_sound_pack(),
             "click_sound_volume": 0.70,
@@ -1892,7 +1892,7 @@ class Config:
         self.data["animation_gap_seconds"] = _float_or_default(self.data.get("animation_gap_seconds"), DEFAULT_ANIMATION_GAP_SECONDS, 0.0, 3600.0)
         self.data["self_talk_voice_precache_enabled"] = _bool_or_default(self.data.get("self_talk_voice_precache_enabled"), False)
         self.data["cursor_hidden_passthrough"] = _bool_or_default(self.data.get("cursor_hidden_passthrough"), True)
-        self.data["allow_cross_screen"] = _bool_or_default(self.data.get("allow_cross_screen"), False)
+        self.data["allow_cross_screen"] = _bool_or_default(self.data.get("allow_cross_screen"), True)
         self.data["show_dock_icon"] = bool(self.data.get("show_dock_icon", True))
         self.data["context_menu_layout"] = _clean_menu_layout_override(self.data.get("context_menu_layout"))
         self.data["context_menu_appearance"] = _clean_menu_appearance(self.data.get("context_menu_appearance"))

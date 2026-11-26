@@ -482,23 +482,7 @@ class ModernSettingsDialog(QDialog):
                         "Windows 光标隐藏后，桌宠自动穿透点击；光标出现立即恢复。适用于游戏，也可能影响自动隐藏光标的视频播放器。",
                         self.cursor_hidden_passthrough_check,
                     ),
-                    # 直播捕获模块未激活：行不出现（拓扑判定按未开启，见
-                    # overlay_settings_command；既有捕获用户经迁移基线继承不受影响）
-                    *([SettingRow("stream_capture", "直播捕获兼容", settings_pet_controls.stream_capture_hint(), self.stream_capture_check)]
-                      if _fa.is_active("stream_capture") else []),
                 ]
-            )
-        # 「允许桌宠跨屏」不分平台（三端都有多显示器），排在窗口旗标类之后：前面几条
-        # 讲"窗口怎么摆"，它讲"桌宠能不能到别的显示器去"（行序见常规域装配的 claim 表）。
-        # 跨屏模块未激活：行不出现（配置不丢，跨屏判定按未开启，见 overlay_shell）。
-        if _fa.is_active("cross_screen"):
-            window_rows.append(
-                SettingRow(
-                    "cross_screen",
-                    "允许桌宠跨屏",
-                    settings_pet_controls.CROSS_SCREEN_HINT,
-                    self.cross_screen_check,
-                )
             )
         general_layout.addWidget(SettingsSection("窗口与系统", window_rows, general_content))
         # 拓扑收口：「单进程多开」实验开关已从设置页移除，4.4b 起配置键
@@ -1334,17 +1318,11 @@ class ModernSettingsDialog(QDialog):
         general = page_content(
             [
                 ("应用启动", claim("autostart")),
+                ("外观主题", claim("menu_theme")),
                 # 「光标隐藏时自动穿透」回主组：它也是窗口旗标类偏好（与置顶/全屏隐藏同族），
                 # 用户找它会先看这一组；原先跟「直播捕获」一起塞进"Windows 兼容"是埋掉了它。
-                ("窗口与系统", claim("dock_icon", "on_top", "auto_hide_fullscreen", "cursor_hidden_passthrough", "cross_screen")),
+                ("窗口与系统", claim("dock_icon", "on_top", "auto_hide_fullscreen", "cursor_hidden_passthrough")),
                 ("全局快捷键", settings_hotkeys.build_hotkey_rows(self)),
-                # 「直播捕获兼容」单独进一层折叠：行说明有四段（重启级切换、OBS 捕获方式、
-                # 平台限制、作用域），平铺在首屏就是逼用户读完。组描述只写一句"这一项做什么"，
-                # 重启/平台限制/作用域全部留在行内（展开即见全文），搜索照旧可达。
-                # 直播捕获模块未激活：整组折叠不出现（行未构造时 claim 为空，不挂空组）。
-                *([("直播捕获（高级）", claim("stream_capture"), True)]
-                  if _fa.is_active("stream_capture") else []),
-                # 「多开」分组已随拓扑收口 Phase A 隐藏（见上方注释）
             ]
         )
         # 碰撞音效 2 行按 2026-09-17 定稿口径留在「桌宠」：开关紧跟碰撞开关，
@@ -1372,15 +1350,11 @@ class ModernSettingsDialog(QDialog):
         pet = SettingsTabContainer(self)
         pet.addTab(
             "display_music",
-            "显示与音乐",
+            "显示",
             page_content(
                 [
                     ("角色", settings_pet_controls.build_character_rows(self)),
                     ("显示", claim("scale", "bubble_text_scale", "pet_opacity")),
-                    # 音乐模块未激活：两组的行已 claim（上面），这里不挂出
-                    *([("音乐关联", music_rows)] if music_on else []),
-                    *([(settings_music.advanced_group_title(self), music_advanced, True)]
-                      if music_on else []),
                 ]
             ),
         )
@@ -1402,32 +1376,8 @@ class ModernSettingsDialog(QDialog):
         # 「显示与音乐」，不把素材清单顶到最前面。
         from .character_packs_page import build_content as _build_packs_content
         pet.addTab("character_packs", "角色与素材", _build_packs_content(self))
-        # 「互动」域（2026-09-22 分页）：整页在本模块构建（settings_interaction，
-        # 行数预算原因），页内用任务标签分成「点击与音效 / 自言自语」两个同级任务；
-        # 行不进 all_rows 快照，因此不需要 claim，也不会掉进「待分类（开发期）」。
-        interaction = settings_interaction.build_interaction_domain(self)
-        # 点击音效 4 行与 click_self_talk / click_balance / click_talk_bindings
-        # 同享 click_ 前缀，按 2026-09-17 定稿口径整组留在 interaction 域。
-        # 「菜单」域只剩外观相关内容，不再用页内标签（原「菜单编排」标签已移除）。
-        menu = page_content(
-            [
-                ("菜单外观", claim("menu_theme", "menu_density", "menu_radius", "menu_font", "menu_font_size", "menu_translucent", "menu_opacity")),
-                (
-                    "高级配色",
-                    claim(
-                        "light_background",
-                        "light_foreground",
-                        "light_hover",
-                        "dark_background",
-                        "dark_foreground",
-                        "dark_hover",
-                    ),
-                    True,
-                ),
-                ("彩蛋入口", claim_prefix("egg_")),
-            ]
-        )
-        menu.setProperty("contentMaxWidth", 1240)
+        # 「互动」标签页（点击与音效 / 自言自语 / 趣味）并入「桌宠」域。
+        settings_interaction.add_interaction_tabs(self, pet)
         island_rows = settings_page_guide.rows_in_layout_order(old_pages.get("灵动岛", QWidget()))  # 布局顺序，不是创建顺序
         claimed.update(island_rows)
         # 网络延迟检测（高级）只能在**最终域装配处**拆：旧岛页整节会被摊平进同一个
@@ -1641,14 +1591,11 @@ class ModernSettingsDialog(QDialog):
         domain_content = {
             "常规": general,
             "桌宠": pet,
-            "互动": interaction,
-            "菜单": menu,
             "桌面组件": desktop_components,
             "代理": self._proxy_panel,
             "功能": self._features_page,
             "AI 与对话": ai_sections,
             "接入 AI": ai_integrate,
-            "文件识别": file_interpret,
         }
         for label, icon in SETTINGS_DOMAIN_NAV:
             content = domain_content.get(label)
@@ -2032,12 +1979,7 @@ class ModernSettingsDialog(QDialog):
         )
         if self.ai_page is not None:
             self.ai_page.save()
-        settings_file_interpret.save_file_interpret_settings(self)
         settings_network.save_network_settings(self)
-        if _fa.is_active("music"):
-            # 播放器路径组未挂出时不写回（路径变更还会顺带 clear_cache，模块停用后
-            # 这条缓存早没人读）
-            settings_music.save_music_player_settings(self)
         if _fa.is_active("divination"):
             settings_divination.save_divination_settings(self)
         settings_hotkeys.save_hotkey_settings(self)
