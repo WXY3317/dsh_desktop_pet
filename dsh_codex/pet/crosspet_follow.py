@@ -15,7 +15,7 @@ import random
 import time
 from pathlib import Path
 
-from PySide6.QtCore import QObject, QTimer, Signal
+from PySide6.QtCore import QObject, Qt, QTimer, Signal
 from PySide6.QtGui import QImage
 
 log = logging.getLogger("dsh-pet-standalone.crosspet-follow")
@@ -28,8 +28,9 @@ SESSION_FLIP_SEC = 1.5
 # 对齐 CrossPet index.html：最短停留；工具 after 用 urgent 立刻切，再排队回思考
 DWELL_SEC = 2.5
 BACK_TO_THINKING_SEC = 1.5
-# 状态轮询：原版宿主 300ms + 文件戳；我们略快一点，体感跟工具事件
-POLL_MS = 100
+# 状态轮询：活跃时 350ms 跟工具事件，无 AI 会话空闲时退避到 1200ms 省电
+POLL_MS = 350
+IDLE_POLL_MS = 1200
 # 对齐 CrossPet TRANSIENT：庆祝/出错姿态演完回到 idle（否则清单框会一直挂着）
 TRANSIENT_SEC = {
     "happy": 5.0,
@@ -234,10 +235,12 @@ class CrossPetFollow(QObject):
         # 已演完的短暂姿态 (pose, ts)：同一条 Stop/happy 不再反复弹出清单框
         self._consumed_transient: tuple[str, float] | None = None
         self._timer = QTimer(self)
-        self._timer.setInterval(POLL_MS)
+        self._timer.setTimerType(Qt.TimerType.CoarseTimer)
+        self._timer.setInterval(IDLE_POLL_MS)
         self._timer.timeout.connect(self._tick)
         self._front_timer = QTimer(self)
-        self._front_timer.setInterval(500)  # 原版前台跟随约 500ms
+        self._front_timer.setTimerType(Qt.TimerType.CoarseTimer)
+        self._front_timer.setInterval(1000)
         self._front_timer.timeout.connect(self._refresh_foreground)
         self._stack = None
         self.last_diag: dict = {}
@@ -525,6 +528,11 @@ class CrossPetFollow(QObject):
             fx_pose = pose
         sessions = int(getattr(snap, "sessions", 0) or 0)
         self._last_sessions = sessions
+        # 动态调整轮询间隔：有活跃 AI 会话或过渡姿态时 350ms，完全空闲时退避到 1200ms。
+        active = bool(sessions > 0 or self._pending_pose or self._transient_pose)
+        target_ms = POLL_MS if active else IDLE_POLL_MS
+        if self._timer.interval() != target_ms:
+            self._timer.setInterval(target_ms)
         session_poses: list[str] = []
         fish = fish_ids
         raw_quota = str(getattr(snap, "quota", "") or "")

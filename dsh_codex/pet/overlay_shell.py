@@ -3905,10 +3905,7 @@ class OverlayShell(QObject):
         if self.tray is not None:
             self.tray.show()
             self._arm_tray_icon_refresh()
-        # 音乐（歌词）：配置开着才装/启（默认关 → 一行不跑，与 legacy 同纪律）
-        self.sync_music_lyric()
-        # M5f：音乐自动唱歌轮询（可见即按开关恢复；隐藏期间保持停止）
-        self.sync_music_sing()
+        # 音乐模块已移除，不再启动歌词与自动唱歌轮询。
 
     def _show_all_hosts(self) -> None:
         """全部宿主窗口显示 + 起播（整组显隐的唯一入口；进程级驱动器共享）。"""

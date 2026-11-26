@@ -40,7 +40,7 @@ TIER_OCCLUDED = 3
 #: 各档 tick 间隔（T0 除外——按屏幕刷新率动态计算，AC 下的 T1 同）
 TIER_INTERVAL_MS = {
     TIER_IDLE_ANIM: 42,
-    TIER_IDLE_STILL: 250,
+    TIER_IDLE_STILL: 500,
     TIER_OCCLUDED: 1000,
 }
 

@@ -68,11 +68,10 @@ from .tick_governor import (
 
 logger = logging.getLogger(__name__)
 
-#: tick 仪表总开关：``PET_TICK_METRICS=0`` 关（默认开）。导入期读一次，
-#: 热路径只剩一次模块级 bool 判断（关闭 = 零分配零调用）。
+#: tick 仪表总开关：默认关，需诊断时设 ``PET_TICK_METRICS=1`` 开启。
 TICK_METRICS_ENABLED = (
-    (os.environ.get("PET_TICK_METRICS") or "1").strip().lower()
-    not in ("0", "false", "no", "off")
+    (os.environ.get("PET_TICK_METRICS") or "0").strip().lower()
+    in ("1", "true", "yes", "on")
 )
 # Idle animation frames are already delivered independently of the simulation
 # heartbeat. Running the whole physics/behavior tick at monitor refresh rate on

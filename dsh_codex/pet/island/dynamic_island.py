@@ -673,10 +673,12 @@ class DynamicIsland(QWidget):
 
         # 卡片开着时的每秒 tick（只刷新"更新时间"/状态文字，收起即停表）
         self._card_tick_timer = QTimer(self)
+        self._card_tick_timer.setTimerType(Qt.TimerType.CoarseTimer)
         self._card_tick_timer.setInterval(_CARD_TICK_MS)
         self._card_tick_timer.timeout.connect(self._on_card_tick)
 
         self._info_timer = QTimer(self)
+        self._info_timer.setTimerType(Qt.TimerType.CoarseTimer)
         self._info_timer.setInterval(30_000)
         self._info_timer.timeout.connect(self._refresh)
         self._info_timer.start()
@@ -687,6 +689,7 @@ class DynamicIsland(QWidget):
         self._net_monitor: net_monitor.NetMonitor | None = None
         self._net_sample: net_monitor.NetSample | None = None
         self._net_timer = QTimer(self)
+        self._net_timer.setTimerType(Qt.TimerType.CoarseTimer)
         self._net_timer.setSingleShot(False)
         self._net_timer.timeout.connect(self._tick_network)
 
@@ -696,6 +699,7 @@ class DynamicIsland(QWidget):
         self._sys_monitor: sys_monitor.SysMonitor | None = None
         self._sys_sample: sys_monitor.SysSample | None = None
         self._sys_timer = QTimer(self)
+        self._sys_timer.setTimerType(Qt.TimerType.CoarseTimer)
         self._sys_timer.setSingleShot(False)
         self._sys_timer.timeout.connect(self._tick_sys)
 
@@ -725,6 +729,7 @@ class DynamicIsland(QWidget):
         # 不进绘制路径（GUI 不做 syscall、不 join 采集线程）。
         self._fps = island_fps.FpsSlot()
         self._fps_timer = QTimer(self)
+        self._fps_timer.setTimerType(Qt.TimerType.CoarseTimer)
         self._fps_timer.setSingleShot(False)
         self._fps_timer.setInterval(_FPS_TICK_MS)
         self._fps_timer.timeout.connect(self._tick_fps)

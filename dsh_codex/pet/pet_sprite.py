@@ -20,6 +20,7 @@ Phase 4.1a 硬化（PHASE4_DESIGN.md D2/D3）：
 
 from __future__ import annotations
 
+from collections import OrderedDict
 import math
 import time
 
@@ -127,6 +128,9 @@ class PetSprite(QObject):
         self._frame_dirty = False
         self._pixmap: QPixmap | None = None
         self._hit_image: QImage | None = None
+        # 预缩放帧 LRU 缓存：同 clip/帧号/镜像/缩放/DPR 复播时零软件缩放、零拷贝
+        self._frame_cache: OrderedDict[tuple, tuple[QPixmap, QImage]] = OrderedDict()
+        self._frame_cache_max: int = 96
         # CrossPet 按 Agent 换装：非空时绘制立绘罩层，代替肥鱼 clip 帧
         self._crosspet_costume: QImage | None = None
         self._crosspet_costume_token: str = ""
@@ -308,6 +312,7 @@ class PetSprite(QObject):
         """
         self._frame_sig = None
         self._hit_image = None
+        self._frame_cache.clear()
         self._frame_dirty = True
         self._rebuild_pixmap()
 
@@ -858,6 +863,7 @@ class PetSprite(QObject):
         self._frame_sig = None
         self._pixmap = None
         self._hit_image = None
+        self._frame_cache.clear()
         self._dirty_cb = None
         self._kinetic_cb = None
         self._clip_finished_cb = None
@@ -1239,6 +1245,12 @@ class PetSprite(QObject):
         sig = (id(clip), frame_n, self._mirror_frame(), self.scale, self._dpr)
         if sig == self._frame_sig:
             return False
+        cached = self._frame_cache.get(sig) if frame_n is not None else None
+        if cached is not None:
+            self._frame_cache.move_to_end(sig)
+            self._pixmap, self._hit_image = cached
+            self._frame_sig = sig
+            return True
         img = clip_current_image(clip)
         if img is None or img.isNull():
             # 首帧未就绪/素材损坏：保留上一帧（若有），跳过本次重建
@@ -1253,13 +1265,14 @@ class PetSprite(QObject):
                              Qt.TransformationMode.SmoothTransformation)
         pm = QPixmap.fromImage(img)
         pm.setDevicePixelRatio(self._dpr)
+        hit = img.copy()
         self._pixmap = pm
-        # V-15：显式深拷贝——convertToFormat（同格式）与 scaled（同尺寸）都会
-        # 返回隐式共享副本，恒等短路后 img 更可能**直接就是 clip 的活帧缓冲**，
-        # 不拷贝则 _hit_image 会与解码侧的图别名（scale=1.0&dpr=1 时实测同指针），
-        # 后台解码线程写缓冲时命中图被跨线程改。一帧一次 memcpy，成本可忽略
-        self._hit_image = img.copy()
+        self._hit_image = hit
         self._frame_sig = sig
+        if frame_n is not None:
+            self._frame_cache[sig] = (pm, hit)
+            while len(self._frame_cache) > self._frame_cache_max:
+                self._frame_cache.popitem(last=False)
         return True
 
     def set_crosspet_costume(

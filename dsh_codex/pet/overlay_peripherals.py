@@ -23,10 +23,10 @@ import sys
 import time
 import weakref
 
-from PySide6.QtCore import QObject, QTimer, Signal
+from PySide6.QtCore import QObject, Qt, QTimer, Signal
 
-_FULLSCREEN_POLL_MS = 1000
-_CURSOR_POLL_MS = 50
+_FULLSCREEN_POLL_MS = 2000
+_CURSOR_POLL_MS = 200
 _CURSOR_HIDDEN_DEBOUNCE_S = 0.2
 
 
@@ -126,9 +126,11 @@ class FullscreenCursorWatcher(QObject):
         self._fs_last = False
         self._cursor_hidden_since: float | None = None
         self._fs_timer = QTimer(self)
+        self._fs_timer.setTimerType(Qt.TimerType.CoarseTimer)
         self._fs_timer.setInterval(_FULLSCREEN_POLL_MS)
         self._fs_timer.timeout.connect(self._poll_fullscreen)
         self._cursor_timer = QTimer(self)
+        self._cursor_timer.setTimerType(Qt.TimerType.CoarseTimer)
         self._cursor_timer.setInterval(_CURSOR_POLL_MS)
         self._cursor_timer.timeout.connect(self._poll_cursor)
         self._overlay_visibility.subscribe(self.on_overlay_visibility_changed)

@@ -14,7 +14,7 @@ import logging
 import os
 from typing import TYPE_CHECKING
 
-from PySide6.QtCore import QPoint, QRect, QTimer
+from PySide6.QtCore import QPoint, QRect, Qt, QTimer
 from PySide6.QtGui import QCursor
 
 from . import vision as vision_mod
@@ -153,17 +153,15 @@ class WindowsPerPixelInputController:
     定时器在窗口不再收到鼠标消息时仍能检测光标并恢复角色区域交互。
     """
 
-    NORMAL_POLL_INTERVAL_MS = 10
-    #: 光标在窗口包围盒外：逐像素判定必然「无命中 → 穿透」，低频空转即可
-    #: （overlay 铺满整屏时，命中判定还要每 tick 走一遍全部 sprite 的 alpha
-    #: 查询；小窗 legacy 更是绝大多数时间都在盒外）。
-    IDLE_POLL_INTERVAL_MS = 50
+    NORMAL_POLL_INTERVAL_MS = 25
+    #: 光标在窗口包围盒外或远离所有可见 sprite：逐像素判定必然「无命中 → 穿透」，
+    #: 使用低频 CoarseTimer（~8Hz）减少无谓的 CPU 唤醒。
+    IDLE_POLL_INTERVAL_MS = 120
     DRAG_POLL_INTERVAL_MS = 100
     #: 穿透态缓存不设过期时间，但每 N 次 refresh 无条件重读一次窗口样式
-    #: （低频校正）：旧实现每 10ms 读一次样式，任何外部改写都会在一个 tick
-    #: 内被纠正（window.py:4094-4096 的收敛契约就建立在这上面）；缓存后仍需
-    #: 兜住「不知道是谁改了样式」的情况，代价是 10ms 档 1 次读/秒。
+    #: （低频校正）。
     RECHECK_EVERY_N_REFRESHES = 100
+    _SPRITE_HIT_MARGIN_PX = 24
 
     # 类级默认值：既有测试用 object.__new__ 绕过 __init__ 拼控制器，
     # 读这些字段必须是安全的（未初始化 = 缓存无效，必然重放一次样式）。
@@ -171,11 +169,13 @@ class WindowsPerPixelInputController:
     _applied_hwnd: int | None = None
     _applied_mouse_through: bool | None = None
     _refreshes_since_read: int = 0
+    _last_cursor_pos: QPoint | None = None
 
     def __init__(self, window: "PetWindow") -> None:
         self._window = window
         self._timer = QTimer(window)
-        self._timer.setInterval(self.NORMAL_POLL_INTERVAL_MS)
+        self._timer.setTimerType(Qt.TimerType.CoarseTimer)
+        self._timer.setInterval(self.IDLE_POLL_INTERVAL_MS)
         self._timer.timeout.connect(self.refresh)
         self._timer.start()
 
@@ -191,18 +191,31 @@ class WindowsPerPixelInputController:
         return win._is_transparent_at(local)
 
     def _cursor_inside_window(self, global_pos: QPoint) -> bool:
-        """光标是否落在窗口包围盒内（两段式轮询的定档判据）。"""
+        """光标是否靠近桌宠区域（两段式轮询的定档判据）。
+
+        全屏 overlay 窗口下，不能只看整个屏幕矩形（否则永远命中 100% 跑高频），
+        而是检查光标是否落在任一可见 sprite 的外接矩形（外扩 24px 缓冲）内。
+        """
         win = self._window
         local = win.mapFromGlobal(global_pos)
-        return QRect(0, 0, win.width(), win.height()).contains(local)
+        if not QRect(0, 0, win.width(), win.height()).contains(local):
+            return False
+        sprites = getattr(win, "sprites", None)
+        if sprites is not None:
+            m = self._SPRITE_HIT_MARGIN_PX
+            lx, ly = int(local.x()), int(local.y())
+            for sprite in sprites:
+                if not getattr(sprite, "visible", True):
+                    continue
+                bounds = (sprite.paint_bounds() if hasattr(sprite, "paint_bounds")
+                          else sprite.rect())
+                if bounds.adjusted(-m, -m, m, m).contains(lx, ly):
+                    return True
+            return False
+        return True
 
     def _sync_poll_interval(self, inside: bool) -> None:
-        """按光标位置切档：盒内 10ms（逐像素跟手），盒外 50ms（低频）。
-
-        拖拽中（``_press_global`` 非 None）不参与定档：100ms 档由
-        ``set_drag_active`` 独占（拖拽期 should_click_through 恒 False，
-        轮询只是保活）。
-        """
+        """按光标位置切档：靠近桌宠 25ms（跟手），远离桌宠 120ms（低频省电）。"""
         if getattr(self._window, '_press_global', None) is not None:
             return
         target = (self.NORMAL_POLL_INTERVAL_MS if inside
@@ -213,7 +226,19 @@ class WindowsPerPixelInputController:
     def refresh(self) -> None:
         try:
             pos = QCursor.pos()
-            self._sync_poll_interval(self._cursor_inside_window(pos))
+            inside = self._cursor_inside_window(pos)
+            self._sync_poll_interval(inside)
+            # 光标未移动且远离所有 sprite 且穿透态已收敛时，跳过冗余像素命中计算。
+            if (
+                not inside
+                and self._last_cursor_pos == pos
+                and self._applied_through is True
+                and getattr(self._window, "_press_global", None) is None
+                and self._refreshes_since_read < self.RECHECK_EVERY_N_REFRESHES
+            ):
+                self._refreshes_since_read += 1
+                return
+            self._last_cursor_pos = QPoint(pos)
             enabled = self.should_click_through(pos)
             self._apply_through(enabled)
         except (AttributeError, OSError, RuntimeError):
