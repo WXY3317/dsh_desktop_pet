@@ -51,8 +51,8 @@ from .layout import (
 
 logger = logging.getLogger(__name__)
 
-_CAPSULE_HEIGHT = 44
-_CAPSULE_INSET = 6  # 胶囊绘制内缩：给果冻形变/悬停放大/踢动留出窗口内余量
+_CAPSULE_HEIGHT = 30  # 岛仔原版 BAR_H；旧实现的 44px 高度会留下明显的旧胶囊轮廓
+_CAPSULE_INSET = 3  # 保留果冻形变与投影余量，同时让岛体接近原版 30px 高
 _EDGE_MARGIN = 16
 _DOCK_THRESHOLD = 40
 _STRIP_THICKNESS = 16
@@ -70,7 +70,14 @@ _CAPSULE_SHADOW_LAYERS = ((1.0, 1.0, 28), (2.0, 2.5, 16), (3.0, 4.0, 8))
 _SHEEN_TOP_PX = 3.0      # 从 rect.top()+3 起，避开 keyline 行和 bevel 取样行
 _SHEEN_SPAN = 0.42
 #: 按 style 分档的峰值 alpha（不乘 _opacity：外壳质感不随内容透明度走，同 keyline）
-_SHEEN_ALPHA = {"dark": 14, "light": 0, "glass": 34}
+_SHEEN_ALPHA = {
+    "dark": 12,
+    "light": 0,
+    "glass": 36,
+    "glass_dark": 24,
+    "cream": 0,
+    "cloud": 28,
+}
 _CARD_WIDTH = 340      # 卡片宽下限（沿用现状视觉记忆）
 _CARD_WIDTH_MAX = 420  # 卡片宽上限（k3 §5.1：防长来源说明把卡片拉成横幅）
 _CARD_AUTO_COLLAPSE_MS = 15_000
@@ -643,6 +650,8 @@ class DynamicIsland(QWidget):
         self._gpu_barrier: object | None = None
         # 光标是否在岛内（自记 hover 旗帜，见 expand_card 的 hover 暂停与 enter/leaveEvent）
         self._cursor_inside = False
+        self._cloud_cursor_pos: QPointF | None = None
+        self.setMouseTracking(True)
         # 逐指标的**上一拍告警级**（""|warn|crit，P2 Slice E2）：滞回要的"上一拍"
         # 只活在这里，不进段对象（段是每拍现算的数据，不是累积状态）。折叠态会
         # 停掉被折段的采样，靠它把告警保持住——chip 告警点因此不会一闪即灭。
@@ -669,7 +678,7 @@ class DynamicIsland(QWidget):
         self._card_collapse_timer = QTimer(self)
         self._card_collapse_timer.setSingleShot(True)
         self._card_collapse_timer.setInterval(_CARD_AUTO_COLLAPSE_MS)
-        self._card_collapse_timer.timeout.connect(self.collapse_card)
+        self._card_collapse_timer.timeout.connect(self._on_card_auto_collapse)
 
         # 卡片开着时的每秒 tick（只刷新"更新时间"/状态文字，收起即停表）
         self._card_tick_timer = QTimer(self)
@@ -1074,10 +1083,14 @@ class DynamicIsland(QWidget):
         old_edge = self.dock_edge
         old_icon = self._icon_spec()
         self._cfg = _cfg_dict(self.config)
+        self._apply_capture_affinity()
         self._schedule_next_balance_tier_refresh()
         # 配置一变就重扫第三方组件声明（装/卸组件搭配置刷新这趟车），再同步采样与
         # 卡片——顺序在 _sync_card_labels 之前，免得卡片先按旧清单画一遍
         self._refresh_extension_declarations()
+        hub = getattr(self, "_daozai_hub", None)
+        if hub is not None:
+            hub.apply_config(self.config)
         self._sync_card_labels()
         self._sync_network_slot()
         self._sync_sys_slot()
@@ -1101,6 +1114,22 @@ class DynamicIsland(QWidget):
         self._sync_content_sampling()
         self._sync_sonar_ring()          # 同上：判据含模式与 show_status，都要最后判
         self._refresh()
+
+    def _apply_capture_affinity(self) -> None:
+        """把岛仔的“截图和录屏隐藏”设置应用到本窗口。"""
+        if sys.platform != "win32" or not self.isVisible():
+            return
+        try:
+            import ctypes
+
+            settings = self.config.get("daozai_island", {})
+            excluded = isinstance(settings, dict) and bool(settings.get("exclude_from_capture", False))
+            # WDA_EXCLUDEFROMCAPTURE（Windows 10 2004+）；关掉时必须清回 WDA_NONE。
+            affinity = 0x11 if excluded else 0
+            if not ctypes.windll.user32.SetWindowDisplayAffinity(int(self.winId()), affinity):
+                logger.debug("灵动岛截图排除设置未被系统接受：%s", affinity)
+        except (AttributeError, OSError, TypeError, ValueError):
+            logger.debug("应用灵动岛截图排除设置失败", exc_info=True)
 
     # ------------------------------------------------------------ 余额峰谷
     def _balance_tier_display_text(self) -> str:
@@ -1846,13 +1875,21 @@ class DynamicIsland(QWidget):
         self._card_box.setObjectName("dynamic-island-card")
         self._card_box.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self._card_box.setStyleSheet("background: transparent;")
-        layout = QVBoxLayout(self._card_box)
-        layout.setContentsMargins(_CARD_MARGIN_X, _CARD_MARGIN_TOP,
-                                  _CARD_MARGIN_X, _CARD_MARGIN_BOTTOM)
+        outer_layout = QVBoxLayout(self._card_box)
+        outer_layout.setContentsMargins(_CARD_MARGIN_X, _CARD_MARGIN_TOP,
+                                        _CARD_MARGIN_X, _CARD_MARGIN_BOTTOM)
+        outer_layout.setSpacing(0)
+
+        # 第 0 页（概览）：完整保留既有四分区（代理概览 / 指标详情 / 最近消息 / 操作按钮）
+        self._card_overview_page = QWidget(self._card_box)
+        self._card_overview_page.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self._card_overview_page.setStyleSheet("background: transparent;")
+        layout = QVBoxLayout(self._card_overview_page)
+        layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
 
         # ---- A 概览区：主读数 = 当前线路（大号）+ 延迟 + 状态点与状态文字 ----
-        self._card_overview = QWidget(self._card_box)
+        self._card_overview = QWidget(self._card_overview_page)
         overview = QVBoxLayout(self._card_overview)
         overview.setContentsMargins(0, 0, 0, 0)
         overview.setSpacing(_CARD_LINE_GAP)
@@ -1919,6 +1956,18 @@ class DynamicIsland(QWidget):
         for section in (self._card_overview, self._card_metrics,
                         self._card_message_box, self._card_actions):
             layout.addWidget(section)
+
+        from .daozai_panels import DaozaiHubWidget
+
+        self._daozai_hub = DaozaiHubWidget(
+            self.config, self._card_overview_page, self._card_box,
+        )
+        self._daozai_hub._host_island = self
+        self._daozai_hub.tab_changed.connect(self._on_daozai_tab_changed)
+        self._daozai_hub.capsule_hint_changed.connect(self._refresh)
+        self._daozai_hub.settings_requested.connect(self._on_card_settings)
+        outer_layout.addWidget(self._daozai_hub)
+        self.setAcceptDrops(True)
         self._card_box.hide()
         self._sync_card_labels()
 
@@ -1977,6 +2026,16 @@ class DynamicIsland(QWidget):
         self._card_proxy_btn.setText(self._card_proxy_text())
         self._card_proxy_btn.setEnabled(
             sys.platform == "win32" and not proxy_status.busy)
+        hub = getattr(self, "_daozai_hub", None)
+        if hub is not None:
+            style = str(self._cfg.get("style") or "dark")
+            hub.apply_theme(
+                primary_color,
+                secondary_color,
+                accent,
+                is_light=style in ("light", "glass", "cream"),
+                skin=style,
+            )
         # ---- A 概览 ----
         self._card_node_label.setText(self._card_node_text())
         self._card_delay_label.setText(self._card_delay_text())
@@ -2112,15 +2171,15 @@ class DynamicIsland(QWidget):
         return _CARD_SECTION_GAP + _CARD_BUTTON_H
 
     def _card_height(self) -> int:
-        """卡片区高度（**声明值**）= 上边距 + 各区实测高 + 下边距。
+        """卡片区高度（**声明值**）= 上边距 + 岛仔顶栏 + 当前页高度 + 底部圆点 + 下边距。"""
+        from .daozai_panels import DOTS_HEIGHT, FEATURE_PAGE_HEIGHT, HEADER_HEIGHT
 
-        每一项都是度量出来的（行高 = 字体行高、消息高 = 实测行数 × 行距、按钮高
-        = 钉死的 28px），所以"高度按内容实测"是可复算的账；测试用
-        ``_card_box.layout().sizeHint().height()`` 与它逐像素对账（布局的固定高就是
-        按这里的数设的，两者不等就是账目错了）。
-        """
+        chrome_h = HEADER_HEIGHT + DOTS_HEIGHT + 12
+        hub = getattr(self, "_daozai_hub", None)
+        if hub is not None and hub.current_tab != "overview":
+            return _CARD_MARGIN_TOP + chrome_h + FEATURE_PAGE_HEIGHT + _CARD_MARGIN_BOTTOM
         rows = self._card_metric_rows()
-        total = (_CARD_MARGIN_TOP + self._card_overview_height()
+        total = (_CARD_MARGIN_TOP + chrome_h + self._card_overview_height()
                  + self._card_metrics_height(rows) + self._card_message_height()
                  + self._card_actions_height() + _CARD_MARGIN_BOTTOM)
         return total
@@ -2186,12 +2245,12 @@ class DynamicIsland(QWidget):
         return max(int(metrics.horizontalAdvance(row.detail_sample)) for row in rows)
 
     def _card_width(self) -> int:
-        """卡片宽 = max(胶囊自然宽, 最宽指标行 + 32)，钳进 [``_CARD_WIDTH``, 420]。
+        """卡片宽 = max(胶囊自然宽, 当前页宽)，钳进 [``_CARD_WIDTH``, 420]。"""
+        from .daozai_panels import FEATURE_PAGE_WIDTH
 
-        三列全部由**声明样本**算出（段声明的 box_text / 静态来源串 / 固定的
-        "00 秒前"），读数一个都不进——采样值永远改不动卡片几何，卡片宽度因此与
-        胶囊的宽度白名单同一纪律。衡量不到（一行都没有）时回到 340 下限。
-        """
+        hub = getattr(self, "_daozai_hub", None)
+        if hub is not None and hub.current_tab != "overview":
+            return max(self._capsule_width(), FEATURE_PAGE_WIDTH)
         rows = self._card_metric_rows()
         if not rows:
             return max(self._capsule_width(), _CARD_WIDTH)
@@ -2536,20 +2595,71 @@ class DynamicIsland(QWidget):
         if self._mode == "expanded" and self._geo_to is None:
             self._apply_fixed_size()
 
+    def _on_card_auto_collapse(self) -> None:
+        """自动收起卡片；用户正在输入框打字（待办/天气城市）时延后收起。"""
+        hub = getattr(self, "_daozai_hub", None)
+        if hub is not None and hub.has_active_input():
+            self._card_collapse_timer.start()
+            return
+        self.collapse_card()
+
+    def _on_daozai_tab_changed(self, _tab_id: str) -> None:
+        if self._mode == "expanded":
+            self._sync_card_labels()
+            self._animate_to(self._target_rect())
+
+    def dragEnterEvent(self, event) -> None:  # noqa: N802
+        mime = event.mimeData()
+        if mime is not None and mime.hasUrls():
+            event.acceptProposedAction()
+            return
+        super().dragEnterEvent(event)
+
+    def dropEvent(self, event) -> None:  # noqa: N802
+        mime = event.mimeData()
+        if mime is not None and mime.hasUrls():
+            paths = [u.toLocalFile() for u in mime.urls() if u.isLocalFile()]
+            hub = getattr(self, "_daozai_hub", None)
+            if paths and hub is not None:
+                hub.handle_dropped_files(paths)
+                hub.set_current_tab("shelf")
+                if self._mode != "expanded":
+                    self.expand_card()
+                event.acceptProposedAction()
+                return
+        super().dropEvent(event)
+
     def _on_card_tick(self) -> None:
         """卡片开着时的每秒 tick：刷新更新时间/状态文字，并让高度跟上内容。
 
         停表纪律同完成瞬态：收起与隐藏都停表，静止时零定时器开销。
         """
         self._sync_card_labels()
+        hub = getattr(self, "_daozai_hub", None)
+        if hub is not None:
+            hub.on_card_tick()
         self._resize_card_if_needed()
+
+    def wheelEvent(self, event) -> None:  # noqa: N802
+        """展开态在灵动岛任意位置滚动滚轮即可切换页面（对齐岛仔原版交互）。"""
+        hub = getattr(self, "_daozai_hub", None)
+        if self._mode == "expanded" and hub is not None:
+            dy = event.angleDelta().y() or event.angleDelta().x()
+            if hub.handle_wheel_delta(dy):
+                event.accept()
+                return
+        super().wheelEvent(event)
 
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)
         if hasattr(self, "_card_box"):
-            self._card_box.setGeometry(
-                0, _CAPSULE_HEIGHT, self.width(),
-                max(0, self.height() - _CAPSULE_HEIGHT))
+            if self._mode == "expanded":
+                # 展开态像岛仔一样直接从顶部展开（顶栏内置在 DaozaiHubWidget 中，无冗余胶囊条）
+                self._card_box.setGeometry(0, 0, self.width(), self.height())
+            else:
+                self._card_box.setGeometry(
+                    0, _CAPSULE_HEIGHT, self.width(),
+                    max(0, self.height() - _CAPSULE_HEIGHT))
 
     def _on_card_toggle(self) -> None:
         self.toggle_pet_requested.emit()
@@ -2585,6 +2695,9 @@ class DynamicIsland(QWidget):
         # 单击展开时鼠标多半已在岛内（enterEvent 已把悬停放大目标置 1.02），
         # 展开态禁用整窗缩放，目标拉回 1.0（见 paintEvent 截边说明）
         self._hover_scale_target = 1.0
+        hub = getattr(self, "_daozai_hub", None)
+        if hub is not None and hub.current_tab != hub.default_tab:
+            hub.set_current_tab(hub.default_tab)
         self._card_box.show()
         self._sync_card_labels()
         self._animate_to(self._target_rect())
@@ -2885,7 +2998,13 @@ class DynamicIsland(QWidget):
         它们是产品契约的锚点，收缩不得动（见设计稿 §3.2 保底级）。
         """
         mode = str(self._cfg.get("info_mode") or "time")
-        if mode == "custom":
+        hub = getattr(self, "_daozai_hub", None)
+        override = hub.capsule_override_text(mode) if hub is not None else None
+        if override:
+            text = override
+            sample = override
+            elide_px = _PRIMARY_ELIDE_PX if mode == "music" else 0
+        elif mode == "custom":
             text = str(self._cfg.get("custom_text") or "").strip() or "自定义"
             sample = text
             elide_px = _PRIMARY_ELIDE_PX
@@ -2900,8 +3019,12 @@ class DynamicIsland(QWidget):
         else:
             from PySide6.QtCore import QTime
 
-            text = QTime.currentTime().toString("HH:mm")
-            sample = _PRIMARY_SAMPLES["time"]
+            daozai_options = self.config.get("daozai_island", {})
+            clock_24h = not isinstance(daozai_options, dict) or bool(
+                daozai_options.get("clock_24h", True)
+            )
+            text = QTime.currentTime().toString("HH:mm" if clock_24h else "hh:mm AP")
+            sample = _PRIMARY_SAMPLES["time"] if clock_24h else "88:88 PM"
             elide_px = 0
         return _InfoSeg(kind=island_layout.KIND_PRIMARY, seg_id="primary", label="", text=text,
                         box_text=sample, state=island_segments.STATE_OK,
@@ -3214,7 +3337,12 @@ class DynamicIsland(QWidget):
         screen = self._current_screen()
         if screen is None:
             return 0
-        return int(screen.availableGeometry().width()) - _EDGE_MARGIN * 2
+        screen_budget = int(screen.availableGeometry().width()) - _EDGE_MARGIN * 2
+        # 岛仔默认收起宽度为 163 逻辑像素。未启用性能/扩展指标时，
+        # 让现有行计划在这个宽度内按优先级省略文字；用户加了指标后仍可伸长。
+        if not self.config.get("island_metrics", []):
+            return min(screen_budget, 163)
+        return screen_budget
 
     def _plan_inputs(self) -> tuple:
         """行计划的**输入白名单**（也是它的缓存键）：只有这些变化才允许重算。
@@ -3456,7 +3584,7 @@ class DynamicIsland(QWidget):
         """
         width = self._capsule_width()
         if self._mode == "expanded":
-            return QSize(self._card_width(), _CAPSULE_HEIGHT + self._card_height())
+            return QSize(self._card_width(), self._card_height())
         return QSize(width, _CAPSULE_HEIGHT)
 
     def _apply_fixed_size(self) -> None:
@@ -3580,58 +3708,46 @@ class DynamicIsland(QWidget):
         self.config.set("dynamic_island", island)
         self.config.save()
 
+    def _island_shape_mode(self) -> str:
+        """岛体形态：``notch``（岛仔刘海，顶部外翻凹肩）或 ``pill``（圆角胶囊）。"""
+        shape = str(self._cfg.get("shape") or "notch").strip()
+        return shape if shape in ("notch", "pill") else "notch"
+
     # ------------------------------------------------------------ 绘制
     def _style_palette(self):
-        """返回 (背景, 主文字色, 次文字色)。背景可为 QColor 或 QLinearGradient。
+        """返回 (背景, 主文字色, 次文字色)，直接采用岛仔 5 套皮肤令牌。"""
+        from .daozai_style import skin_background_brush, skin_tokens
 
-        所有风格的 alpha 都乘上不透明度设置。
-        """
         opacity = self._opacity()
         style = str(self._cfg.get("style") or "dark")
-        if style == "light":
-            return (QColor(255, 255, 255, round(242 * opacity)),
-                    QColor(31, 35, 40), QColor(107, 114, 128))
-        if style == "glass":
-            # 四停点：0/1 是玻璃的上下表面，0.48/0.52 的折线是"玻璃折射线"
-            # ——中间那道亮暗交替让渐变压出一道折射边，三段插值各管一段。
-            gradient = QLinearGradient(0, 0, 0, self.height())
-            gradient.setColorAt(0.00, QColor(255, 255, 255, round(214 * opacity)))
-            gradient.setColorAt(0.48, QColor(234, 244, 255, round(168 * opacity)))
-            gradient.setColorAt(0.52, QColor(220, 235, 255, round(146 * opacity)))
-            gradient.setColorAt(1.00, QColor(244, 249, 255, round(196 * opacity)))
-            return gradient, QColor(35, 45, 60), QColor(90, 105, 125)
-        return (QColor(28, 30, 38, round(235 * opacity)),
-                QColor(235, 238, 245), QColor(160, 170, 190))
+        tokens = skin_tokens(style)
+        rect = QRectF(0, 0, max(1, self.width()), max(1, self.height()))
+        return (
+            skin_background_brush(style, rect, opacity),
+            QColor(tokens.primary),
+            QColor(tokens.secondary),
+        )
 
     def _keyline_color(self) -> QColor:
-        """深色底上的 1px 分界描边（暗壁纸下把胶囊轮廓勾出来）。"""
+        """岛体边缘描边色（对齐岛仔 5 套皮肤）。"""
+        from .daozai_style import skin_tokens
+
         style = str(self._cfg.get("style") or "dark")
-        if style in ("light", "glass"):
-            return QColor(0, 0, 0, 28)
-        return QColor(255, 255, 255, 52)
+        return QColor(skin_tokens(style).rim)
 
     def _divider_color(self) -> QColor:
-        """段间分隔竖线的颜色：比 keyline 再弱一档。
-
-        轮廓线管"窗在哪"，分隔线只管"段在哪"——两者同色会让胶囊边缘与段边界
-        抢注意力（暗 `#FFF`α36 / 亮 `#1F2328`α31 / glass `#232D3C`α36）。
-        """
+        """段间分隔竖线的颜色：比 keyline 再弱一档。"""
         style = str(self._cfg.get("style") or "dark")
-        if style == "light":
-            return QColor(31, 35, 40, 31)
+        if style in ("light", "cream"):
+            return QColor(46, 32, 22, 32)
         if style == "glass":
             return QColor(35, 45, 60, 36)
         return QColor(255, 255, 255, 36)
 
     def _icon_ring_color(self) -> QColor:
-        """头像底圈的内侧细光圈色：暗/玻璃底白 α46、亮底黑 α20。
-
-        亮底给白圈等于没画（白圈落在亮色底圈上分不出来），所以按 style 分支给
-        常量——与 ``_keyline_color``/``_bevel_colors`` 同款口径。它随 style 变化，
-        所以 ``style`` 必须进内容缓存键（见 :meth:`_content_cache`）。
-        """
+        """头像底圈的内侧细光圈色。"""
         style = str(self._cfg.get("style") or "dark")
-        return QColor(*(_ICON_RING_LIGHT if style == "light" else _ICON_RING_DARK))
+        return QColor(*(_ICON_RING_LIGHT if style in ("light", "cream", "glass") else _ICON_RING_DARK))
 
     def _alert_color(self, severity: str) -> QColor | None:
         """告警级的**数值**色（``""``/未识别 → None，表示不染色）。
@@ -3759,6 +3875,13 @@ class DynamicIsland(QWidget):
     def paintEvent(self, event) -> None:  # noqa: N802
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+
+        # OLED 防残影：只在收起态把绘制层在窗口内微移 1px；窗口几何、
+        # 拖拽落点和碰撞体都不变。现有 30s 信息心跳负责触发下一帧。
+        daozai_options = self.config.get("daozai_island", {})
+        if (self._mode == "normal" and isinstance(daozai_options, dict)
+                and daozai_options.get("oled_pixel_shift", False)):
+            painter.translate((int(time.monotonic() // 30) % 3) - 1, 0)
 
         # 展开卡片时跳过一切整窗变换（kick 平移/呼吸/倾斜/缩放）：卡片底板
         # 贴窗口边缘绘制，任何位移或 >1 缩放都会把它顶出窗口被硬切（截边
@@ -4207,75 +4330,87 @@ class DynamicIsland(QWidget):
         return pm
 
     def _paint_capsule(self, painter: QPainter) -> None:
-        # 展开时先画卡片底板（胶囊下方一整块，圆角连续；内容区遵守同心圆角）
-        if self._mode == "expanded":
-            panel = QRectF(0, 0, self.width(), self.height())
-            background, _p, _s = self._style_palette()
-            # 卡片底板走可读性钳制（不随胶囊透明度降下去）
-            background = self._readable_card_background(background)
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(QColor(0, 0, 0, 40))
-            painter.drawRoundedRect(panel.translated(0, 2), 18, 18)
-            painter.setBrush(background)
-            painter.drawRoundedRect(panel, 18, 18)
-            painter.setPen(QPen(self._keyline_color(), 1))
-            painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.drawRoundedRect(panel.adjusted(0.5, 0.5, -0.5, -0.5), 17.5, 17.5)
+        from .daozai_style import (
+            build_island_path,
+            paint_cloud_glow,
+            paint_glass_sheen,
+            skin_tokens,
+        )
+
+        style = str(self._cfg.get("style") or "dark")
+        shape_mode = self._island_shape_mode()
+        tokens = skin_tokens(style)
 
         # 胶囊外形：内缩 _CAPSULE_INSET + 果冻形变（只有外形参与 squish）
         rect, radius = self._squished_capsule_rect()
+        if shape_mode == "notch" and self._mode != "expanded":
+            # 刘海形态：顶部贴齐窗顶，左右留外翻凹肩
+            rect = QRectF(rect.left(), 0.0, rect.width(), rect.bottom())
 
-        # 柔和阴影：三层半透明圆角矩形（跟随形变）——自外向内收窄、只向下长，
-        # 越往外越淡越大（见 _CAPSULE_SHADOW_LAYERS）
-        if self._mode != "expanded":
+        if self._mode == "expanded":
+            # 展开态：一整块无缝岛仔刘海 / 大圆角胶囊面板（去掉双层嵌套胶囊线）
+            panel = QRectF(0.0, 0.0, float(self.width()), float(self.height()))
+            panel_path = build_island_path(
+                panel, shape_mode=shape_mode, expanded=True, pill_radius=22.0,
+            )
+            background, _p, _s = self._style_palette()
+            background = self._readable_card_background(background)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(0, 0, 0, 44))
+            painter.drawPath(panel_path.translated(0.0, 2.5))
+            painter.setBrush(background)
+            painter.drawPath(panel_path)
+            if style == "cloud":
+                paint_cloud_glow(painter, panel_path, panel, self._cloud_cursor_pos)
+            paint_glass_sheen(painter, panel_path, panel, tokens.sheen_alpha)
+            painter.setPen(QPen(tokens.rim, 1.0))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawPath(
+                build_island_path(
+                    panel.adjusted(0.5, 0.5, -0.5, -0.5),
+                    shape_mode=shape_mode,
+                    expanded=True,
+                    pill_radius=21.5,
+                )
+            )
+            shell_path = panel_path
+        else:
+            shell_path = build_island_path(
+                rect, shape_mode=shape_mode, expanded=False, pill_radius=radius,
+            )
+            # 柔和阴影：三层半透明落影
             painter.setPen(Qt.PenStyle.NoPen)
             for inset, drop, alpha in _CAPSULE_SHADOW_LAYERS:
                 painter.setBrush(QColor(0, 0, 0, alpha))
-                painter.drawRoundedRect(
-                    rect.adjusted(inset, 1.0, -inset, drop), radius, radius)
+                shadow_path = build_island_path(
+                    rect.adjusted(inset, 1.0, -inset, drop),
+                    shape_mode=shape_mode,
+                    expanded=False,
+                    pill_radius=radius,
+                )
+                painter.drawPath(shadow_path)
 
-        # 胶囊主体（白色 / 黑色 / 玻璃质感）；内容层已下沉到 _content_cache，
-        # 主/次文字色在这里不再使用
-        background, _primary_color, _secondary_color = self._style_palette()
-        painter.setBrush(background)
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.drawRoundedRect(rect, radius, radius)
-        style = str(self._cfg.get("style") or "dark")
-        if style == "glass":
-            # 玻璃高光描边，强化“液化玻璃”边缘
-            painter.setPen(QPen(QColor(255, 255, 255, 130), 1))
-            painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.drawRoundedRect(rect.adjusted(0.5, 0.5, -0.5, -0.5), radius - 0.5, radius - 0.5)
-        else:
-            # 深色底 key line：在暗壁纸上把轮廓勾出来
-            painter.setPen(QPen(self._keyline_color(), 1))
-            painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.drawRoundedRect(rect.adjusted(0.5, 0.5, -0.5, -0.5), radius - 0.5, radius - 0.5)
-
-        # 顶部光泽（sheen）：受光的一道淡白带，画在外壳之上、内容之下——每帧一笔、
-        # 不进内容缓存（与 _paint_bevel 同口径）。裁剪到胶囊外形：光泽是"表面受光"，
-        # 不能溢出轮廓（squish 鼓出时 rect 已变宽，裁剪切跟着变）。亮风 alpha=0 跳过。
-        sheen_alpha = _SHEEN_ALPHA.get(style, 0)
-        if sheen_alpha:
-            sheen_rect = QRectF(
-                rect.left(), rect.top() + _SHEEN_TOP_PX, rect.width(),
-                rect.height() * _SHEEN_SPAN - _SHEEN_TOP_PX)
-            sheen = QLinearGradient(0, sheen_rect.top(), 0, sheen_rect.bottom())
-            sheen.setColorAt(0.0, QColor(255, 255, 255, sheen_alpha))
-            sheen.setColorAt(1.0, QColor(255, 255, 255, 0))
-            painter.save()
-            clip = QPainterPath()
-            clip.addRoundedRect(rect, radius, radius)
-            painter.setClipPath(clip)
+            background, _primary_color, _secondary_color = self._style_palette()
+            painter.setBrush(background)
             painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(sheen)
-            painter.drawRect(sheen_rect)
-            painter.restore()
+            painter.drawPath(shell_path)
+            if style == "cloud":
+                paint_cloud_glow(painter, shell_path, rect, self._cloud_cursor_pos)
+            paint_glass_sheen(painter, shell_path, rect, tokens.sheen_alpha)
+            painter.setPen(QPen(tokens.rim, 1.0))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawPath(
+                build_island_path(
+                    rect.adjusted(0.5, 0.5, -0.5, -0.5),
+                    shape_mode=shape_mode,
+                    expanded=False,
+                    pill_radius=max(0.0, radius - 0.5),
+                )
+            )
 
-        # 内容层（图标/名称/信息/状态灯）：缓存位图 blit——文字逐帧重画是
-        # 实测大头（见 _content_cache）；内容绝不参与形变，口径与原"按未
-        # 形变静止位绘制"一致。结构变化时旧位图渐出（判据见 _structure_key /
-        # _sync_content_fade）。
+        # 内容层（图标/名称/信息/状态灯）：展开态由岛仔顶栏接管，仅收起态绘制胶囊内容
+        if self._mode == "expanded":
+            return
         content = self._content_cache()
         self._sync_content_fade()
         outgoing = self._content_fade_from
@@ -4435,6 +4570,7 @@ class DynamicIsland(QWidget):
         """重新显示：恢复信息轮询并立即刷新（沉睡期间的内容变化补上），
         几何直接归位（隐藏可能打断了停靠/展开动画）。"""
         super().showEvent(event)
+        self._apply_capture_affinity()
         self._finish_animations()
         self._info_timer.start()
         if self._mode == "expanded":
@@ -4508,6 +4644,10 @@ class DynamicIsland(QWidget):
 
     def leaveEvent(self, event) -> None:  # noqa: N802
         self._cursor_inside = False
+        if self._cloud_cursor_pos is not None:
+            self._cloud_cursor_pos = None
+            if str(self._cfg.get("style") or "") == "cloud":
+                self.update()
         self._hover_scale_target = 1.0
         if self._mode == "expanded":
             self._card_collapse_timer.start()
@@ -4548,6 +4688,9 @@ class DynamicIsland(QWidget):
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event) -> None:  # noqa: N802
+        if str(self._cfg.get("style") or "") == "cloud":
+            self._cloud_cursor_pos = QPointF(event.position())
+            self.update()
         if self._press_global is None or event.buttons() & Qt.MouseButton.LeftButton == 0:
             return
         global_pos = event.globalPosition().toPoint()

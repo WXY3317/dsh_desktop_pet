@@ -593,7 +593,8 @@ def _default_dynamic_island_data() -> dict:
         "info_mode": "time",  # time / balance_tier / balance / custom
         "custom_text": "",
         "show_status": True,
-        "style": "dark",  # dark / light / glass
+        "shape": "notch",  # notch（岛仔刘海）/ pill（圆角胶囊）
+        "style": "dark",  # dark / cream / glass / glass_dark / cloud / light
         "opacity": 1.0,  # 背景不透明度 0.4~1.0
         "accent": "blue",  # 主题色：blue / green / purple / pink / orange
         # 图标：auto=鱼本体头像图片（默认，不碰 emoji 字体栈）；img:<路径>=自定义
@@ -649,10 +650,16 @@ def _clean_dynamic_island_data(value) -> dict:
     result["show_info"] = bool(result["show_info"])
     result["show_status"] = bool(result["show_status"])
     mode = str(result.get("info_mode") or "time").strip()
-    result["info_mode"] = mode if mode in {"time", "balance_tier", "balance", "custom"} else "time"
+    result["info_mode"] = (
+        mode if mode in {"time", "weather", "music", "balance_tier", "balance", "custom"} else "time"
+    )
     result["custom_text"] = str(result.get("custom_text") or "")[:80]
+    shape = str(result.get("shape") or "notch").strip()
+    result["shape"] = shape if shape in {"notch", "pill"} else "notch"
     style = str(result.get("style") or "dark").strip()
-    result["style"] = style if style in {"dark", "light", "glass"} else "dark"
+    result["style"] = (
+        style if style in {"dark", "light", "glass", "glass_dark", "cream", "cloud"} else "dark"
+    )
     # 同族脏值统一走 _float_or_default：手写 float() 只接 TypeError/ValueError，
     # 而 10**400 抛 OverflowError（json 接受的数字字面量），NaN/±inf 也会被
     # max/min 静默留下（两个方向的比较都假，结果取决于参数顺序）。
@@ -686,6 +693,168 @@ def _clean_dynamic_island_data(value) -> dict:
     # 至少保留一个组件：全部关闭时强制显示信息槽，避免空胶囊。
     if not (result["show_icon"] or result["show_name"] or result["show_info"] or result["show_status"]):
         result["show_info"] = True
+    return result
+
+
+DAOZAI_OPTIONAL_TABS: tuple[str, ...] = (
+    "music", "focus", "water", "todo", "weather", "daily", "shelf", "quota",
+    "calendar", "performance", "wireless",
+)
+DAOZAI_ALL_TABS: tuple[str, ...] = ("overview", *DAOZAI_OPTIONAL_TABS)
+DAOZAI_QUOTA_PROVIDERS: tuple[str, ...] = ("deepseek", "workbuddy", "gpt", "claude", "gemini", "glm")
+
+
+def _default_daozai_island_data() -> dict:
+    """岛仔全套 14 项功能设置默认值。"""
+    return {
+        "schema_version": 2,
+        # 通用 & 位置
+        "clock_24h": True,
+        "exclude_from_capture": False,
+        "auto_hide_fullscreen": True,
+        "island_scale": 100,
+        "oled_pixel_shift": False,
+        # 页面管理
+        "enabled_tabs": [tab for tab in DAOZAI_OPTIONAL_TABS if tab != "daily"],
+        "default_tab": "overview",
+        # 音乐
+        "music_enabled": True,
+        "music_island_lyric": True,
+        # 专注与健康
+        "pomo_focus_minutes": 25,
+        "pomo_break_minutes": 5,
+        "water_goal_ml": 2000,
+        "water_step_ml": 250,
+        "sit_reminder_enabled": False,
+        "sit_reminder_minutes": 45,
+        # 待办与置物
+        "clipboard_enabled": True,
+        "clipboard_max_items": 30,
+        "file_shelf_enabled": True,
+        # 消息提醒
+        "notify_enabled": True,
+        "notify_wechat": True,
+        "notify_qq": False,
+        "notify_preview_body": False,
+        "notify_mask_otp": True,
+        # 邮箱
+        "mail_enabled": False,
+        "mail_provider": "qq",
+        "mail_address": "",
+        "mail_otp_hide_seconds": 60,
+        # 日程
+        "calendar_enabled": False,
+        "calendar_source": "local",
+        "calendar_remind_minutes": 10,
+        # AI 额度
+        "quota_enabled": True,
+        "quota_providers": list(DAOZAI_QUOTA_PROVIDERS),
+        "quota_refresh_minutes": 5,
+        # 天气
+        "weather_enabled": True,
+        "weather_source": "open_meteo",
+        "weather_city": "",
+        "weather_resident": True,
+        # 无线设备
+        "wireless_enabled": True,
+        "wireless_resident_battery": True,
+        "wireless_resident_style": "ring_num",
+        "wireless_resident_mode": "auto",
+        "wireless_power_alert": True,
+    }
+
+
+def _int_in_range(value, default: int, lo: int, hi: int) -> int:
+    if isinstance(value, bool):
+        return default
+    try:
+        num = int(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    return max(lo, min(hi, num))
+
+
+def _clean_daozai_island_data(value) -> dict:
+    defaults = _default_daozai_island_data()
+    if not isinstance(value, dict):
+        return defaults
+    result = dict(defaults)
+
+    for bkey in (
+        "clock_24h", "exclude_from_capture", "auto_hide_fullscreen", "oled_pixel_shift",
+        "music_enabled", "music_island_lyric", "sit_reminder_enabled",
+        "clipboard_enabled", "file_shelf_enabled",
+        "notify_enabled", "notify_wechat", "notify_qq", "notify_preview_body", "notify_mask_otp",
+        "mail_enabled", "calendar_enabled", "quota_enabled",
+        "weather_enabled", "weather_resident",
+        "wireless_enabled", "wireless_resident_battery", "wireless_power_alert",
+    ):
+        result[bkey] = _bool_or_default(value.get(bkey), defaults[bkey])
+
+    raw_tabs = value.get("enabled_tabs")
+    if isinstance(raw_tabs, (list, tuple)):
+        seen: set[str] = set()
+        cleaned_tabs: list[str] = []
+        for t in raw_tabs:
+            s = str(t or "").strip()
+            if s in DAOZAI_OPTIONAL_TABS and s not in seen:
+                seen.add(s)
+                cleaned_tabs.append(s)
+        # 旧版只有合并的「日常」页；升级后保留它，并补上岛仔原版的三个独立页。
+        if "daily" in cleaned_tabs and not any(
+            tab in cleaned_tabs for tab in ("focus", "water", "todo")
+        ):
+            cleaned_tabs.extend(("focus", "water", "todo"))
+        if _int_in_range(value.get("schema_version"), 0, 0, 2) < 2:
+            cleaned_tabs.extend(tab for tab in ("calendar", "wireless") if tab not in cleaned_tabs)
+        result["enabled_tabs"] = cleaned_tabs
+    default_tab = str(value.get("default_tab") or "overview").strip()
+    valid_defaults = {"overview", *result["enabled_tabs"]}
+    result["default_tab"] = default_tab if default_tab in valid_defaults else "overview"
+
+    raw_providers = value.get("quota_providers")
+    if isinstance(raw_providers, (list, tuple)):
+        seen_p: set[str] = set()
+        cleaned_p: list[str] = []
+        for p in raw_providers:
+            s = str(p or "").strip()
+            if s in DAOZAI_QUOTA_PROVIDERS and s not in seen_p:
+                seen_p.add(s)
+                cleaned_p.append(s)
+        result["quota_providers"] = cleaned_p
+
+    result["island_scale"] = _int_in_range(value.get("island_scale"), 100, 80, 140)
+    result["pomo_focus_minutes"] = _int_in_range(value.get("pomo_focus_minutes"), 25, 5, 90)
+    result["pomo_break_minutes"] = _int_in_range(value.get("pomo_break_minutes"), 5, 1, 30)
+    result["water_goal_ml"] = _int_in_range(value.get("water_goal_ml"), 2000, 500, 5000)
+    result["water_step_ml"] = _int_in_range(value.get("water_step_ml"), 250, 50, 1000)
+    result["sit_reminder_minutes"] = _int_in_range(value.get("sit_reminder_minutes"), 45, 15, 180)
+    result["clipboard_max_items"] = _int_in_range(value.get("clipboard_max_items"), 30, 10, 100)
+    result["calendar_remind_minutes"] = _int_in_range(value.get("calendar_remind_minutes"), 10, 0, 60)
+    result["quota_refresh_minutes"] = _int_in_range(value.get("quota_refresh_minutes"), 5, 1, 60)
+
+    otp_hide = _int_in_range(value.get("mail_otp_hide_seconds"), 60, 30, 300)
+    result["mail_otp_hide_seconds"] = otp_hide if otp_hide in (30, 60, 300) else 60
+
+    mail_prov = str(value.get("mail_provider") or "qq").strip()
+    result["mail_provider"] = (
+        mail_prov if mail_prov in {"qq", "163", "126", "exmail", "icloud", "gmail", "imap"} else "qq"
+    )
+    result["mail_address"] = str(value.get("mail_address") or "").strip()[:120]
+
+    cal_src = str(value.get("calendar_source") or "local").strip()
+    result["calendar_source"] = (
+        cal_src if cal_src in {"local", "feishu", "dingtalk", "wecom", "caldav"} else "local"
+    )
+
+    w_src = str(value.get("weather_source") or "open_meteo").strip()
+    result["weather_source"] = w_src if w_src in {"open_meteo", "qweather"} else "open_meteo"
+    result["weather_city"] = str(value.get("weather_city") or "").strip()[:64]
+
+    w_style = str(value.get("wireless_resident_style") or "ring_num").strip()
+    result["wireless_resident_style"] = w_style if w_style in {"ring_num", "ring_only"} else "ring_num"
+    w_mode = str(value.get("wireless_resident_mode") or "auto").strip()
+    result["wireless_resident_mode"] = w_mode if w_mode in {"auto", "custom"} else "auto"
     return result
 
 
@@ -1196,6 +1365,7 @@ class Config:
             "character_profiles": {},  # 角色档案：{角色id: {click_talk_bindings: {动画id: [台词]}}}
             "chat_always_on_top": False,  # 聊天窗置顶
             "dynamic_island": _default_dynamic_island_data(),
+            "daozai_island": _default_daozai_island_data(),
             # —— 灵动岛附加指标（P1 Slice C）——
             # 岛胶囊上附加指标段的**有序列表**（段 id 字符串）。**列表序 = 用户
             # 优先级 = 收缩时尾部先被折叠**；合法 id = 内置段（network / cpu /
@@ -1569,6 +1739,7 @@ class Config:
             "character_profiles",
             "chat_always_on_top",
             "dynamic_island",
+            "daozai_island",
             "island_metrics",
             "game_fps_target_mode",
             "game_fps_process",
@@ -1913,6 +2084,7 @@ class Config:
         self.data["character_profiles"] = _clean_character_profiles(self.data.get("character_profiles"))
         self.data["chat_always_on_top"] = bool(self.data.get("chat_always_on_top", False))
         self.data["dynamic_island"] = _clean_dynamic_island_data(self.data.get("dynamic_island"))
+        self.data["daozai_island"] = _clean_daozai_island_data(self.data.get("daozai_island"))
         # 网络信息（issue #172）两键：布尔同规防字符串布尔误开；探测间隔走
         # net_monitor 的区间口径（0.5~60 秒）——真值与消费方共用一处实现，
         # 不在这里另写一份 0.5/60 字面量（两份迟早漂移）。
@@ -2167,6 +2339,7 @@ class Config:
             "character_profiles",
             "chat_always_on_top",
             "dynamic_island",
+            "daozai_island",
             "island_metrics",
             "game_fps_target_mode",
             "game_fps_process",

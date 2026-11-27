@@ -75,11 +75,11 @@ BROWSER_CONTROL_SPEC = {
 SETTINGS_DOMAIN_NAV = (
     ("常规", "settings"),
     ("桌宠", "pet"),
-    ("桌面组件", "island"),
     ("代理", "web"),
     ("功能", "template"),
     ("AI 与对话", "chat"),
     ("接入 AI", "automation"),
+    ("灵动岛", "island"),
 )
 
 BROWSER_CONTROL_STYLESHEET = """

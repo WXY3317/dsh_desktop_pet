@@ -1316,6 +1316,8 @@ class AppShell:
         self._notification_click_callback = None
         self._toast_windows: list[DesktopNotification] = []
         self.island = None
+        self._island_fullscreen_timer = None
+        self._island_hidden_for_fullscreen = False
         self.island_collision = None  # 果冻墙：岛的静态碰撞体（island_collision.py）
         self.island_chat = None  # 岛对话气泡：桌宠隐藏时的交互面（island_chat.py）
         self._balance_busy = False
@@ -1410,6 +1412,8 @@ class AppShell:
             self._mark_slot0_profile_unusable(migration)
         pet_profiles.migrate_active_set(config.dir)
         active_slots = list(pet_profiles.load_active_set(config.dir).slots)
+        if os.environ.get("DSH_DAOZAI_HOST") == "1":
+            active_slots = [0]
         if self._slot0_profile_unusable:
             # 只在**内存**里摘掉 0：持久化活跃集合只由用户显式生成/关闭触发，
             # 启动期不替用户改盘（也不"自动修复"坏档案）。
@@ -2926,6 +2930,11 @@ class AppShell:
                 body.stop()
             except Exception:
                 logging.exception("退出时停止灵动岛碰撞体失败")
+        timer = getattr(self, "_island_fullscreen_timer", None)
+        if timer is not None:
+            timer.stop()
+            timer.deleteLater()
+            self._island_fullscreen_timer = None
         # 进程级全局订阅注销：类级 list 长期持有本 shell 强引用，不注销会
         # 阻碍 GC（no-chat 变体无 ChatService，导入守卫与注册处同口径）
         try:
@@ -3153,6 +3162,9 @@ class AppShell:
         """按配置创建/隐藏灵动岛；桌宠隐藏后灵动岛仍可常驻。"""
         island_cfg = self.config.get("dynamic_island", {})
         enabled = bool(island_cfg.get("enabled", True)) if isinstance(island_cfg, dict) else False
+        # 岛仔宿主模式只运行桌宠；岛体和岛设置由 Rust 宿主负责。
+        if os.environ.get("DSH_DAOZAI_HOST") == "1":
+            enabled = False
         if not feature_activation_mod.is_active("dynamic_island"):
             # 功能模块未激活 = 岛**不创建**（下面的 hide 分支只停定时器，岛对象、
             # 四路采样槽与 FPS 订阅都还留着，那条路径不算停用）。岛自己的
@@ -3160,6 +3172,10 @@ class AppShell:
             # （config 默认 True / 设置页默认 False），绝不拿它判模块激活。
             enabled = False
         if not enabled:
+            timer = getattr(self, "_island_fullscreen_timer", None)
+            if timer is not None:
+                timer.stop()
+            self._island_hidden_for_fullscreen = False
             if getattr(self, "island", None) is not None:
                 self.island.hide()
             # 4.3：overlay 拓扑摘岛桥（岛停用即撤墙）
@@ -3212,6 +3228,7 @@ class AppShell:
         # 批5.2a：灵动岛按**聚合**可见态同步（任一窗可见 = 可见），替代只看主窗。
         self.island.set_pet_visible(self._aggregate_pet_visible())
         self.island.show()
+        self._sync_island_fullscreen_timer()
         # 4.3：overlay 拓扑下岛墙由 sprite 碰撞世界的岛桥接管（attach 幂等）。
         # 岛自己的 collision_enabled 门只能在这里判：旧 body 路径
         # （_sync_island_collision）读到该键后走 overlay 分支直接 return，键值被
@@ -3224,6 +3241,45 @@ class AppShell:
                 if isinstance(island_cfg, dict) else True
             overlay_shell.attach_island(self.island if wall_enabled else None)
         self._sync_island_collision(island_cfg)
+
+    def _sync_island_fullscreen_timer(self) -> None:
+        """岛自己的全屏门；与桌宠显隐开关互不覆盖。"""
+        if getattr(self, "app", None) is None:
+            return  # __new__ 测试桩没有事件循环所有权
+        options = self.config.get("daozai_island", {})
+        enabled = isinstance(options, dict) and bool(options.get("auto_hide_fullscreen", True))
+        timer = getattr(self, "_island_fullscreen_timer", None)
+        if not enabled:
+            if timer is not None:
+                timer.stop()
+            self._island_hidden_for_fullscreen = False
+            return
+        if timer is None:
+            timer = QTimer()
+            timer.setInterval(1000)
+            timer.timeout.connect(self._on_island_fullscreen_tick)
+            self._island_fullscreen_timer = timer
+        if not timer.isActive():
+            timer.start()
+        self._on_island_fullscreen_tick()
+
+    def _on_island_fullscreen_tick(self) -> None:
+        island = getattr(self, "island", None)
+        if island is None or not shiboken6.isValid(island):
+            return
+        try:
+            from . import platform_win
+
+            hit = bool(platform_win._fg_fullscreen_probe()[0])
+        except Exception:
+            logging.debug("灵动岛全屏探测失败", exc_info=True)
+            return
+        if hit and island.isVisible():
+            island.hide()
+            self._island_hidden_for_fullscreen = True
+        elif not hit and getattr(self, "_island_hidden_for_fullscreen", False):
+            island.show()
+            self._island_hidden_for_fullscreen = False
 
     def _sync_island_collision(self, island_cfg) -> None:
         """果冻墙：按配置创建/启停岛的碰撞体（island_collision.py）。

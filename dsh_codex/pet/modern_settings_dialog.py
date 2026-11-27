@@ -159,6 +159,7 @@ from . import settings_ai_integrate
 from . import settings_interaction
 from .music import settings as settings_music
 from . import feature_activation as _fa
+from . import settings_daozai
 from . import settings_network
 from . import settings_page_guide
 from .divination import settings as settings_divination
@@ -377,17 +378,29 @@ class ModernSettingsDialog(QDialog):
         self.island_info_mode_select = ModernSelect(self, width=160)
         for label, value in (
             ("当前时间", "time"),
+            ("实时天气", "weather"),
+            ("音乐播放", "music"),
             ("余额峰谷", "balance_tier"),
             ("余额数值", "balance"),
             ("自定义短文本", "custom"),
         ):
             self.island_info_mode_select.addItem(label, value)
         self.island_info_mode_select.setCurrentData(str(island_cfg.get("info_mode") or "time"))
+        self.island_shape_select = ModernSelect(self, width=160)
+        for label, value in (
+            ("刘海（岛仔）", "notch"),
+            ("胶囊", "pill"),
+        ):
+            self.island_shape_select.addItem(label, value)
+        self.island_shape_select.setCurrentData(str(island_cfg.get("shape") or "notch"))
         self.island_style_select = ModernSelect(self, width=160)
         for label, value in (
-            ("黑色", "dark"),
-            ("白色", "light"),
-            ("玻璃质感", "glass"),
+            ("经典黑（岛仔）", "dark"),
+            ("奶油（岛仔）", "cream"),
+            ("毛玻璃·浅（岛仔）", "glass"),
+            ("毛玻璃·深（岛仔）", "glass_dark"),
+            ("悬浮云（岛仔）", "cloud"),
+            ("纯白", "light"),
         ):
             self.island_style_select.addItem(label, value)
         self.island_style_select.setCurrentData(str(island_cfg.get("style") or "dark"))
@@ -529,9 +542,15 @@ class ModernSettingsDialog(QDialog):
                     SettingRow("dynamic_island_status", "显示状态灯", "显示右侧状态圆点。", self.island_status_check),
                     SettingRow("dynamic_island_info_mode", "信息栏显示什么", "选择信息栏显示的内容；自定义文本在下方填写。", self.island_info_mode_select),
                     SettingRow(
+                        "dynamic_island_shape",
+                        "岛体形态",
+                        "岛仔刘海（顶部外翻凹肩 + 底部大圆角）或圆角胶囊形态。",
+                        self.island_shape_select,
+                    ),
+                    SettingRow(
                         "dynamic_island_style",
-                        "背景风格",
-                        "黑色 / 白色 / 苹果式玻璃质感；配合下方不透明度可调出半透明质感（纯自绘，低占用）。",
+                        "岛体皮肤",
+                        "岛仔五款原生皮肤：经典黑 / 奶油 / 毛玻璃·浅 / 毛玻璃·深 / 悬浮云（鼠标跟随流光）。",
                         self.island_style_select,
                     ),
                     SettingRow("dynamic_island_opacity", "背景不透明度", "越低越透（0.4~1.0）；配合深色底在低占用下做出半透明质感。", self.island_opacity_spin),
@@ -573,6 +592,8 @@ class ModernSettingsDialog(QDialog):
         # 灵动岛指标（issue #172 + P1 Slice C）：控件/行/保存在 settings_network（行数预算原因）。
         island_layout.addWidget(SettingsSection(
             "桌面组件", settings_network.build_island_network_rows(self), island_content))
+        island_layout.addWidget(SettingsSection(
+            "岛仔功能与日常", settings_daozai.build_daozai_rows(self), island_content))
         island_layout.addStretch(1)
         self._add_page("灵动岛", "island", self._page_shell("灵动岛", island_content))
 
@@ -1384,11 +1405,15 @@ class ModernSettingsDialog(QDialog):
         # 「桌面胶囊（灵动岛）」卡片（R2 §一-2）。只拆探测间隔行，其余岛行不动。
         interval_rows = [row for row in island_rows
                          if row.objectName() == "settingRow_network_probe_interval"]
-        island_rows = [row for row in island_rows if row not in interval_rows]
+        daozai_rows = [row for row in island_rows
+                       if row.objectName().startswith("settingRow_daozai_")]
+        island_rows = [row for row in island_rows
+                       if row not in interval_rows and row not in daozai_rows]
         # 灵动岛模块未激活：整域只有岛内容 → 域本身消失（同语音域空域机制）。
         desktop_components = page_content(
             [
                 ("桌面胶囊（灵动岛）", island_rows),
+                ("岛仔功能与日常", daozai_rows),
                 ("网络延迟检测（高级）", interval_rows, True),
             ]
         ) if _fa.is_active("dynamic_island") else None
@@ -1585,23 +1610,45 @@ class ModernSettingsDialog(QDialog):
 
         self._proxy_panel = build_proxy_settings_content(self)
 
+        # 统一岛仔 + 桌宠单层设置侧栏：岛仔 14 项 + 桌宠全部 6 项，消除双层嵌套侧栏
+        from PySide6.QtWidgets import QListWidgetItem
+        from .settings_daozai_center import DaozaiSettingsCenter, badge_icon
+
+        self._daozai_center = (
+            DaozaiSettingsCenter(self.config, self)
+            if _fa.is_active("dynamic_island") else None
+        )
+        self.setWindowTitle("岛仔与桌宠设置")
+
         while self.pages.count():
             self.pages.removeWidget(self.pages.widget(0))
         self.sidebar.clear()
-        domain_content = {
-            "常规": general,
-            "桌宠": pet,
-            "桌面组件": desktop_components,
-            "代理": self._proxy_panel,
-            "功能": self._features_page,
-            "AI 与对话": ai_sections,
-            "接入 AI": ai_integrate,
-        }
-        for label, icon in SETTINGS_DOMAIN_NAV:
-            content = domain_content.get(label)
+        self.sidebar.setIconSize(QSize(20, 20))
+
+        # 1) 岛仔 14 项设置（通用/外观/位置/页面管理 + 音乐/专注/待办/消息/邮箱/日程/AI额度/天气/系统性能/无线设备）
+        if self._daozai_center is not None:
+            for _group, _tid, title, color, sym, page_widget in self._daozai_center.detach_pages():
+                item = QListWidgetItem(badge_icon(sym, color, 20), title)
+                item.setSizeHint(QSize(0, 32))
+                self.sidebar.addItem(item)
+                self.pages.addWidget(page_widget)
+
+        # 2) 桌宠全部设置统一并入同一侧栏（桌宠常规 / 桌宠 / 代理 / 功能模块 / AI 与对话 / 接入 AI）
+        pet_domains = (
+            ("桌宠常规", general, "#6366F1", "⚙"),
+            ("桌宠", pet, "#EC4899", "★"),
+            ("代理", self._proxy_panel, "#0EA5E9", "◉"),
+            ("功能模块", self._features_page, "#7C3AED", "⊞"),
+            ("AI 与对话", ai_sections, "#10B981", "✦"),
+            ("接入 AI", ai_integrate, "#F59E0B", "⚡"),
+        )
+        for label, content, color, sym in pet_domains:
             if content is None:
                 continue
-            self._add_page(label, icon, self._page_shell(label, content))
+            item = QListWidgetItem(badge_icon(sym, color, 20), label)
+            item.setSizeHint(QSize(0, 32))
+            self.sidebar.addItem(item)
+            self.pages.addWidget(self._page_shell(label, content))
         for page in old_pages.values():
             page.deleteLater()
         # 搜索索引随重建刷新：初装时收集的行可能已随旧页销毁（外部改配置触发
@@ -1833,7 +1880,7 @@ class ModernSettingsDialog(QDialog):
         # 灵动岛模块未激活：岛行未挂出，其键不写回——判活必须先于任何控件
         # 读取（旧页 deleteLater 会连坐销毁未搬走的行控件，先求值 dict 就是
         # RuntimeError；astra 盲审 P1-1）。agent_cfg 同理（2517 行同型）。
-        if _fa.is_active("dynamic_island"):
+        if _fa.is_active("dynamic_island") and getattr(self, "_daozai_center", None) is None:
             self.config.set("dynamic_island", {
             "enabled": self.island_enabled_check.isChecked(),
             "show_icon": self.island_icon_check.isChecked(),
@@ -1842,6 +1889,7 @@ class ModernSettingsDialog(QDialog):
             "info_mode": str(self.island_info_mode_select.currentData() or "time"),
             "custom_text": self.island_custom_text_edit.text().strip(),
             "show_status": self.island_status_check.isChecked(),
+            "shape": str(self.island_shape_select.currentData() or "notch"),
             "style": str(self.island_style_select.currentData() or "dark"),
             "opacity": float(self.island_opacity_spin.value()),
             "accent": str(self.island_accent_select.currentData() or "blue"),
@@ -1979,7 +2027,11 @@ class ModernSettingsDialog(QDialog):
         )
         if self.ai_page is not None:
             self.ai_page.save()
-        settings_network.save_network_settings(self)
+        if getattr(self, "_daozai_center", None) is not None:
+            self._daozai_center.save_to_config(self.config)
+        else:
+            settings_network.save_network_settings(self)
+            settings_daozai.save_daozai_settings(self)
         if _fa.is_active("divination"):
             settings_divination.save_divination_settings(self)
         settings_hotkeys.save_hotkey_settings(self)

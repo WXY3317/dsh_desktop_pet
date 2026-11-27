@@ -77,6 +77,7 @@ from __future__ import annotations
 import copy
 import logging
 import math
+import os
 import queue
 import sys
 import threading
@@ -1356,6 +1357,8 @@ class OverlayShell(QObject):
                 slot0_unusable = True
             pet_profiles.migrate_active_set(config_dir)
             remembered = list(pet_profiles.load_active_set(config_dir).slots)
+            if os.environ.get("DSH_DAOZAI_HOST") == "1":
+                remembered = [0]
             if slot0_unusable or 0 not in remembered:
                 self._remembered_active = []
             else:
@@ -5516,6 +5519,8 @@ class OverlayShell(QObject):
         首次生成，自主宠向右错开（角色继承主配置）。spawn 后按该 slot 的配置
         下发设置，并建它自己的气泡/自言自语宿主（旧架构一窗一气泡一计时）。
         """
+        if os.environ.get("DSH_DAOZAI_HOST") == "1" and slot != 0:
+            raise ValueError("岛仔集成模式只支持一只桌宠")
         from . import config_write_lock, pet_profiles
 
         config_dir = self._spawn_config_dir()
