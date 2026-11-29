@@ -1654,6 +1654,7 @@ pub(crate) const SETTINGS_TAB_WIRELESS: usize = 16;
 pub(crate) const SETTINGS_TAB_DESKTOP_PET: usize = 19;
 pub(crate) const SETTINGS_TAB_PROXY: usize = 20;
 pub(crate) const SETTINGS_TAB_PET_CHAT: usize = 21;
+pub(crate) const SETTINGS_TAB_HOTKEYS: usize = 22;
 #[cfg_attr(not(feature="sdk-js"),allow(dead_code))]
 pub(crate) const SETTINGS_TAB_PLUGINS: usize = 17;
 #[cfg(feature="sdk-js")]
@@ -1661,10 +1662,10 @@ pub(crate) const SETTINGS_TAB_PLUGIN_DETAIL: usize = 18;
 /// 侧栏：一项就是一页，不再有页内子标签。专注与健康（2、3）、待办与置物（4、5）各合成一页；
 /// 插件和关于固定在左下角，上方一条细线和功能页分开。
 /// 第四列是这一项之前的分组标题。
-const SETTINGS_GROUPS: [(&str,usize,usize,&str);18 + cfg!(feature="sdk-js") as usize] = [
+const SETTINGS_GROUPS: [(&str,usize,usize,&str);19 + cfg!(feature="sdk-js") as usize] = [
     ("通用",0,0,"岛仔"), ("外观",SETTINGS_TAB_APPEARANCE,SETTINGS_TAB_APPEARANCE,""), ("位置",SETTINGS_TAB_POSITION,SETTINGS_TAB_POSITION,""), ("页面管理",SETTINGS_TAB_PAGES,SETTINGS_TAB_PAGES,""),
     ("音乐",1,1,"功能"), ("专注与健康",2,3,""), ("待办与置物",4,5,""), ("消息提醒",6,6,""), ("邮箱",7,7,""), ("日程",8,8,""), ("AI 额度",11,11,""), ("天气",12,12,""), ("系统性能",15,15,""), ("无线设备",SETTINGS_TAB_WIRELESS,SETTINGS_TAB_WIRELESS,""),
-    ("桌宠",SETTINGS_TAB_DESKTOP_PET,SETTINGS_TAB_DESKTOP_PET,"桌宠"), ("代理",SETTINGS_TAB_PROXY,SETTINGS_TAB_PROXY,""), ("AI 对话",SETTINGS_TAB_PET_CHAT,SETTINGS_TAB_PET_CHAT,""),
+    ("桌宠",SETTINGS_TAB_DESKTOP_PET,SETTINGS_TAB_DESKTOP_PET,"桌宠"), ("代理",SETTINGS_TAB_PROXY,SETTINGS_TAB_PROXY,""), ("AI 对话",SETTINGS_TAB_PET_CHAT,SETTINGS_TAB_PET_CHAT,""), ("快捷键",SETTINGS_TAB_HOTKEYS,SETTINGS_TAB_HOTKEYS,""),
     #[cfg(feature="sdk-js")] ("插件",SETTINGS_TAB_PLUGINS,SETTINGS_TAB_PLUGINS,""),
     ("关于",9,9,""),
 ];
@@ -1746,6 +1747,7 @@ impl App {
             SETTINGS_TAB_DESKTOP_PET=>egui::include_image!("../assets/settings-icons/system/appearance.svg"),
             SETTINGS_TAB_PROXY=>egui::include_image!("../assets/settings-icons/system/performance.svg"),
             SETTINGS_TAB_PET_CHAT=>egui::include_image!("../assets/settings-icons/system/notifications.svg"),
+            SETTINGS_TAB_HOTKEYS=>egui::include_image!("../assets/settings-icons/system/hotkeys.svg"),
             #[cfg(feature="sdk-js")]
             SETTINGS_TAB_PLUGINS=>egui::include_image!("../assets/settings-icons/system/shelf.svg"),
             _=>egui::include_image!("../assets/settings-icons/system/about.svg"),
@@ -1988,6 +1990,9 @@ impl App {
                     SETTINGS_TAB_PET_CHAT => {
                         self.pet_chat_settings_ui(ui);
                     }
+                    SETTINGS_TAB_HOTKEYS => {
+                        self.hotkeys_settings_ui(ui);
+                    }
                     15=>{
                         let on=self.settings_feature_header(ui,crate::app::PERFORMANCE_PAGE,"查看硬件负载和实时吞吐量",|_,_|{});
                         ui.add_enabled_ui(on,|ui|self.performance_settings(ui));
@@ -2064,7 +2069,7 @@ impl App {
                             if self.plugins.page_shortcut_settings(ui,&mut self.settings.show_page_shortcuts) {
                                 ui.separator();
                             }
-                            let descriptions=["播放控制与同步歌词","番茄钟与休息计时","喝水与久坐提醒","临时收纳文件位置","任务清单与到期提醒","邮件摘要与验证码","Agent 剩余额度和账号切换","月历、邮件邀请与工作日程","当地天气与七日预报","处理器、显卡、内存、网络与磁盘","蓝牙设备连接状态与多来源电量"];
+                            let descriptions=["播放控制与同步歌词","番茄钟与休息计时","喝水与久坐提醒","临时收纳文件位置","任务清单与到期提醒","邮件摘要与验证码","Agent 剩余额度和账号切换","月历、邮件邀请与工作日程","当地天气与七日预报","处理器、显卡、内存、网络与磁盘","蓝牙设备连接状态与多来源电量","代理开关、节点测速与国家优选"];
                             ui.label(egui::RichText::new("拖动左侧手柄调整顺序；关闭的功能不在后台运行，不同步也不提醒，已有数据保留。").size(11.5).color(settings_color(ctx,Color32::from_gray(180),Color32::from_gray(75))));
                             #[derive(Clone)]
                             struct PageDrag(usize);

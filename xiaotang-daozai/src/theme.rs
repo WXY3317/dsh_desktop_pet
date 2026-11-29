@@ -276,6 +276,32 @@ fn build_fonts()->FontDefinitions {
         list.extend(builtin.iter().cloned());
         fonts.families.insert(fam.clone(), list);
     }
+
+    // 对话窗口专用清透细体族（Segoe UI Semilight + 微软雅黑 Light index=0），
+    // 补偿 egui/ab_glyph 在浅色白底上的笔画发粗，视觉字重与行间距贴近 Codex / DirectWrite 微软雅黑常规体。
+    let chat_latin = find(&[("segoeuisl.ttf", 0), ("segoeui.ttf", 0), ("selawk.ttf", 0)], &dirs);
+    let chat_cjk = find(
+        &[
+            ("msyhl.ttc", 0),
+            ("msyh.ttc", 0),
+            ("NotoSansSC-Regular.otf", 0),
+            ("NotoSansCJK-Regular.ttc", 2),
+        ],
+        &dirs,
+    );
+    let mut chat_list = Vec::new();
+    if let Some(k) = add(&mut fonts, &chat_latin, "chat_latin".into()) {
+        chat_list.push(k);
+    }
+    if let Some(k) = add(&mut fonts, &chat_cjk, "chat_cjk".into()) {
+        chat_list.push(k);
+    }
+    if let Some(k) = add(&mut fonts, &korean[0], "korean0".into()) {
+        chat_list.push(k);
+    }
+    chat_list.extend(builtin.iter().cloned());
+    fonts.families.insert(FontFamily::Name("chat".into()), chat_list);
+
     fonts
 }
 

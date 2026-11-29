@@ -246,8 +246,8 @@ pub struct Settings {
     pub browser_minimal: bool,
     pub avoid_browsers: bool,
     pub avoid_apps: Vec<(String,String)>,
-    pub visible_pages: [bool; 11],
-    pub page_order: [usize; 11],
+    pub visible_pages: [bool; 12],
+    pub page_order: [usize; 12],
     pub show_page_shortcuts: bool,
     pub show_clock: bool,
     pub resident_date: ResidentDate,
@@ -335,7 +335,9 @@ pub struct Settings {
     pub render_compat_reason: String,
     // ---- 桌宠、Clash 代理与 AI 对话（方案 A 原生 Rust 集成） ----
     pub desktop_pet_enabled: bool,
+    pub desktop_pet_ai_costume: bool,
     pub desktop_pet_character: String,
+    pub desktop_pet_name: String,
     pub desktop_pet_scale: u32,
     pub desktop_pet_x: f32,
     pub desktop_pet_y: f32,
@@ -345,11 +347,23 @@ pub struct Settings {
     pub pet_chat_model: String,
     pub pet_chat_api_key: String,
     pub pet_chat_system_prompt: String,
+    pub pet_chat_provider_name: String,
+    pub pet_chat_thinking_mode: String,
+    pub pet_chat_reasoning_effort: String,
+    pub pet_chat_web_search: bool,
+    pub pet_chat_roleplay_enabled: bool,
+    pub pet_chat_roleplay_scene: String,
+    pub pet_chat_temperature: f32,
+    pub pet_chat_max_tokens: u32,
+    pub pet_chat_timeout: u32,
+    pub hotkey_enabled: bool,
+    pub hotkey_open_settings: String,
+    pub hotkey_open_chat: String,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { display_id: String::new(), skin: Skin::Classic, island_shape: IslandShape::Notch, glass_blur: true, island_size: 100, island_offset: 0, oled_shift: false, dock: Dock::Top, settings_theme: Default::default(), pet: true, minimal: false, browser_minimal: false, avoid_browsers: true, avoid_apps: Vec::new(), visible_pages: [true,true,true,true,true,true,true,true,true,false,true], page_order: [0,1,2,3,4,5,6,7,8,9,10], show_page_shortcuts: true, show_clock: true, resident_date: ResidentDate::Off, show_battery: true, show_weather: true, show_performance: true, performance_bar: Default::default(), performance_metrics: 7, performance_view: Default::default(), clock_12h: false, clock_period: 0, clock_seconds: false, resident_order: Vec::new(), system_hud: true, bluetooth_notifications: true, show_bluetooth:true, bluetooth_pinned:Vec::new(), bluetooth_resident_style:0, bluetooth_resident_custom:false, bluetooth_battery_notifications:true, read_notifications:false, wechat_notifications:false, wecom_notifications:false, feishu_notifications:false, dingtalk_notifications:false, wechat_tray_open:false, qq_only:false, notification_preview:false, notifications: true, system_notify: true, sound: false, lyrics_enabled:true, island_lyrics:false, lyric_delay_ms:-350, hide_fullscreen: true, exclude_from_capture: false, avoid_top_bar: true, top_bar_on_top: false, focus_minutes: 25, rest_minutes: 5, water_minutes: 45, serving_ml: 250, water_start: 9, water_end: 22, sit_remind: true, sit_minutes: 60, lunch_rest: true, lunch_start: 720, lunch_end: 810, mail_enabled: true, mail_sync_operations:false, mail_code_only_notifications: false, mail_code: true, mail_code_popup: false, mail_code_hide_seconds:60, mail_interval: 120, mail_ics: 15, ignored_mail_events: Vec::new(), calendar_prompt: true, calendar_auto_sync: true, clipboard_history: true, weather_city: String::new(), weather_position: None, weather_saved: Vec::new(), render_compat: false, render_compat_reason: String::new(), desktop_pet_enabled: true, desktop_pet_character: "deepseek".into(), desktop_pet_scale: 100, desktop_pet_x: 1120.0, desktop_pet_y: 520.0, desktop_pet_chars_dir: String::new(), clash_engine_dir: String::new(), pet_chat_api_url: "https://api.deepseek.com/v1".into(), pet_chat_model: "deepseek-chat".into(), pet_chat_api_key: String::new(), pet_chat_system_prompt: "你是一只可爱的桌面宠物伙伴，回答简洁友好。".into() }
+        Self { display_id: String::new(), skin: Skin::Classic, island_shape: IslandShape::Notch, glass_blur: true, island_size: 100, island_offset: 0, oled_shift: false, dock: Dock::Top, settings_theme: Default::default(), pet: true, minimal: false, browser_minimal: false, avoid_browsers: true, avoid_apps: Vec::new(), visible_pages: [true,true,true,true,true,true,true,true,true,false,true,true], page_order: [0,1,2,3,4,5,6,7,8,9,10,11], show_page_shortcuts: true, show_clock: true, resident_date: ResidentDate::Off, show_battery: true, show_weather: true, show_performance: true, performance_bar: Default::default(), performance_metrics: 7, performance_view: Default::default(), clock_12h: false, clock_period: 0, clock_seconds: false, resident_order: Vec::new(), system_hud: true, bluetooth_notifications: true, show_bluetooth:true, bluetooth_pinned:Vec::new(), bluetooth_resident_style:0, bluetooth_resident_custom:false, bluetooth_battery_notifications:true, read_notifications:false, wechat_notifications:false, wecom_notifications:false, feishu_notifications:false, dingtalk_notifications:false, wechat_tray_open:false, qq_only:false, notification_preview:false, notifications: true, system_notify: true, sound: false, lyrics_enabled:true, island_lyrics:false, lyric_delay_ms:-350, hide_fullscreen: true, exclude_from_capture: false, avoid_top_bar: true, top_bar_on_top: false, focus_minutes: 25, rest_minutes: 5, water_minutes: 45, serving_ml: 250, water_start: 9, water_end: 22, sit_remind: true, sit_minutes: 60, lunch_rest: true, lunch_start: 720, lunch_end: 810, mail_enabled: true, mail_sync_operations:false, mail_code_only_notifications: false, mail_code: true, mail_code_popup: false, mail_code_hide_seconds:60, mail_interval: 120, mail_ics: 15, ignored_mail_events: Vec::new(), calendar_prompt: true, calendar_auto_sync: true, clipboard_history: true, weather_city: String::new(), weather_position: None, weather_saved: Vec::new(), render_compat: false, render_compat_reason: String::new(), desktop_pet_enabled: true, desktop_pet_ai_costume: true, desktop_pet_character: "shenshen".into(), desktop_pet_name: "深深".into(), desktop_pet_scale: 100, desktop_pet_x: 1120.0, desktop_pet_y: 520.0, desktop_pet_chars_dir: String::new(), clash_engine_dir: String::new(), pet_chat_api_url: "https://api.deepseek.com/v1".into(), pet_chat_model: "deepseek-chat".into(), pet_chat_api_key: String::new(), pet_chat_system_prompt: "你是一只可爱的桌面宠物伙伴，回答简洁友好。".into(), pet_chat_provider_name: "DeepSeek 官方".into(), pet_chat_thinking_mode: "auto".into(), pet_chat_reasoning_effort: "medium".into(), pet_chat_web_search: false, pet_chat_roleplay_enabled: false, pet_chat_roleplay_scene: String::new(), pet_chat_temperature: 0.7, pet_chat_max_tokens: 2048, pet_chat_timeout: 60, hotkey_enabled: true, hotkey_open_settings: crate::global_hotkeys::DEFAULT_HOTKEY_SETTINGS.into(), hotkey_open_chat: crate::global_hotkeys::DEFAULT_HOTKEY_CHAT.into() }
     }
 }
 
@@ -430,7 +444,7 @@ impl Settings {
                 "performance_bar" => s.performance_bar = crate::performance::BarStyle::parse(&v),
                 "performance_metrics" => s.performance_metrics = v.parse::<u16>().unwrap_or(s.performance_metrics) & 0x1ff,
                 "performance_view" => s.performance_view = crate::performance::View::parse(&v),
-                "visible_pages" if (6..=11).contains(&v.len()) && v.bytes().all(|b| b==b'0' || b==b'1') => {
+                "visible_pages" if (6..=12).contains(&v.len()) && v.bytes().all(|b| b==b'0' || b==b'1') => {
                     for (enabled,value) in s.visible_pages.iter_mut().zip(v.bytes()) { *enabled=value==b'1'; }
                     for enabled in s.visible_pages[..9].iter_mut().skip(v.len()){*enabled=v.bytes().any(|b|b==b'1');}
                 }
@@ -492,7 +506,9 @@ impl Settings {
                 "render_compat" => s.render_compat = v == "1",
                 "render_compat_reason" => s.render_compat_reason = v.chars().filter(|c| !c.is_control()).take(200).collect(),
                 "desktop_pet_enabled" => s.desktop_pet_enabled = v == "1",
+                "desktop_pet_ai_costume" => s.desktop_pet_ai_costume = v == "1",
                 "desktop_pet_character" => if !v.trim().is_empty() { s.desktop_pet_character = v.trim().to_string(); },
+                "desktop_pet_name" => s.desktop_pet_name = v.chars().filter(|c| !c.is_control()).take(32).collect::<String>().trim().to_string(),
                 "desktop_pet_scale" => if let Ok(n) = v.parse::<u32>() { s.desktop_pet_scale = n.clamp(50, 200); },
                 "desktop_pet_x" => if let Ok(n) = v.parse::<f32>() { if n.is_finite() { s.desktop_pet_x = n; } },
                 "desktop_pet_y" => if let Ok(n) = v.parse::<f32>() { if n.is_finite() { s.desktop_pet_y = n; } },
@@ -501,7 +517,19 @@ impl Settings {
                 "pet_chat_api_url" => if !v.trim().is_empty() { s.pet_chat_api_url = v.trim().to_string(); },
                 "pet_chat_model" => if !v.trim().is_empty() { s.pet_chat_model = v.trim().to_string(); },
                 "pet_chat_api_key" => s.pet_chat_api_key = v.trim().to_string(),
-                "pet_chat_system_prompt" => s.pet_chat_system_prompt = v.trim().to_string(),
+                "pet_chat_system_prompt" => s.pet_chat_system_prompt = v.replace("\\n", "\n"),
+                "pet_chat_provider_name" => if !v.trim().is_empty() { s.pet_chat_provider_name = v.trim().to_string(); },
+                "pet_chat_thinking_mode" => if matches!(v.as_str(), "off" | "auto" | "on") { s.pet_chat_thinking_mode = v.to_string(); },
+                "pet_chat_reasoning_effort" => if matches!(v.as_str(), "low" | "medium" | "high") { s.pet_chat_reasoning_effort = v.to_string(); },
+                "pet_chat_web_search" => s.pet_chat_web_search = v == "1",
+                "pet_chat_roleplay_enabled" => s.pet_chat_roleplay_enabled = v == "1",
+                "pet_chat_roleplay_scene" => s.pet_chat_roleplay_scene = v.replace("\\n", "\n"),
+                "pet_chat_temperature" => if let Ok(n) = v.parse::<f32>() { if n.is_finite() { s.pet_chat_temperature = n.clamp(0.0, 2.0); } },
+                "pet_chat_max_tokens" => if let Ok(n) = v.parse::<u32>() { s.pet_chat_max_tokens = n.clamp(256, 32768); },
+                "pet_chat_timeout" => if let Ok(n) = v.parse::<u32>() { s.pet_chat_timeout = n.clamp(10, 300); },
+                "hotkey_enabled" => s.hotkey_enabled = v != "0",
+                "hotkey_open_settings" => s.hotkey_open_settings = v.trim().to_string(),
+                "hotkey_open_chat" => s.hotkey_open_chat = v.trim().to_string(),
                 _ => {}
             }
         }
@@ -512,6 +540,20 @@ impl Settings {
         }
         s.weather_saved.dedup();s.weather_saved.truncate(crate::weather::MAX_CITIES);
         s
+    }
+
+    pub fn resolved_pet_name(&self) -> String {
+        let custom = self.desktop_pet_name.trim();
+        if !custom.is_empty() {
+            return custom.to_string();
+        }
+        if self.desktop_pet_character == "shenshen" {
+            "深深".into()
+        } else if !self.desktop_pet_character.trim().is_empty() {
+            self.desktop_pet_character.trim().to_string()
+        } else {
+            "DeepSeek".into()
+        }
     }
 
     pub fn save(&self) {
@@ -601,7 +643,9 @@ impl Settings {
                 ("render_compat".into(), (self.render_compat as u8).to_string()),
                 ("render_compat_reason".into(), self.render_compat_reason.clone()),
                 ("desktop_pet_enabled".into(), (self.desktop_pet_enabled as u8).to_string()),
+                ("desktop_pet_ai_costume".into(), (self.desktop_pet_ai_costume as u8).to_string()),
                 ("desktop_pet_character".into(), self.desktop_pet_character.clone()),
+                ("desktop_pet_name".into(), self.desktop_pet_name.clone()),
                 ("desktop_pet_scale".into(), self.desktop_pet_scale.clamp(50, 200).to_string()),
                 ("desktop_pet_x".into(), format!("{:.1}", self.desktop_pet_x)),
                 ("desktop_pet_y".into(), format!("{:.1}", self.desktop_pet_y)),
@@ -610,7 +654,19 @@ impl Settings {
                 ("pet_chat_api_url".into(), self.pet_chat_api_url.clone()),
                 ("pet_chat_model".into(), self.pet_chat_model.clone()),
                 ("pet_chat_api_key".into(), self.pet_chat_api_key.clone()),
-                ("pet_chat_system_prompt".into(), self.pet_chat_system_prompt.clone()),
+                ("pet_chat_system_prompt".into(), self.pet_chat_system_prompt.replace('\n', "\\n")),
+                ("pet_chat_provider_name".into(), self.pet_chat_provider_name.clone()),
+                ("pet_chat_thinking_mode".into(), self.pet_chat_thinking_mode.clone()),
+                ("pet_chat_reasoning_effort".into(), self.pet_chat_reasoning_effort.clone()),
+                ("pet_chat_web_search".into(), (self.pet_chat_web_search as u8).to_string()),
+                ("pet_chat_roleplay_enabled".into(), (self.pet_chat_roleplay_enabled as u8).to_string()),
+                ("pet_chat_roleplay_scene".into(), self.pet_chat_roleplay_scene.replace('\n', "\\n")),
+                ("pet_chat_temperature".into(), format!("{:.2}", self.pet_chat_temperature.clamp(0.0, 2.0))),
+                ("pet_chat_max_tokens".into(), self.pet_chat_max_tokens.clamp(256, 32768).to_string()),
+                ("pet_chat_timeout".into(), self.pet_chat_timeout.clamp(10, 300).to_string()),
+                ("hotkey_enabled".into(), (self.hotkey_enabled as u8).to_string()),
+                ("hotkey_open_settings".into(), self.hotkey_open_settings.clone()),
+                ("hotkey_open_chat".into(), self.hotkey_open_chat.clone()),
             ],
         );
     }

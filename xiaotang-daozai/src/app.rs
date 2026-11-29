@@ -38,6 +38,7 @@ pub const CALENDAR_PAGE: usize = 7;
 pub const WEATHER_PAGE: usize = 8;
 pub const PERFORMANCE_PAGE: usize = 9;
 pub const BLUETOOTH_PAGE: usize = 10;
+pub const PROXY_PAGE: usize = 11;
 pub(crate) const WEATHER_H: f32 = 232.0;
 pub(crate) const CALENDAR_H: f32 = 216.0;
 pub const BAR_W: f32 = 163.0; // 收起药丸宽
@@ -82,12 +83,12 @@ fn pill_shadow(painter:&egui::Painter,rect:Rect,radius:f32,strength:f32){
         painter.rect_filled(r,radius+grow*0.8,Color32::from_black_alpha((255.0*a*strength) as u8));
     }
 }
-pub(crate) const PAGE_NAMES: [&str; 11] = ["音乐", "专注", "健康", "置物架", "待办", "邮箱", "AI 额度", "日程", "天气", "系统性能", "无线设备"];
+pub(crate) const PAGE_NAMES: [&str; 12] = ["音乐", "专注", "健康", "置物架", "待办", "邮箱", "AI 额度", "日程", "天气", "系统性能", "无线设备", "代理"];
 pub(crate) const PAGE_SHORTCUT_KEYS: [&str; PAGE_NAMES.len()] = [
     "music", "focus", "health", "shelf", "tasks", "mail", "quota", "calendar", "weather",
-    "performance", "wireless",
+    "performance", "wireless", "proxy",
 ];
-pub(crate) const PAGE_SETTINGS_TABS: [usize; 11] = [1,2,3,5,4,7,11,8,12,15,crate::extras::SETTINGS_TAB_WIRELESS];
+pub(crate) const PAGE_SETTINGS_TABS: [usize; 12] = [1,2,3,5,4,7,11,8,12,15,crate::extras::SETTINGS_TAB_WIRELESS,crate::extras::SETTINGS_TAB_PROXY];
 
 // ---------- 动效参数 ----------
 /// 悬停意图缓冲：光标停留这么久才真正展开（期间药丸轻微胀大作为反馈），防误触。
@@ -912,6 +913,7 @@ pub struct App {
     pub desktop_pet: crate::desktop_pet::DesktopPet,
     pub clash: crate::clash_proxy::ClashService,
     pub pet_chat: crate::pet_chat::PetChatWindow,
+    pub hotkeys: crate::global_hotkeys::GlobalHotkeyManager,
     settings_window:std::sync::Arc<std::sync::Mutex<crate::settings_window::State>>,
     pub displays:Vec<crate::display_layout::Display>,
     browser_at_top:bool,
@@ -1141,7 +1143,7 @@ impl App {
             music_artwork: None,
             #[cfg(feature="sdk-js")]
             settings_plugin:None,
-            forced_open_until:0.0, settings_open:false, desktop_pet, clash, pet_chat: crate::pet_chat::PetChatWindow::default(), settings_window:std::sync::Arc::new(std::sync::Mutex::new(crate::settings_window::State::load())), displays:Vec::new(), browser_at_top:false, browser_minimal_active:false, glass_tint:0.0, fluid:Default::default(), fluid_origin:Pos2::ZERO, fluid_art:None, fluid_title:String::new(), screen:None, horizontal_width:WIN_W, settings_focus_requested:false, settings_tab:0, settings_category:0, messenger_statuses:Default::default(), notification_apps:model::NotificationApps::load(), subpage:None, task_dialog:None,
+            forced_open_until:0.0, settings_open:false, desktop_pet, clash, pet_chat: crate::pet_chat::PetChatWindow::default(), hotkeys: crate::global_hotkeys::GlobalHotkeyManager::new(), settings_window:std::sync::Arc::new(std::sync::Mutex::new(crate::settings_window::State::load())), displays:Vec::new(), browser_at_top:false, browser_minimal_active:false, glass_tint:0.0, fluid:Default::default(), fluid_origin:Pos2::ZERO, fluid_art:None, fluid_title:String::new(), screen:None, horizontal_width:WIN_W, settings_focus_requested:false, settings_tab:0, settings_category:0, messenger_statuses:Default::default(), notification_apps:model::NotificationApps::load(), subpage:None, task_dialog:None,
             listener_status: "尚未连接".into(),
             notification_bell_until: 0.0, notification_bell_at: -10.0, notice: None, hud_notice: None, hud_alpha: 0.0, notice_width:Spring::new(0.0,CLOSE.0,CLOSE.1), notice_details:false, pending_messengers:Vec::new(), messenger_scroll:0.0, alerts: Default::default(), history: Default::default(), pending: vec![],
             #[cfg(windows)]
@@ -2244,7 +2246,7 @@ impl App {
             }
             if self.page==TODO_PAGE && self.plugins.has_card(){return PH+46.0;}
         }
-        if self.page==PERFORMANCE_PAGE {crate::performance_ui::PAGE_H}else if self.page==BLUETOOTH_PAGE {194.0}else if self.page==CALENDAR_PAGE {CALENDAR_H}else if self.page==WEATHER_PAGE {WEATHER_H}else if self.page==6{176.0}else if self.page==5&&self.mail.open_uid.is_some(){236.0}else{PH}
+        if self.page==PERFORMANCE_PAGE {crate::performance_ui::PAGE_H}else if self.page==BLUETOOTH_PAGE {194.0}else if self.page==PROXY_PAGE {self.proxy_page_height()}else if self.page==CALENDAR_PAGE {CALENDAR_H}else if self.page==WEATHER_PAGE {WEATHER_H}else if self.page==6{176.0}else if self.page==5&&self.mail.open_uid.is_some(){236.0}else{PH}
     }
 
     // ---------------------------------------------------------------
@@ -2252,6 +2254,8 @@ impl App {
     // ---------------------------------------------------------------
     pub fn frame(&mut self, ui: &mut egui::Ui, win: Rect, env: &Env) -> FrameOut {
         let ctx = ui.ctx().clone();
+        self.clash.maybe_auto_test(&ctx);
+        self.clash.poll_traffic_if_due(&ctx, self.open && self.page == PROXY_PAGE);
         #[cfg(feature="sdk-js")]
         {
             self.pet.expressions.set_sheets(self.plugins.appearance_pet());
@@ -2341,10 +2345,12 @@ impl App {
         };
         if let Some(day)=resident_day.as_ref() {
             let clock=self.settings.show_clock.then(||self.settings.clock_text(&env.clock));
-            layout.set_clock_width(day.group_width(&ctx,clock.as_deref()));
+            let led_extra = if self.settings.show_clock { 12.0 } else { 0.0 };
+            layout.set_clock_width(day.group_width(&ctx,clock.as_deref()) + led_extra);
         }else {
             if self.settings.clock_period!=0 {layout.widen_clock(40.0);}
             if self.settings.clock_seconds {layout.widen_clock(24.0);}
+            if self.settings.show_clock {layout.widen_clock(12.0);}
         }
         if let Some(extra)=self.weather_pill_extra(&ctx){ layout.widen(bar::WEATHER,extra); }
         if resident_day.is_none() && !self.settings.show_clock {layout.hide_clock();}
@@ -3728,11 +3734,12 @@ impl App {
         let clock = self.settings.clock_text(&env.clock);
         let show_battery=self.settings.show_battery && env.battery.is_some();
 
-        // 顶栏终点布局：[电池][日期][时钟] 作为一组整体居中
+        // 顶栏终点布局：[代理呼吸灯][电池][日期][时钟] 作为一组整体居中
         let date_w = base.text_w(&env.date, size::DATE, W::Regular);
         let clock_w = paint::clock_width(base,&clock,size::CLOCK);
+        let header_led_space = 13.0_f32;
         let battery_space=if show_battery {24.0}else{0.0};
-        let group = battery_space + date_w + 8.0 + clock_w;
+        let group = header_led_space + battery_space + date_w + 8.0 + clock_w;
         // 顶栏共用日程「新增」和天气「刷新」之间的空间，切页时日期和时钟保持原位。
         let (left,right)=(155.0,300.0-self.header_music_shift());
         // 直接过渡时钟实际需要移动的距离，避免先等边界追上，再在最后几帧挤动文字。
@@ -3741,19 +3748,24 @@ impl App {
         let target_x=(local_cx-group*target_fit/2.0+if show_battery {6.0}else{0.0}).min(right-group*target_fit).max(left);
         let fit=ctx.animate_value_with_time(egui::Id::new("header-clock-fit"),target_fit,0.18);
         let gx=ctx.animate_value_with_time(egui::Id::new("header-clock-x"),target_x,0.18);
-        let hb = (gx + 8.5*fit, 18.6);
-        let hd = gx + battery_space*fit;
+        let h_led_x = gx + 4.5 * fit;
+        let hb = (gx + (header_led_space + 8.5)*fit, 18.6);
+        let hd = gx + (header_led_space + battery_space)*fit;
         let hc = hd + (date_w + 8.0)*fit;
         // 药丸起点布局
         let has_music=self.media.is_music();
         let layout=self.resident.current();
         let pb=(local_cx+layout.x[bar::BATTERY].unwrap_or(0.0),15.0);
-        let pcx=layout.x[bar::CLOCK].map_or(hc,|x|{
-            let width=if resident_day.is_some(){layout.widths[bar::CLOCK]}else{
-                paint::clock_width(base,&clock,size::PILL_CLOCK)
+        let proxy_led_gap = if self.settings.show_clock { 12.0_f32 } else { 0.0_f32 };
+        let pcx_group = layout.x[bar::CLOCK].map_or(hc, |x| {
+            let width = if resident_day.is_some() {
+                layout.widths[bar::CLOCK]
+            } else {
+                paint::clock_width(base, &clock, size::PILL_CLOCK) + proxy_led_gap
             };
-            local_cx+x-width/2.0
+            local_cx + x - width / 2.0
         });
+        let pcx = pcx_group + proxy_led_gap;
         let clock_clearance=if resident_day.is_some(){layout.date_group_clearance()}else{layout.clearance(bar::CLOCK)};
 
         if self.effective_minimal() && self.notification_bell().is_none() && p < 0.02 { return; }
@@ -3767,14 +3779,54 @@ impl App {
         let a_pill = (1.0 - smoothstep(0.25, 0.6, m)) * clock_clearance;
         let a_head = smoothstep(0.35, 0.75, m);
         if self.settings.show_clock && a_pill > 0.0 {
+            // 收起态时间左侧的代理状态呼吸灯（已连接=绿色呼吸，未连接=红色呼吸）
+            let proxy_on = self.clash.snapshot().connected;
+            let breath = 0.5_f32 + 0.5_f32 * ((self.t as f32) * 2.6).sin();
+            let (lr, lg, lb) = if proxy_on { (48u8, 215u8, 96u8) } else { (239u8, 68u8, 68u8) };
+            let led_x = cpos.0 - 7.5;
+            let led_y = cpos.1 - 5.2;
+            let led_card = base.faded(a_pill);
+            led_card.circle(
+                led_x,
+                led_y,
+                4.2 + 2.0 * breath,
+                Color32::from_rgba_unmultiplied(lr, lg, lb, (40.0 + 62.0 * breath) as u8),
+            );
+            led_card.circle(
+                led_x,
+                led_y,
+                2.5 + 0.45 * breath,
+                Color32::from_rgba_unmultiplied(lr, lg, lb, (195.0 + 60.0 * breath) as u8),
+            );
+            base.ui.ctx().request_repaint_after(std::time::Duration::from_millis(65));
             paint::clock(&base.faded(a_pill),cpos.0,cpos.1,&clock,size::PILL_CLOCK);
         }
         if a_head > 0.0 {
             paint::clock(&base.faded(a_head),cpos.0,cpos.1-0.5,&clock,size::CLOCK*fit);
         }
-        // 日期随内容淡入，从药丸方向轻轻滑出
+        // 日期与代理呼吸灯随内容淡入，从药丸方向轻轻滑出（所有下拉页面顶栏共用）
         if reveal > 0.0 {
-            base.faded(reveal).text(hd + (1.0 - reveal) * 10.0, 22.5, &env.date, size::DATE*fit, W::Regular, Color32::from_rgb(210, 210, 214), H::Left);
+            let rev_card = base.faded(reveal);
+            let slide = (1.0 - reveal) * 10.0;
+            let proxy_on = self.clash.snapshot().connected;
+            let breath = 0.5_f32 + 0.5_f32 * ((self.t as f32) * 2.6).sin();
+            let (lr, lg, lb) = if proxy_on { (48u8, 215u8, 96u8) } else { (239u8, 68u8, 68u8) };
+            let lx = h_led_x + slide;
+            let ly = 18.4;
+            rev_card.circle(
+                lx,
+                ly,
+                (4.0 + 1.9 * breath) * fit,
+                Color32::from_rgba_unmultiplied(lr, lg, lb, (40.0 + 62.0 * breath) as u8),
+            );
+            rev_card.circle(
+                lx,
+                ly,
+                (2.4 + 0.45 * breath) * fit,
+                Color32::from_rgba_unmultiplied(lr, lg, lb, (195.0 + 60.0 * breath) as u8),
+            );
+            base.ui.ctx().request_repaint_after(std::time::Duration::from_millis(65));
+            rev_card.text(hd + slide, 22.5, &env.date, size::DATE*fit, W::Regular, Color32::from_rgb(210, 210, 214), H::Left);
         }
         if self.open && reveal>0.95 && p>0.98 && !self.is_editing() && !self.drag_hot {
             if let Some(screen)=env.screen {
@@ -4028,6 +4080,7 @@ impl App {
             // 详情页的标题带返回箭头，由页面自己画。
             BLUETOOTH_PAGE if self.wireless_focus.is_some() && self.wireless_devices.len()>1 => return,
             BLUETOOTH_PAGE => ("无线", "设备", theme::CYAN),
+            PROXY_PAGE => ("网络", "代理", theme::CYAN),
             _ => ("岛仔", "设置", theme::WHITE),
         };
         let wa = c.text(15.0, base, a, size::TITLE, W::Bold, theme::WHITE, H::Left);
@@ -4212,6 +4265,7 @@ impl App {
             PERFORMANCE_PAGE => self.page_performance(c),
             8 => self.page_weather(c,&actions,env,cmds),
             BLUETOOTH_PAGE => self.page_wireless(c,env),
+            PROXY_PAGE => self.page_proxy(c),
             CALENDAR_PAGE => self.page_calendar(c,header,env),
             _ => self.page_settings(c),
         }

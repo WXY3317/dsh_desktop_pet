@@ -1195,6 +1195,12 @@ impl eframe::App for Shell {
         #[cfg(windows)] let autostart = self.autostart;
         #[cfg(not(windows))] let autostart = false;
         let settings_start=Instant::now();
+        self.app.poll_global_hotkeys(ctx);
+        // 拦截主窗口（灵动岛）意外收到的 CloseRequested（如误按 Alt+F4），避免整应用静默退出；
+        // 主动重启和托盘「退出」走各自的显式退出流程。
+        if ctx.input(|i| i.viewport().close_requested()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        }
         self.app.settings_ui(ctx, autostart);
         self.app.desktop_pet_ui(ctx);
         self.app.pet_chat_ui(ctx);
@@ -1507,8 +1513,12 @@ fn main() -> std::process::ExitCode {
         };
     }
     match run() {
-        Ok(()) => std::process::ExitCode::SUCCESS,
+        Ok(()) => {
+            diagnostics::note_exit("run() 正常返回（消息循环退出）");
+            std::process::ExitCode::SUCCESS
+        }
         Err(error) => {
+            diagnostics::note_exit(&format!("run() 返回错误：{error}"));
             diagnostics::report("岛仔启动或运行失败。", &error.to_string());
             std::process::ExitCode::FAILURE
         }

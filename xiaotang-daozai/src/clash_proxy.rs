@@ -1,31 +1,219 @@
-//! 原生 Rust Clash / mihomo 代理控制器（复用 `dsh_codex/clash_engine` 核心与配置）。
+//! 原生 Rust 1:1 Clash / mihomo 代理控制器（完整同步 `dsh_codex/pet/clash_integration.py` 与 `clash_engine`）：
 //!
-//! - 启停 `clash_engine/core/verge-mihomo.exe`（无控制台窗口）；
-//! - 读写 Windows WinINET 系统代理（无需管理员权限，支持立即通知系统刷新）；
-//! - 通过 mihomo REST API 查询代理组、当前节点、延迟并一键切换节点。
+//! - 启停 `clash_engine/core/verge-mihomo.exe`（无控制台窗口）并自动读写 Windows WinINET 系统代理；
+//! - 完整读写 `clash_engine/settings.json` 与 `allowances.json`：多订阅管理（切换、添加链接、导入 YAML、重命名、移除）、
+//!   订阅剩余流量查询（解析 `Subscription-Userinfo` 响应头）、`direct_cn` 国内直连、`country_priority` 国家优先级排序；
+//! - 通过 mihomo REST API 支持代理模式切换（规则/全局/直连）、一键全部节点测速、按国家快速切线、节点切换与本次会话流量统计。
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+/// 1:1 对齐 `clash_engine/src/countries.py` 国家目录（code, 中文名, 关键词列表）。
+pub const COUNTRY_CATALOG: &[(&str, &str, &[&str])] = &[
+    ("SG", "新加坡", &["新加坡", "狮城", "singapore", "sgp", "sg"]),
+    ("JP", "日本", &["日本", "东京", "大阪", "埼玉", "japan", "tokyo", "osaka", "jp"]),
+    ("HK", "香港", &["香港", "hong kong", "hongkong", "hk"]),
+    ("TW", "台湾", &["台湾", "台灣", "台北", "taiwan", "taipei", "tw"]),
+    ("KR", "韩国", &["韩国", "首尔", "korea", "seoul", "kr"]),
+    ("US", "美国", &["美国", "洛杉矶", "圣何塞", "西雅图", "硅谷", "纽约", "达拉斯", "usa", "united states", "america", "us"]),
+    ("GB", "英国", &["英国", "伦敦", "united kingdom", "britain", "london", "uk", "gb"]),
+    ("DE", "德国", &["德国", "法兰克福", "germany", "frankfurt", "berlin", "de"]),
+    ("FR", "法国", &["法国", "巴黎", "france", "paris", "fr"]),
+    ("CA", "加拿大", &["加拿大", "多伦多", "温哥华", "canada", "toronto", "vancouver", "ca"]),
+    ("AU", "澳大利亚", &["澳大利亚", "澳洲", "悉尼", "墨尔本", "australia", "sydney", "melbourne", "au"]),
+    ("NL", "荷兰", &["荷兰", "阿姆斯特丹", "netherlands", "amsterdam", "nl"]),
+    ("CH", "瑞士", &["瑞士", "苏黎世", "switzerland", "zurich", "ch"]),
+    ("SE", "瑞典", &["瑞典", "斯德哥尔摩", "sweden", "stockholm", "se"]),
+    ("IN", "印度", &["印度", "孟买", "india", "mumbai", "in"]),
+    ("TH", "泰国", &["泰国", "曼谷", "thailand", "bangkok", "th"]),
+    ("MY", "马来西亚", &["马来西亚", "吉隆坡", "malaysia", "kuala lumpur", "my"]),
+    ("RU", "俄罗斯", &["俄罗斯", "莫斯科", "russia", "moscow", "ru"]),
+    ("TR", "土耳其", &["土耳其", "伊斯坦布尔", "turkey", "istanbul", "tr"]),
+    ("AE", "阿联酋", &["阿联酋", "迪拜", "dubai", "ae"]),
+    ("MO", "澳门", &["澳门", "澳門", "macau", "macao", "mo"]),
+];
+
+pub fn country_name(code: &str) -> String {
+    let up = code.trim().to_ascii_uppercase();
+    for &(c, name, _) in COUNTRY_CATALOG {
+        if c == up {
+            return name.to_string();
+        }
+    }
+    code.trim_start_matches("custom:").to_string()
+}
+
+pub fn node_matches_country(node: &str, code: &str) -> bool {
+    let up = code.trim().to_ascii_uppercase();
+    let nl = node.to_ascii_lowercase();
+    for &(c, _, kws) in COUNTRY_CATALOG {
+        if c == up {
+            return kws.iter().any(|k| nl.contains(&k.to_ascii_lowercase()));
+        }
+    }
+    false
+}
+
+pub fn is_real_proxy_node(node: &str) -> bool {
+    let t = node.trim();
+    if t.is_empty() {
+        return false;
+    }
+    if matches!(t, "DIRECT" | "REJECT" | "自动选择" | "故障转移" | "节点选择" | "漏网之鱼") {
+        return false;
+    }
+    for skip in ["剩余流量", "套餐到期", "官网", "距离下次重置", "过期时间", "网址", "群组"] {
+        if t.contains(skip) {
+            return false;
+        }
+    }
+    true
+}
+
+/// 返回当前订阅节点中实际存在的国家代码列表（按 `priority` 优先排序，再补充其它匹配的常见国家）。
+pub fn available_countries(nodes: &[String], priority: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for code in priority {
+        let up = code.trim().to_ascii_uppercase();
+        if !up.is_empty()
+            && !out.contains(&up)
+            && nodes.iter().any(|n| is_real_proxy_node(n) && node_matches_country(n, &up))
+        {
+            out.push(up);
+        }
+    }
+    for &(code, _, _) in COUNTRY_CATALOG {
+        let up = code.to_string();
+        if !out.contains(&up)
+            && nodes.iter().any(|n| is_real_proxy_node(n) && node_matches_country(n, code))
+        {
+            out.push(up);
+        }
+    }
+    out
+}
+
+pub fn format_bytes(mut v: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut f = v as f64;
+    for (i, unit) in UNITS.iter().enumerate() {
+        if f < 1024.0 || i == UNITS.len() - 1 {
+            return if i == 0 {
+                format!("{v} B")
+            } else {
+                format!("{f:.2} {unit}")
+            };
+        }
+        f /= 1024.0;
+        v /= 1024;
+    }
+    format!("{f:.2} TB")
+}
+
+pub fn format_speed(bps: u64) -> String {
+    const UNITS: [&str; 4] = ["B/s", "KB/s", "MB/s", "GB/s"];
+    let mut f = bps as f64;
+    for (i, unit) in UNITS.iter().enumerate() {
+        if f < 1024.0 || i == UNITS.len() - 1 {
+            return if i == 0 {
+                format!("{bps} B/s")
+            } else if f >= 100.0 {
+                format!("{f:.0} {unit}")
+            } else {
+                format!("{f:.1} {unit}")
+            };
+        }
+        f /= 1024.0;
+    }
+    format!("{f:.1} GB/s")
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProxySource {
+    pub enabled: bool,
+    pub label: String,
+    pub kind: String, // "http" | "file"
+    pub url: String,
+    pub path: String,
+}
+
+impl ProxySource {
+    pub fn display_label(&self) -> String {
+        if !self.label.trim().is_empty() {
+            return self.label.trim().to_string();
+        }
+        if !self.url.trim().is_empty() {
+            return host_from_url(&self.url);
+        }
+        if !self.path.trim().is_empty() {
+            return Path::new(&self.path)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("本地配置")
+                .to_string();
+        }
+        "订阅".into()
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ProxyUiState {
+    pub url_input: String,
+    pub yaml_path_input: String,
+    pub rename_idx: Option<usize>,
+    pub rename_buf: String,
+    pub add_country_code: String,
+    pub tip_msg: String,
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct ClashSnapshot {
     pub engine_dir: Option<PathBuf>,
     pub connected: bool,
     pub busy: bool,
+    pub refreshing_nodes: bool,
+    pub testing_delays: bool,
+    pub checking_allowance: bool,
     pub port: u16,
+    pub mode: String, // "rule" | "global" | "direct"
+    /// 虚拟网卡 TUN 模式开关（默认开启，同步 clash_engine/settings.json 的 tun_mode）。
+    pub tun_mode: bool,
+    /// mihomo 内核当前实际 TUN 激活状态（读取 GET /configs -> tun.enable）。
+    pub tun_active: bool,
     pub group: String,
     pub current_node: String,
     pub delay_ms: Option<u32>,
     pub nodes: Vec<String>,
+    /// 节点延迟（ms）；`0` 表示本次测速超时/不可达。
+    pub node_delays: HashMap<String, u32>,
+    /// 节点所属的 proxy-provider 名称（如 `"sub0"`），用于调用 mihomo `/providers/proxies/{p}/{node}/healthcheck`。
+    pub node_providers: HashMap<String, String>,
+    pub session_bytes: u64,
+    /// 实时上行网速（字节/秒）。
+    pub up_bps: u64,
+    /// 实时下行网速（字节/秒）。
+    pub down_bps: u64,
+    pub sources: Vec<ProxySource>,
+    pub allowances: HashMap<String, String>,
+    pub direct_cn: bool,
+    pub country_priority: Vec<String>,
+    /// 灵动岛代理页选中的国家代码；`None` 表示「自动」（全国家最低延迟）。
+    pub selected_country: Option<String>,
     pub status_text: String,
+    pub action_tip: String,
 }
 
 #[derive(Clone)]
 pub struct ClashService {
     state: Arc<Mutex<ClashSnapshot>>,
     child: Arc<Mutex<Option<Child>>>,
+    last_auto_test: Arc<Mutex<Option<Instant>>>,
+    last_traffic: Arc<Mutex<Option<(Instant, u64, u64)>>>,
+    last_traffic_poll: Arc<Mutex<Option<Instant>>>,
+    pub ui: ProxyUiState,
 }
 
 impl Default for ClashService {
@@ -37,23 +225,58 @@ impl Default for ClashService {
 impl ClashService {
     pub fn new(custom_dir: &str) -> Self {
         let dir = find_clash_engine_dir(custom_dir);
-        let (port, _ctrl, _secret) = dir
+        let (port, ctrl, secret) = dir
             .as_deref()
             .map(read_engine_params)
             .unwrap_or((7897, "127.0.0.1:9097".into(), String::new()));
-        let connected = is_system_proxy_enabled();
+        let (sources, direct_cn, country_priority, tun_mode) = dir
+            .as_deref()
+            .map(load_engine_settings)
+            .unwrap_or_else(|| (Vec::new(), true, vec!["SG".into(), "KR".into(), "US".into()], true));
+        let allowances = dir.as_deref().map(load_allowances).unwrap_or_default();
+        // 仅当系统代理确实指向本内核端口且本内核 API 在线时，才判定为已连接（避免被其他端口如 7897 误判）
+        let connected = is_system_proxy_enabled_for_port(port) && controller_alive(&ctrl, &secret);
         let snap = ClashSnapshot {
             engine_dir: dir,
             connected,
             busy: false,
+            testing_delays: false,
+            checking_allowance: false,
             port,
-            status_text: if connected { "代理已连接".into() } else { "代理未连接".into() },
+            mode: "rule".into(),
+            tun_mode,
+            tun_active: false,
+            sources,
+            allowances,
+            direct_cn,
+            country_priority,
+            status_text: if connected {
+                format!("代理已连接（127.0.0.1:{port}）")
+            } else {
+                "代理未连接".into()
+            },
             ..Default::default()
         };
-        Self {
+        let svc = Self {
             state: Arc::new(Mutex::new(snap)),
             child: Arc::new(Mutex::new(None)),
+            last_auto_test: Arc::new(Mutex::new(if connected { Some(Instant::now()) } else { None })),
+            last_traffic: Arc::new(Mutex::new(None)),
+            last_traffic_poll: Arc::new(Mutex::new(None)),
+            ui: ProxyUiState {
+                add_country_code: "HK".into(),
+                ..Default::default()
+            },
+        };
+        // 若代理已在运行，启动时后台拉取一次节点与延迟
+        if connected {
+            let bg = svc.clone();
+            std::thread::Builder::new()
+                .name("daozai-clash-init".into())
+                .spawn(move || bg.refresh_nodes_blocking())
+                .ok();
         }
+        svc
     }
 
     pub fn snapshot(&self) -> ClashSnapshot {
@@ -66,9 +289,19 @@ impl ClashService {
             .as_deref()
             .map(read_engine_params)
             .unwrap_or((7897, "127.0.0.1:9097".into(), String::new()));
+        let (sources, direct_cn, country_priority, tun_mode) = dir
+            .as_deref()
+            .map(load_engine_settings)
+            .unwrap_or_else(|| (Vec::new(), true, vec!["SG".into(), "KR".into(), "US".into()], true));
+        let allowances = dir.as_deref().map(load_allowances).unwrap_or_default();
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.engine_dir = dir;
         st.port = port;
+        st.sources = sources;
+        st.direct_cn = direct_cn;
+        st.country_priority = country_priority;
+        st.tun_mode = tun_mode;
+        st.allowances = allowances;
     }
 
     pub fn toggle(&self, ctx: eframe::egui::Context) {
@@ -79,7 +312,11 @@ impl ClashService {
             }
             st.busy = true;
             let connect = !st.connected;
-            st.status_text = if connect { "正在连接代理…".into() } else { "正在断开代理…".into() };
+            st.status_text = if connect {
+                "正在连接代理…".into()
+            } else {
+                "正在断开代理…".into()
+            };
             connect
         };
         ctx.request_repaint();
@@ -87,7 +324,12 @@ impl ClashService {
         std::thread::Builder::new()
             .name("daozai-clash-toggle".into())
             .spawn(move || {
-                let res = if want_connect { me.connect_blocking() } else { me.disconnect_blocking() };
+                let res = if want_connect {
+                    me.connect_blocking()
+                } else {
+                    me.disconnect_blocking()
+                };
+                let ok_connect = res.is_ok();
                 {
                     let mut st = me.state.lock().unwrap_or_else(|e| e.into_inner());
                     st.busy = false;
@@ -95,9 +337,18 @@ impl ClashService {
                         Ok(msg) => st.status_text = msg,
                         Err(err) => st.status_text = err,
                     }
+                    if !want_connect {
+                        *me.last_auto_test.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                    }
                 }
-                if want_connect {
+                if want_connect && ok_connect {
+                    {
+                        let mut st = me.state.lock().unwrap_or_else(|e| e.into_inner());
+                        st.selected_country = None;
+                    }
                     me.refresh_nodes_blocking();
+                    // 打开代理时自动测速并选择延迟最低的国家与节点
+                    me.test_and_pick_best_blocking(None, Some(&ctx));
                 }
                 ctx.request_repaint();
             })
@@ -105,14 +356,302 @@ impl ClashService {
     }
 
     pub fn refresh_nodes(&self, ctx: eframe::egui::Context) {
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.refreshing_nodes {
+                return;
+            }
+            st.refreshing_nodes = true;
+            st.action_tip = "正在刷新节点与流量…".into();
+        }
+        ctx.request_repaint();
         let me = self.clone();
         std::thread::Builder::new()
             .name("daozai-clash-refresh".into())
             .spawn(move || {
                 me.refresh_nodes_blocking();
+                {
+                    let mut st = me.state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.refreshing_nodes = false;
+                    if st.nodes.is_empty() {
+                        st.action_tip = "未获取到代理节点（请确认代理内核已运行）".into();
+                    } else {
+                        st.action_tip = format!("已刷新：共 {} 个节点，当前线路 {}", st.nodes.len(), st.current_node);
+                    }
+                }
                 ctx.request_repaint();
             })
             .ok();
+    }
+
+    pub fn set_tun_mode(&self, enabled: bool, ctx: eframe::egui::Context) {
+        let (dir, connected) = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.tun_mode = enabled;
+            (st.engine_dir.clone(), st.connected)
+        };
+        if let Some(ref d) = dir {
+            let _ = save_tun_mode(d, enabled);
+        }
+        ctx.request_repaint();
+        if !connected {
+            return;
+        }
+        let me = self.clone();
+        std::thread::Builder::new()
+            .name("daozai-clash-tun".into())
+            .spawn(move || {
+                if let Some(d) = dir {
+                    let (_port, ctrl, secret) = read_engine_params(&d);
+                    let active = patch_mihomo_tun(&ctrl, &secret, enabled);
+                    let mut st = me.state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.tun_active = active;
+                    if enabled && !active {
+                        st.action_tip = "虚拟网卡 TUN 未能激活（需要以管理员身份运行内核），当前已保持系统代理正常可用".into();
+                    } else if enabled {
+                        st.action_tip = "已开启虚拟网卡 TUN 模式".into();
+                    } else {
+                        st.action_tip = "已关闭虚拟网卡 TUN 模式".into();
+                    }
+                }
+                ctx.request_repaint();
+            })
+            .ok();
+    }
+
+    pub fn set_mode(&self, mode: &str, ctx: eframe::egui::Context) {
+        let mode_str = mode.to_ascii_lowercase();
+        let me = self.clone();
+        std::thread::Builder::new()
+            .name("daozai-clash-mode".into())
+            .spawn(move || {
+                if let Some(dir) = me.snapshot().engine_dir {
+                    let (_port, ctrl, secret) = read_engine_params(&dir);
+                    let url = format!("http://{ctrl}/configs");
+                    let mut req = ureq::request("PATCH", &url).timeout(Duration::from_secs(4));
+                    if !secret.is_empty() {
+                        req = req.set("Authorization", &format!("Bearer {secret}"));
+                    }
+                    let body = serde_json::json!({ "mode": mode_str }).to_string();
+                    if req
+                        .set("Content-Type", "application/json")
+                        .send_string(&body)
+                        .is_ok()
+                    {
+                        let mut st = me.state.lock().unwrap_or_else(|e| e.into_inner());
+                        st.mode = mode_str;
+                    }
+                }
+                ctx.request_repaint();
+            })
+            .ok();
+    }
+
+    /// 每隔 10 分钟在已连接状态下自动测速并切换到当前所选国家（或全局）内延迟最低的节点。
+    pub fn maybe_auto_test(&self, ctx: &eframe::egui::Context) {
+        const AUTO_TEST_INTERVAL: Duration = Duration::from_secs(600);
+        let due = {
+            let mut guard = self.last_auto_test.lock().unwrap_or_else(|e| e.into_inner());
+            match *guard {
+                Some(t0) if t0.elapsed() >= AUTO_TEST_INTERVAL => {
+                    *guard = Some(Instant::now());
+                    true
+                }
+                None => {
+                    let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if st.connected {
+                        *guard = Some(Instant::now());
+                    }
+                    false
+                }
+                _ => false,
+            }
+        };
+        if !due {
+            return;
+        }
+        let snap = self.snapshot();
+        if snap.connected && !snap.busy && !snap.testing_delays && !snap.nodes.is_empty() {
+            self.test_and_select_best(ctx.clone());
+        }
+    }
+
+    /// 一键测试延迟，测试完成后自动切换到所选国家（或全部节点）中延迟最低的节点。
+    pub fn test_and_select_best(&self, ctx: eframe::egui::Context) {
+        let country = self.snapshot().selected_country;
+        let me = self.clone();
+        std::thread::Builder::new()
+            .name("daozai-clash-best".into())
+            .spawn(move || {
+                me.test_and_pick_best_blocking(country.as_deref(), Some(&ctx));
+            })
+            .ok();
+    }
+
+    /// 在灵动岛或设置页选择国家：记住目标国家，若已连接则立即对该国家节点测速并切到延迟最低的节点。
+    pub fn select_country_and_pick_best(&self, country: Option<String>, ctx: eframe::egui::Context) {
+        let connected = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.selected_country = country.clone();
+            st.connected
+        };
+        ctx.request_repaint();
+        if !connected {
+            return;
+        }
+        let me = self.clone();
+        std::thread::Builder::new()
+            .name("daozai-clash-country-best".into())
+            .spawn(move || {
+                if me.snapshot().nodes.is_empty() {
+                    me.refresh_nodes_blocking();
+                }
+                me.test_and_pick_best_blocking(country.as_deref(), Some(&ctx));
+            })
+            .ok();
+    }
+
+    pub fn test_all_delays(&self, ctx: eframe::egui::Context) {
+        self.test_and_select_best(ctx);
+    }
+
+    /// 并行测速（分批并发，1-2 秒完成）并在测试完成后自动切换到候选集合中延迟最低的节点。
+    fn test_and_pick_best_blocking(&self, country_filter: Option<&str>, ctx: Option<&eframe::egui::Context>) {
+        let snap = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.testing_delays || st.nodes.is_empty() {
+                return;
+            }
+            st.testing_delays = true;
+            st.action_tip = "正在并发测速并优选最低延迟节点…".into();
+            st.clone()
+        };
+        if let Some(c) = ctx {
+            c.request_repaint();
+        }
+
+        let Some(dir) = snap.engine_dir else {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.testing_delays = false;
+            return;
+        };
+        let (_port, ctrl, secret) = read_engine_params(&dir);
+
+        // 确保已获取 proxy-provider 映射（mihomo 中 provider 节点必须通过 /providers/proxies/{p}/{node}/healthcheck 测速）
+        let mut node_providers = snap.node_providers.clone();
+        if node_providers.is_empty() {
+            let (provs, _) = fetch_provider_nodes(&ctrl, &secret);
+            if !provs.is_empty() {
+                node_providers = provs.clone();
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.node_providers = provs;
+            }
+        }
+
+        let all_real: Vec<String> = snap
+            .nodes
+            .iter()
+            .filter(|n| is_real_proxy_node(n))
+            .take(64)
+            .cloned()
+            .collect();
+        let candidates: Vec<String> = if let Some(code) = country_filter {
+            let filtered: Vec<String> = all_real
+                .iter()
+                .filter(|n| node_matches_country(n, code))
+                .cloned()
+                .collect();
+            if filtered.is_empty() {
+                all_real
+            } else {
+                filtered
+            }
+        } else {
+            all_real
+        };
+
+        let total = candidates.len();
+        let mut ok_count: usize = 0;
+        let mut best: Option<(String, u32)> = None;
+        for chunk in candidates.chunks(8) {
+            let results: Vec<(String, Option<u32>)> = std::thread::scope(|s| {
+                let handles: Vec<_> = chunk
+                    .iter()
+                    .map(|node| {
+                        let ctrl_ref = &ctrl;
+                        let secret_ref = &secret;
+                        let n = node.clone();
+                        let prov = node_providers.get(node).cloned();
+                        s.spawn(move || {
+                            let ms = probe_node_delay(ctrl_ref, secret_ref, &n, prov.as_deref());
+                            (n, ms)
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .filter_map(|h| h.join().ok())
+                    .collect()
+            });
+            {
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                for (node, ms_opt) in results {
+                    if let Some(ms) = ms_opt {
+                        ok_count += 1;
+                        st.node_delays.insert(node.clone(), ms);
+                        if st.current_node == node {
+                            st.delay_ms = Some(ms);
+                        }
+                        if best.as_ref().is_none_or(|(_, bms)| ms < *bms) {
+                            best = Some((node, ms));
+                        }
+                    } else {
+                        // 0 表示本次测速超时/不可达，便于界面明确展示「超时」而非一直「--」
+                        st.node_delays.insert(node.clone(), 0);
+                        if st.current_node == node {
+                            st.delay_ms = Some(0);
+                        }
+                    }
+                }
+            }
+            if let Some(c) = ctx {
+                c.request_repaint();
+            }
+        }
+
+        let summary = if let Some((best_node, best_ms)) = best {
+            let group = self.snapshot().group;
+            if !group.is_empty() {
+                let url = format!("http://{ctrl}/proxies/{}", url_encode(&group));
+                let mut req = ureq::put(&url).timeout(Duration::from_secs(4));
+                if !secret.is_empty() {
+                    req = req.set("Authorization", &format!("Bearer {secret}"));
+                }
+                let body = serde_json::json!({ "name": best_node }).to_string();
+                if req
+                    .set("Content-Type", "application/json")
+                    .send_string(&body)
+                    .is_ok()
+                {
+                    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.current_node = best_node.clone();
+                    st.delay_ms = Some(best_ms);
+                }
+            }
+            format!("测速完成：{ok_count}/{total} 可用，已优选 {best_node} ({best_ms} ms)")
+        } else {
+            format!("测速完成：0/{total} 可用（当前订阅节点全部超时，请检查订阅或切换其他订阅）")
+        };
+
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.testing_delays = false;
+            st.action_tip = summary;
+        }
+        *self.last_auto_test.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+        if let Some(c) = ctx {
+            c.request_repaint();
+        }
     }
 
     pub fn select_node(&self, group: String, node: String, ctx: eframe::egui::Context) {
@@ -129,8 +668,288 @@ impl ClashService {
                         req = req.set("Authorization", &format!("Bearer {secret}"));
                     }
                     let body = serde_json::json!({ "name": node }).to_string();
-                    if req.set("Content-Type", "application/json").send_string(&body).is_ok() {
+                    if req
+                        .set("Content-Type", "application/json")
+                        .send_string(&body)
+                        .is_ok()
+                    {
                         me.refresh_nodes_blocking();
+                        let prov = me.snapshot().node_providers.get(&node).cloned();
+                        if let Some(ms) = probe_node_delay(&ctrl, &secret, &node, prov.as_deref()) {
+                            let mut st = me.state.lock().unwrap_or_else(|e| e.into_inner());
+                            st.delay_ms = Some(ms);
+                            st.node_delays.insert(node, ms);
+                        }
+                    }
+                }
+                ctx.request_repaint();
+            })
+            .ok();
+    }
+
+    pub fn switch_country(&self, code: &str, ctx: eframe::egui::Context) -> bool {
+        let snap = self.snapshot();
+        let up = code.trim().to_ascii_uppercase();
+        let keywords: &[&str] = COUNTRY_CATALOG
+            .iter()
+            .find(|&&(c, _, _)| c == up)
+            .map(|&(_, _, kws)| kws)
+            .unwrap_or(&[]);
+        if snap.group.is_empty() || keywords.is_empty() {
+            return false;
+        }
+        let target = snap.nodes.iter().find(|n| {
+            let nl = n.to_ascii_lowercase();
+            keywords.iter().any(|k| nl.contains(&k.to_ascii_lowercase()))
+        });
+        if let Some(node) = target.cloned() {
+            self.select_node(snap.group, node, ctx);
+            true
+        } else {
+            false
+        }
+    }
+
+    // ---- 订阅管理（1:1 读写 clash_engine/settings.json & allowances.json） ----
+
+    pub fn select_source(&self, idx: usize) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if idx >= st.sources.len() {
+            return;
+        }
+        for (i, s) in st.sources.iter_mut().enumerate() {
+            s.enabled = i == idx;
+        }
+        let dir = st.engine_dir.clone();
+        let sources = st.sources.clone();
+        let direct_cn = st.direct_cn;
+        let prio = st.country_priority.clone();
+        let connected = st.connected;
+        drop(st);
+        if let Some(dir) = dir {
+            let _ = save_engine_settings(&dir, &sources, direct_cn, &prio);
+            let changed = sync_config_yaml_with_active_source(&dir, &sources);
+            if connected && changed {
+                let me = self.clone();
+                std::thread::Builder::new()
+                    .name("daozai-clash-reload-sub".into())
+                    .spawn(move || {
+                        let (_port, ctrl, secret) = read_engine_params(&dir);
+                        let cfg = dir.join("data").join("config.yaml");
+                        if reload_mihomo_config(&ctrl, &secret, &cfg) {
+                            std::thread::sleep(Duration::from_millis(800));
+                            me.refresh_nodes_blocking();
+                            me.test_and_pick_best_blocking(None, None);
+                        }
+                    })
+                    .ok();
+            }
+        }
+    }
+
+    pub fn add_url_source(&mut self, url: String) -> Result<(), String> {
+        let u = url.trim().to_string();
+        if !(u.starts_with("http://") || u.starts_with("https://")) {
+            return Err("请输入 http:// 或 https:// 订阅地址".into());
+        }
+        let label = host_from_url(&u);
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        for s in &mut st.sources {
+            s.enabled = false;
+        }
+        st.sources.push(ProxySource {
+            enabled: true,
+            label,
+            kind: "http".into(),
+            url: u,
+            path: String::new(),
+        });
+        let dir = st.engine_dir.clone();
+        let sources = st.sources.clone();
+        let direct_cn = st.direct_cn;
+        let prio = st.country_priority.clone();
+        drop(st);
+        if let Some(dir) = dir {
+            save_engine_settings(&dir, &sources, direct_cn, &prio)?;
+        }
+        Ok(())
+    }
+
+    pub fn add_file_source(&mut self, path: String) -> Result<(), String> {
+        let p = path.trim().trim_matches('"').to_string();
+        if !Path::new(&p).is_file() {
+            return Err(format!("找不到本地 YAML 文件：{p}"));
+        }
+        let label = Path::new(&p)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("本地配置")
+            .to_string();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        for s in &mut st.sources {
+            s.enabled = false;
+        }
+        st.sources.push(ProxySource {
+            enabled: true,
+            label,
+            kind: "file".into(),
+            url: String::new(),
+            path: p,
+        });
+        let dir = st.engine_dir.clone();
+        let sources = st.sources.clone();
+        let direct_cn = st.direct_cn;
+        let prio = st.country_priority.clone();
+        drop(st);
+        if let Some(dir) = dir {
+            save_engine_settings(&dir, &sources, direct_cn, &prio)?;
+        }
+        Ok(())
+    }
+
+    pub fn rename_source(&self, idx: usize, new_name: &str) {
+        let trimmed = new_name.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(src) = st.sources.get_mut(idx) {
+            src.label = trimmed.chars().take(80).collect();
+        } else {
+            return;
+        }
+        let dir = st.engine_dir.clone();
+        let sources = st.sources.clone();
+        let direct_cn = st.direct_cn;
+        let prio = st.country_priority.clone();
+        drop(st);
+        if let Some(dir) = dir {
+            let _ = save_engine_settings(&dir, &sources, direct_cn, &prio);
+        }
+    }
+
+    pub fn remove_source(&self, idx: usize) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if idx >= st.sources.len() {
+            return;
+        }
+        let was_enabled = st.sources[idx].enabled;
+        st.sources.remove(idx);
+        if was_enabled {
+            if let Some(first) = st.sources.first_mut() {
+                first.enabled = true;
+            }
+        }
+        let dir = st.engine_dir.clone();
+        let sources = st.sources.clone();
+        let direct_cn = st.direct_cn;
+        let prio = st.country_priority.clone();
+        drop(st);
+        if let Some(dir) = dir {
+            let _ = save_engine_settings(&dir, &sources, direct_cn, &prio);
+        }
+    }
+
+    pub fn set_direct_cn(&self, val: bool) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.direct_cn == val {
+            return;
+        }
+        st.direct_cn = val;
+        let dir = st.engine_dir.clone();
+        let sources = st.sources.clone();
+        let prio = st.country_priority.clone();
+        drop(st);
+        if let Some(dir) = dir {
+            let _ = save_engine_settings(&dir, &sources, val, &prio);
+        }
+    }
+
+    pub fn add_country(&self, code: &str) {
+        let up = code.trim().to_ascii_uppercase();
+        if up.is_empty() {
+            return;
+        }
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.country_priority.iter().any(|c| c == &up) {
+            return;
+        }
+        st.country_priority.push(up);
+        let dir = st.engine_dir.clone();
+        let sources = st.sources.clone();
+        let direct_cn = st.direct_cn;
+        let prio = st.country_priority.clone();
+        drop(st);
+        if let Some(dir) = dir {
+            let _ = save_engine_settings(&dir, &sources, direct_cn, &prio);
+        }
+    }
+
+    pub fn move_country(&self, idx: usize, delta: isize) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let target = idx as isize + delta;
+        if target < 0 || (target as usize) >= st.country_priority.len() || idx >= st.country_priority.len() {
+            return;
+        }
+        st.country_priority.swap(idx, target as usize);
+        let dir = st.engine_dir.clone();
+        let sources = st.sources.clone();
+        let direct_cn = st.direct_cn;
+        let prio = st.country_priority.clone();
+        drop(st);
+        if let Some(dir) = dir {
+            let _ = save_engine_settings(&dir, &sources, direct_cn, &prio);
+        }
+    }
+
+    pub fn remove_country(&self, idx: usize) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if idx >= st.country_priority.len() || st.country_priority.len() <= 1 {
+            return;
+        }
+        st.country_priority.remove(idx);
+        let dir = st.engine_dir.clone();
+        let sources = st.sources.clone();
+        let direct_cn = st.direct_cn;
+        let prio = st.country_priority.clone();
+        drop(st);
+        if let Some(dir) = dir {
+            let _ = save_engine_settings(&dir, &sources, direct_cn, &prio);
+        }
+    }
+
+    pub fn refresh_allowances(&self, ctx: eframe::egui::Context) {
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.checking_allowance {
+                return;
+            }
+            st.checking_allowance = true;
+        }
+        ctx.request_repaint();
+        let me = self.clone();
+        std::thread::Builder::new()
+            .name("daozai-clash-allowance".into())
+            .spawn(move || {
+                let snap = me.snapshot();
+                let mut updated: HashMap<String, String> = HashMap::new();
+                for src in &snap.sources {
+                    if src.kind == "http" && !src.url.is_empty() {
+                        if let Some(rem) = fetch_subscription_remaining(&src.url) {
+                            updated.insert(src.url.clone(), rem);
+                        }
+                    }
+                }
+                {
+                    let mut st = me.state.lock().unwrap_or_else(|e| e.into_inner());
+                    for (k, v) in &updated {
+                        st.allowances.insert(k.clone(), v.clone());
+                    }
+                    st.checking_allowance = false;
+                }
+                if let Some(dir) = snap.engine_dir {
+                    if !updated.is_empty() {
+                        persist_allowances(&dir, &updated);
                     }
                 }
                 ctx.request_repaint();
@@ -147,8 +966,8 @@ impl ClashService {
     }
 
     fn connect_blocking(&self) -> Result<String, String> {
-        let dir = self
-            .snapshot()
+        let snap = self.snapshot();
+        let dir = snap
             .engine_dir
             .ok_or_else(|| "未找到 clash_engine 目录，请在代理设置中指定路径".to_string())?;
         let exe = dir.join("core").join("verge-mihomo.exe");
@@ -160,38 +979,75 @@ impl ClashService {
         if !cfg.is_file() {
             return Err(format!("找不到代理配置：{}", cfg.display()));
         }
+        // 将当前勾选的订阅同步写入 data/config.yaml，避免内核仍加载旧订阅
+        let sub_changed = sync_config_yaml_with_active_source(&dir, &snap.sources);
         let (port, ctrl, secret) = read_engine_params(&dir);
 
-        // 若控制器未响应，则拉起 verge-mihomo.exe
         if !controller_alive(&ctrl, &secret) {
-            let mut cmd = Command::new(&exe);
-            cmd.args(["-d", &data_dir.to_string_lossy(), "-f", &cfg.to_string_lossy()])
-                .current_dir(&dir)
-                .stdout(Stdio::null())
-                .stderr(Stdio::null());
             #[cfg(windows)]
-            {
-                use std::os::windows::process::CommandExt;
-                cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-            }
-            let spawned = cmd.spawn().map_err(|e| format!("启动 mihomo 失败：{e}"))?;
-            *self.child.lock().unwrap_or_else(|e| e.into_inner()) = Some(spawned);
-            for _ in 0..20 {
-                if controller_alive(&ctrl, &secret) {
-                    break;
+            if snap.tun_mode {
+                if launch_elevated_mihomo(&exe, &data_dir, &cfg, &dir).is_ok() {
+                    for _ in 0..45 {
+                        if controller_alive(&ctrl, &secret) {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(120));
+                    }
                 }
-                std::thread::sleep(Duration::from_millis(120));
             }
+            // 若提权启动未响应或 UAC 被取消，自动回退普通权限直接拉起内核，保证系统代理可用
+            if !controller_alive(&ctrl, &secret) {
+                let mut cmd = Command::new(&exe);
+                cmd.args(["-d", &data_dir.to_string_lossy(), "-f", &cfg.to_string_lossy()])
+                    .current_dir(&dir)
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null());
+                #[cfg(windows)]
+                {
+                    use std::os::windows::process::CommandExt;
+                    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+                }
+                let spawned = cmd.spawn().map_err(|e| format!("启动 mihomo 失败：{e}"))?;
+                *self.child.lock().unwrap_or_else(|e| e.into_inner()) = Some(spawned);
+                for _ in 0..40 {
+                    if controller_alive(&ctrl, &secret) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(120));
+                }
+            }
+        } else if sub_changed {
+            let _ = reload_mihomo_config(&ctrl, &secret, &cfg);
+            std::thread::sleep(Duration::from_millis(600));
         }
+        if !controller_alive(&ctrl, &secret) {
+            return Err(format!("代理内核未能启动（控制端口 {ctrl} 无响应）"));
+        }
+        // 默认开启规则模式 (rule) 与虚拟网卡 TUN 模式（若 tun_mode 开启）
+        let _ = patch_mihomo_mode(&ctrl, &secret, "rule");
+        let tun_active = if snap.tun_mode {
+            patch_mihomo_tun(&ctrl, &secret, true)
+        } else {
+            false
+        };
         set_system_proxy(true, port)?;
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.connected = true;
         st.port = port;
+        st.mode = "rule".into();
+        st.tun_active = tun_active;
         Ok(format!("代理已连接（127.0.0.1:{port}）"))
     }
 
     fn disconnect_blocking(&self) -> Result<String, String> {
-        let port = self.snapshot().port;
+        let snap = self.snapshot();
+        let port = snap.port;
+        if let Some(dir) = snap.engine_dir {
+            let (_p, ctrl, secret) = read_engine_params(&dir);
+            if controller_alive(&ctrl, &secret) {
+                let _ = patch_mihomo_tun(&ctrl, &secret, false);
+            }
+        }
         let _ = set_system_proxy(false, port);
         if let Some(mut child) = self.child.lock().unwrap_or_else(|e| e.into_inner()).take() {
             let _ = child.kill();
@@ -199,6 +1055,7 @@ impl ClashService {
         }
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.connected = false;
+        st.tun_active = false;
         st.delay_ms = None;
         Ok("代理已断开".into())
     }
@@ -208,6 +1065,48 @@ impl ClashService {
             return;
         };
         let (_port, ctrl, secret) = read_engine_params(&dir);
+
+        // 1. 读当前代理模式与 TUN 状态
+        let mut mode_out: Option<String> = None;
+        let mut tun_out: Option<bool> = None;
+        {
+            let mut req = ureq::get(&format!("http://{ctrl}/configs")).timeout(Duration::from_secs(3));
+            if !secret.is_empty() {
+                req = req.set("Authorization", &format!("Bearer {secret}"));
+            }
+            if let Ok(resp) = req.call() {
+                if let Ok(raw) = resp.into_string() {
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+                        if let Some(m) = v.get("mode").and_then(|x| x.as_str()) {
+                            mode_out = Some(m.to_ascii_lowercase());
+                        }
+                        if let Some(te) = v.get("tun").and_then(|t| t.get("enable")).and_then(|x| x.as_bool()) {
+                            tun_out = Some(te);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. 读会话累计流量
+        let mut session_bytes: Option<u64> = None;
+        {
+            let mut req = ureq::get(&format!("http://{ctrl}/connections")).timeout(Duration::from_secs(3));
+            if !secret.is_empty() {
+                req = req.set("Authorization", &format!("Bearer {secret}"));
+            }
+            if let Ok(resp) = req.call() {
+                if let Ok(raw) = resp.into_string() {
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+                        let up = v.get("uploadTotal").and_then(|x| x.as_u64()).unwrap_or(0);
+                        let down = v.get("downloadTotal").and_then(|x| x.as_u64()).unwrap_or(0);
+                        session_bytes = Some(up.saturating_add(down));
+                    }
+                }
+            }
+        }
+
+        // 3. 读代理组与节点列表及历史延迟
         let url = format!("http://{ctrl}/proxies");
         let mut req = ureq::get(&url).timeout(Duration::from_secs(4));
         if !secret.is_empty() {
@@ -219,7 +1118,7 @@ impl ClashService {
         let Some(proxies) = val.get("proxies").and_then(|v| v.as_object()) else {
             return;
         };
-        // 寻找主 Selector 代理组
+
         let mut chosen_group = String::new();
         let mut current = String::new();
         let mut all_nodes: Vec<String> = Vec::new();
@@ -235,28 +1134,455 @@ impl ClashService {
                     .collect();
                 if list.len() > all_nodes.len() {
                     chosen_group = name.clone();
-                    current = item.get("now").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                    current = item
+                        .get("now")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
                     all_nodes = list;
                 }
             }
         }
-        let delay = proxies
-            .get(&current)
-            .and_then(|p| p.get("history"))
-            .and_then(|h| h.as_array())
-            .and_then(|arr| arr.last())
-            .and_then(|e| e.get("delay"))
-            .and_then(|d| d.as_u64())
-            .filter(|&d| d > 0)
-            .map(|d| d as u32);
+
+        let (node_providers, prov_delays) = fetch_provider_nodes(&ctrl, &secret);
+
+        let mut delays: HashMap<String, u32> = prov_delays;
+        for n in &all_nodes {
+            if let Some(d) = proxies
+                .get(n)
+                .and_then(|p| p.get("history"))
+                .and_then(|h| h.as_array())
+                .and_then(|arr| arr.last())
+                .and_then(|e| e.get("delay"))
+                .and_then(|d| d.as_u64())
+                .filter(|&d| d > 0)
+            {
+                delays.insert(n.clone(), d as u32);
+            }
+        }
+        let mut active_delay = delays.get(&current).copied().filter(|&d| d > 0);
+        if active_delay.is_none() && !current.is_empty() && !matches!(current.as_str(), "DIRECT" | "REJECT") {
+            let prov = node_providers.get(&current).map(String::as_str);
+            if let Some(ms) = probe_node_delay(&ctrl, &secret, &current, prov) {
+                active_delay = Some(ms);
+                delays.insert(current.clone(), ms);
+            }
+        }
 
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(m) = mode_out {
+            st.mode = m;
+        }
+        if let Some(t) = tun_out {
+            st.tun_active = t;
+        }
+        if let Some(b) = session_bytes {
+            st.session_bytes = b;
+        }
+        if !node_providers.is_empty() {
+            st.node_providers = node_providers;
+        }
         if !chosen_group.is_empty() {
             st.group = chosen_group;
             st.current_node = current;
             st.nodes = all_nodes;
-            st.delay_ms = delay;
+            if active_delay.is_some() {
+                st.delay_ms = active_delay;
+            }
+            for (k, v) in delays {
+                if v > 0 {
+                    st.node_delays.insert(k, v);
+                }
+            }
         }
+    }
+
+    /// 灵动岛代理页可见时，每 1.2 秒后台采样一次 `/connections` 计算实时上下行网速与最新累计流量。
+    pub fn poll_traffic_if_due(&self, ctx: &eframe::egui::Context, visible: bool) {
+        let (connected, dir) = {
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            (st.connected, st.engine_dir.clone())
+        };
+        if !connected {
+            if let Ok(mut st) = self.state.lock() {
+                st.up_bps = 0;
+                st.down_bps = 0;
+            }
+            if let Ok(mut lt) = self.last_traffic.lock() {
+                *lt = None;
+            }
+            return;
+        }
+        if !visible {
+            return;
+        }
+        let Some(dir) = dir else { return };
+        let due = {
+            let mut lp = self.last_traffic_poll.lock().unwrap_or_else(|e| e.into_inner());
+            let now = Instant::now();
+            if lp.map_or(true, |t| now.duration_since(t) >= Duration::from_millis(1200)) {
+                *lp = Some(now);
+                true
+            } else {
+                false
+            }
+        };
+        if !due {
+            return;
+        }
+
+        let me = self.clone();
+        let ctx = ctx.clone();
+        let _ = std::thread::Builder::new()
+            .name("clash-traffic-poll".into())
+            .spawn(move || {
+                let (_, ctrl, secret) = read_engine_params(&dir);
+                let mut req = ureq::get(&format!("http://{ctrl}/connections"))
+                    .timeout(Duration::from_secs(2));
+                if !secret.is_empty() {
+                    req = req.set("Authorization", &format!("Bearer {secret}"));
+                }
+                let Ok(resp) = req.call() else { return };
+                let Ok(raw) = resp.into_string() else { return };
+                let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) else { return };
+                let up = v.get("uploadTotal").and_then(|x| x.as_u64()).unwrap_or(0);
+                let down = v.get("downloadTotal").and_then(|x| x.as_u64()).unwrap_or(0);
+                let now = Instant::now();
+                let (up_bps, down_bps) = {
+                    let mut lt = me.last_traffic.lock().unwrap_or_else(|e| e.into_inner());
+                    let speeds = if let Some((prev_t, prev_up, prev_down)) = *lt {
+                        let dt = now.duration_since(prev_t).as_secs_f64();
+                        if dt > 0.15 {
+                            let du = up.saturating_sub(prev_up) as f64 / dt;
+                            let dd = down.saturating_sub(prev_down) as f64 / dt;
+                            (du.round() as u64, dd.round() as u64)
+                        } else {
+                            (0, 0)
+                        }
+                    } else {
+                        (0, 0)
+                    };
+                    *lt = Some((now, up, down));
+                    speeds
+                };
+                if let Ok(mut st) = me.state.lock() {
+                    st.session_bytes = up.saturating_add(down);
+                    st.up_bps = up_bps;
+                    st.down_bps = down_bps;
+                }
+                ctx.request_repaint();
+            });
+    }
+}
+
+#[cfg(windows)]
+fn launch_elevated_mihomo(exe: &Path, data_dir: &Path, cfg: &Path, cwd: &Path) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    type Hwnd = *mut std::ffi::c_void;
+    #[link(name = "shell32")]
+    extern "system" {
+        fn ShellExecuteW(hwnd: Hwnd, operation: *const u16, file: *const u16,
+            parameters: *const u16, directory: *const u16, show: i32) -> Hwnd;
+    }
+    let wide = |s: &std::ffi::OsStr| -> Vec<u16> { s.encode_wide().chain(std::iter::once(0)).collect() };
+    let verb = wide(std::ffi::OsStr::new("runas"));
+    let file = wide(exe.as_os_str());
+    let args = wide(std::ffi::OsStr::new(&format!("-d \"{}\" -f \"{}\"", data_dir.display(), cfg.display())));
+    let directory = wide(cwd.as_os_str());
+    let result = unsafe { ShellExecuteW(std::ptr::null_mut(), verb.as_ptr(), file.as_ptr(), args.as_ptr(), directory.as_ptr(), 0) };
+    if result as usize <= 32 { return Err("启动管理员内核失败或 UAC 授权被取消".into()); }
+    Ok(())
+}
+
+/// 从 mihomo `/providers/proxies` 拉取每个 provider 下的节点归属与最近一次健康检查延迟。
+fn fetch_provider_nodes(ctrl: &str, secret: &str) -> (HashMap<String, String>, HashMap<String, u32>) {
+    let mut prov_map = HashMap::new();
+    let mut delays = HashMap::new();
+    let mut req = ureq::get(&format!("http://{ctrl}/providers/proxies")).timeout(Duration::from_secs(4));
+    if !secret.is_empty() {
+        req = req.set("Authorization", &format!("Bearer {secret}"));
+    }
+    let Ok(resp) = req.call() else {
+        return (prov_map, delays);
+    };
+    let Ok(raw) = resp.into_string() else {
+        return (prov_map, delays);
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return (prov_map, delays);
+    };
+    let Some(providers) = val.get("providers").and_then(|v| v.as_object()) else {
+        return (prov_map, delays);
+    };
+    for (pname, pval) in providers {
+        if pname == "default" {
+            continue;
+        }
+        if let Some(arr) = pval.get("proxies").and_then(|v| v.as_array()) {
+            for item in arr {
+                if let Some(name) = item.get("name").and_then(|v| v.as_str()) {
+                    prov_map.insert(name.to_string(), pname.clone());
+                    if let Some(d) = item
+                        .get("history")
+                        .and_then(|h| h.as_array())
+                        .and_then(|a| a.last())
+                        .and_then(|e| e.get("delay"))
+                        .and_then(|d| d.as_u64())
+                        .filter(|&d| d > 0)
+                    {
+                        delays.insert(name.to_string(), d as u32);
+                    }
+                }
+            }
+        }
+    }
+    (prov_map, delays)
+}
+
+fn probe_node_delay(ctrl: &str, secret: &str, node: &str, provider: Option<&str>) -> Option<u32> {
+    let url = if let Some(prov) = provider {
+        format!(
+            "http://{ctrl}/providers/proxies/{}/{}/healthcheck?timeout=3500&url=https://www.gstatic.com/generate_204",
+            url_encode(prov),
+            url_encode(node)
+        )
+    } else {
+        format!(
+            "http://{ctrl}/proxies/{}/delay?timeout=3500&url=https://www.gstatic.com/generate_204",
+            url_encode(node)
+        )
+    };
+    let mut req = ureq::get(&url).timeout(Duration::from_secs(5));
+    if !secret.is_empty() {
+        req = req.set("Authorization", &format!("Bearer {secret}"));
+    }
+    let resp = req.call().ok()?;
+    let raw = resp.into_string().ok()?;
+    let val = serde_json::from_str::<serde_json::Value>(&raw).ok()?;
+    val.get("delay")
+        .and_then(|d| d.as_u64())
+        .filter(|&d| d > 0)
+        .map(|d| d as u32)
+}
+
+fn fetch_subscription_remaining(url: &str) -> Option<String> {
+    let resp = ureq::get(url)
+        .set("User-Agent", "clash-verge/v2.4.2")
+        .timeout(Duration::from_secs(10))
+        .call()
+        .ok()?;
+    let hdr = resp.header("subscription-userinfo")?;
+    let mut upload: u64 = 0;
+    let mut download: u64 = 0;
+    let mut total: u64 = 0;
+    for part in hdr.split(';') {
+        let mut kv = part.trim().splitn(2, '=');
+        let k = kv.next().unwrap_or("").trim().to_ascii_lowercase();
+        let v = kv.next().unwrap_or("").trim().parse::<u64>().unwrap_or(0);
+        match k.as_str() {
+            "upload" => upload = v,
+            "download" => download = v,
+            "total" => total = v,
+            _ => {}
+        }
+    }
+    if total == 0 {
+        return None;
+    }
+    let rem = total.saturating_sub(upload.saturating_add(download));
+    Some(format_bytes(rem))
+}
+
+fn host_from_url(url: &str) -> String {
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .unwrap_or(url);
+    let host = rest.split('/').next().unwrap_or("订阅");
+    host.strip_prefix("www.").unwrap_or(host).to_string()
+}
+
+fn load_engine_settings(dir: &Path) -> (Vec<ProxySource>, bool, Vec<String>, bool) {
+    let mut sources = Vec::new();
+    let mut direct_cn = true;
+    let mut prio = vec!["SG".to_string(), "KR".to_string(), "US".to_string()];
+    let mut tun_mode = true;
+    let Ok(raw) = std::fs::read_to_string(dir.join("settings.json")) else {
+        return (sources, direct_cn, prio, tun_mode);
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return (sources, direct_cn, prio, tun_mode);
+    };
+    if let Some(arr) = val.get("sources").and_then(|v| v.as_array()) {
+        for item in arr {
+            let Some(obj) = item.as_object() else { continue };
+            sources.push(ProxySource {
+                enabled: obj.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false),
+                label: obj.get("label").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                kind: obj.get("type").and_then(|v| v.as_str()).unwrap_or("http").to_string(),
+                url: obj.get("url").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                path: obj.get("path").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+            });
+        }
+    }
+    if let Some(d) = val.get("direct_cn").and_then(|v| v.as_bool()) {
+        direct_cn = d;
+    }
+    if let Some(t) = val.get("tun_mode").and_then(|v| v.as_bool()) {
+        tun_mode = t;
+    }
+    if let Some(arr) = val.get("country_priority").and_then(|v| v.as_array()) {
+        let parsed: Vec<String> = arr
+            .iter()
+            .filter_map(|x| x.as_str().map(|s| s.trim().to_ascii_uppercase()))
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !parsed.is_empty() {
+            prio = parsed;
+        }
+    }
+    (sources, direct_cn, prio, tun_mode)
+}
+
+fn save_tun_mode(dir: &Path, tun_mode: bool) -> Result<(), String> {
+    let path = dir.join("settings.json");
+    let mut root = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+    root.insert("tun_mode".into(), serde_json::Value::Bool(tun_mode));
+    let bytes = serde_json::to_vec_pretty(&serde_json::Value::Object(root))
+        .map_err(|e| format!("序列化代理配置失败：{e}"))?;
+    crate::model::atomic_write(&path, &bytes).map_err(|e| format!("保存 settings.json 失败：{e}"))
+}
+
+fn save_engine_settings(
+    dir: &Path,
+    sources: &[ProxySource],
+    direct_cn: bool,
+    country_priority: &[String],
+) -> Result<(), String> {
+    let path = dir.join("settings.json");
+    let mut root = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+
+    let src_vals: Vec<serde_json::Value> = sources
+        .iter()
+        .map(|s| {
+            let mut m = serde_json::Map::new();
+            m.insert("enabled".into(), serde_json::Value::Bool(s.enabled));
+            m.insert("label".into(), serde_json::Value::String(s.label.clone()));
+            m.insert("type".into(), serde_json::Value::String(s.kind.clone()));
+            if s.kind == "file" {
+                m.insert("path".into(), serde_json::Value::String(s.path.clone()));
+            } else {
+                m.insert("url".into(), serde_json::Value::String(s.url.clone()));
+            }
+            serde_json::Value::Object(m)
+        })
+        .collect();
+    let active_val = sources
+        .iter()
+        .position(|s| s.enabled)
+        .and_then(|i| src_vals.get(i).cloned())
+        .unwrap_or(serde_json::Value::Null);
+
+    root.insert("sources".into(), serde_json::Value::Array(src_vals));
+    root.insert("source".into(), active_val);
+    root.insert("direct_cn".into(), serde_json::Value::Bool(direct_cn));
+    root.insert(
+        "country_priority".into(),
+        serde_json::Value::Array(
+            country_priority
+                .iter()
+                .map(|c| serde_json::Value::String(c.clone()))
+                .collect(),
+        ),
+    );
+    let bytes = serde_json::to_vec_pretty(&serde_json::Value::Object(root))
+        .map_err(|e| format!("序列化代理配置失败：{e}"))?;
+    crate::model::atomic_write(&path, &bytes).map_err(|e| format!("保存 settings.json 失败：{e}"))
+}
+
+fn patch_mihomo_mode(ctrl: &str, secret: &str, mode: &str) -> bool {
+    let url = format!("http://{ctrl}/configs");
+    let mut req = ureq::request("PATCH", &url).timeout(Duration::from_secs(4));
+    if !secret.is_empty() {
+        req = req.set("Authorization", &format!("Bearer {secret}"));
+    }
+    let body = serde_json::json!({ "mode": mode }).to_string();
+    req.set("Content-Type", "application/json")
+        .send_string(&body)
+        .is_ok()
+}
+
+fn patch_mihomo_tun(ctrl: &str, secret: &str, enable: bool) -> bool {
+    let url = format!("http://{ctrl}/configs");
+    let mut req = ureq::request("PATCH", &url).timeout(Duration::from_secs(4));
+    if !secret.is_empty() {
+        req = req.set("Authorization", &format!("Bearer {secret}"));
+    }
+    let body = serde_json::json!({ "tun": { "enable": enable } }).to_string();
+    let _ = req.set("Content-Type", "application/json").send_string(&body);
+    // 回读实际状态，避免无管理员权限时假阳性
+    let mut get_req = ureq::get(&url).timeout(Duration::from_secs(3));
+    if !secret.is_empty() {
+        get_req = get_req.set("Authorization", &format!("Bearer {secret}"));
+    }
+    if let Ok(resp) = get_req.call() {
+        if let Ok(raw) = resp.into_string() {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+                return v
+                    .get("tun")
+                    .and_then(|t| t.get("enable"))
+                    .and_then(|x| x.as_bool())
+                    .unwrap_or(false);
+            }
+        }
+    }
+    false
+}
+
+fn load_allowances(dir: &Path) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    let Ok(raw) = std::fs::read_to_string(dir.join("allowances.json")) else {
+        return out;
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return out;
+    };
+    if let Some(obj) = val.as_object() {
+        for (url, info) in obj {
+            if let Some(rem) = info.get("remaining").and_then(|v| v.as_str()) {
+                if !rem.trim().is_empty() {
+                    out.insert(url.clone(), rem.trim().to_string());
+                }
+            }
+        }
+    }
+    out
+}
+
+fn persist_allowances(dir: &Path, entries: &HashMap<String, String>) {
+    let path = dir.join("allowances.json");
+    let mut root = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+    let now = chrono::Utc::now().timestamp();
+    for (url, rem) in entries {
+        root.insert(
+            url.clone(),
+            serde_json::json!({ "remaining": rem, "updated": now }),
+        );
+    }
+    if let Ok(bytes) = serde_json::to_vec_pretty(&serde_json::Value::Object(root)) {
+        let _ = crate::model::atomic_write(&path, &bytes);
     }
 }
 
@@ -268,11 +1594,17 @@ pub fn find_clash_engine_dir(custom: &str) -> Option<PathBuf> {
     }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
+            // 优先匹配同级及上级目录内的 clash_engine（覆盖便携版与 xiaotang-daozai 根目录迁移布局）
             cands.push(dir.join("clash_engine"));
-            if let Some(p2) = dir.parent().and_then(|p| p.parent()) {
-                cands.push(p2.join("dsh_codex").join("clash_engine"));
-                if let Some(p3) = p2.parent() {
-                    cands.push(p3.join("dsh_codex").join("clash_engine"));
+            if let Some(p1) = dir.parent() {
+                cands.push(p1.join("clash_engine"));
+                if let Some(p2) = p1.parent() {
+                    cands.push(p2.join("clash_engine"));
+                    cands.push(p2.join("dsh_codex").join("clash_engine"));
+                    if let Some(p3) = p2.parent() {
+                        cands.push(p3.join("clash_engine"));
+                        cands.push(p3.join("dsh_codex").join("clash_engine"));
+                    }
                 }
             }
         }
@@ -280,11 +1612,15 @@ pub fn find_clash_engine_dir(custom: &str) -> Option<PathBuf> {
     if let Ok(cwd) = std::env::current_dir() {
         cands.push(cwd.join("clash_engine"));
         if let Some(parent) = cwd.parent() {
+            cands.push(parent.join("clash_engine"));
             cands.push(parent.join("dsh_codex").join("clash_engine"));
         }
     }
+    cands.push(PathBuf::from(r"G:\dsh_codex\xiaotang-daozai\clash_engine"));
     cands.push(PathBuf::from(r"G:\dsh_codex\dsh_codex\clash_engine"));
-    cands.into_iter().find(|p| p.join("core").join("verge-mihomo.exe").is_file())
+    cands
+        .into_iter()
+        .find(|p| p.join("core").join("verge-mihomo.exe").is_file())
 }
 
 fn read_engine_params(dir: &Path) -> (u16, String, String) {
@@ -341,8 +1677,62 @@ fn url_encode(s: &str) -> String {
     out
 }
 
+/// 将 `settings.json` 中当前启用的 HTTP 订阅 URL 同步写入 `data/config.yaml` 的 `sub0` provider。
+fn sync_config_yaml_with_active_source(dir: &Path, sources: &[ProxySource]) -> bool {
+    let Some(active) = sources.iter().find(|s| s.enabled) else {
+        return false;
+    };
+    if active.kind != "http" || active.url.trim().is_empty() {
+        return false;
+    }
+    let cfg_path = dir.join("data").join("config.yaml");
+    let Ok(raw) = std::fs::read_to_string(&cfg_path) else {
+        return false;
+    };
+    let target_url = active.url.trim();
+    let mut in_sub0 = false;
+    let mut changed = false;
+    let mut out_lines: Vec<String> = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed == "sub0:" {
+            in_sub0 = true;
+        } else if in_sub0 && !line.starts_with("    ") && !trimmed.is_empty() {
+            in_sub0 = false;
+        }
+        if in_sub0 && line.starts_with("    url:") {
+            let new_line = format!("    url: \"{target_url}\"");
+            if line != new_line {
+                changed = true;
+            }
+            out_lines.push(new_line);
+        } else {
+            out_lines.push(line.to_string());
+        }
+    }
+    if changed {
+        let mut body = out_lines.join("\n");
+        body.push('\n');
+        let _ = crate::model::atomic_write(&cfg_path, body.as_bytes());
+    }
+    changed
+}
+
+/// 通知正在运行的 mihomo 热重载 `data/config.yaml`（切换订阅后立即生效）。
+fn reload_mihomo_config(ctrl: &str, secret: &str, cfg_path: &Path) -> bool {
+    let url = format!("http://{ctrl}/configs?force=true");
+    let mut req = ureq::put(&url).timeout(Duration::from_secs(6));
+    if !secret.is_empty() {
+        req = req.set("Authorization", &format!("Bearer {secret}"));
+    }
+    let body = serde_json::json!({ "path": cfg_path.to_string_lossy() }).to_string();
+    req.set("Content-Type", "application/json")
+        .send_string(&body)
+        .is_ok()
+}
+
 #[cfg(windows)]
-fn is_system_proxy_enabled() -> bool {
+fn is_system_proxy_enabled_for_port(port: u16) -> bool {
     use windows::core::w;
     use windows::Win32::System::Registry::{
         RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE,
@@ -370,58 +1760,153 @@ fn is_system_proxy_enabled() -> bool {
             Some(&mut val as *mut u32 as *mut u8),
             Some(&mut size),
         );
+        let enabled = rc.0 == 0 && val != 0;
+        let mut port_match = false;
+        if enabled {
+            let mut buf = [0u16; 256];
+            let mut bsize = (buf.len() * 2) as u32;
+            let rc2 = RegQueryValueExW(
+                key,
+                w!("ProxyServer"),
+                None,
+                None,
+                Some(buf.as_mut_ptr() as *mut u8),
+                Some(&mut bsize),
+            );
+            if rc2.0 == 0 {
+                let len = (bsize as usize / 2).min(buf.len());
+                let s = String::from_utf16_lossy(&buf[..len])
+                    .trim_end_matches('\0')
+                    .to_string();
+                let suffix = format!(":{port}");
+                port_match = s.ends_with(&suffix) || s.contains(&format!("{suffix};"));
+            }
+        }
         let _ = RegCloseKey(key);
-        rc.0 == 0 && val != 0
+        enabled && port_match
     }
 }
 
 #[cfg(not(windows))]
-fn is_system_proxy_enabled() -> bool {
+fn is_system_proxy_enabled_for_port(_port: u16) -> bool {
     false
 }
 
+/// 参考 clash-verge-rev (`sysproxy`) 实现：通过 WinINET `INTERNET_OPTION_PER_CONNECTION_OPTION (75)`
+/// 原子更新 Windows `DefaultConnectionSettings` 与系统代理注册表，确保 Chrome / Edge 等浏览器即时生效。
 #[cfg(windows)]
 fn set_system_proxy(enable: bool, port: u16) -> Result<(), String> {
-    use windows::core::{w, PCWSTR};
-    use windows::Win32::System::Registry::{
-        RegCloseKey, RegOpenKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE,
-        REG_DWORD, REG_SZ,
-    };
+    const INTERNET_OPTION_REFRESH: u32 = 37;
+    const INTERNET_OPTION_SETTINGS_CHANGED: u32 = 39;
+    const INTERNET_OPTION_PER_CONNECTION_OPTION: u32 = 75;
+    const INTERNET_PER_CONNECTION_FLAGS: u32 = 1;
+    const INTERNET_PER_CONNECTION_PROXY_SERVER: u32 = 2;
+    const INTERNET_PER_CONNECTION_PROXY_BYPASS: u32 = 3;
+    const PROXY_TYPE_DIRECT: u32 = 1;
+    const PROXY_TYPE_PROXY: u32 = 2;
+
+    #[repr(C)]
+    union OptionValue {
+        dw_value: u32,
+        psz_value: *mut u16,
+        ft_value: [u32; 2],
+    }
+
+    #[repr(C)]
+    struct InternetPerConnOptionW {
+        dw_option: u32,
+        value: OptionValue,
+    }
+
+    #[repr(C)]
+    struct InternetPerConnOptionListW {
+        dw_size: u32,
+        psz_connection: *mut u16,
+        dw_option_count: u32,
+        dw_option_error: u32,
+        p_options: *mut InternetPerConnOptionW,
+    }
+
     #[link(name = "wininet")]
     extern "system" {
-        fn InternetSetOptionW(h: *mut std::ffi::c_void, opt: u32, buf: *mut std::ffi::c_void, len: u32) -> i32;
+        fn InternetSetOptionW(
+            h: *mut std::ffi::c_void,
+            opt: u32,
+            buf: *mut std::ffi::c_void,
+            len: u32,
+        ) -> i32;
     }
+
     fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
     }
+
+    let mut server_w = wide(&format!("127.0.0.1:{port}"));
+    let mut bypass_w = wide(
+        "localhost;127.*;192.168.*;10.*;172.16.*;172.17.*;172.18.*;172.19.*;172.20.*;172.21.*;172.22.*;172.23.*;172.24.*;172.25.*;172.26.*;172.27.*;172.28.*;172.29.*;172.30.*;172.31.*;<local>",
+    );
+
     unsafe {
-        let mut key = HKEY::default();
-        if RegOpenKeyExW(
-            HKEY_CURRENT_USER,
-            w!(r"Software\Microsoft\Windows\CurrentVersion\Internet Settings"),
-            0,
-            KEY_SET_VALUE,
-            &mut key,
-        )
-        .0 != 0
-        {
-            return Err("无法打开 Windows 系统代理注册表".into());
-        }
-        let flag: u32 = if enable { 1 } else { 0 };
-        let flag_bytes = flag.to_le_bytes();
-        let _ = RegSetValueExW(key, w!("ProxyEnable"), 0, REG_DWORD, Some(&flag_bytes));
         if enable {
-            let server = wide(&format!("127.0.0.1:{port}"));
-            let sbytes = std::slice::from_raw_parts(server.as_ptr() as *const u8, server.len() * 2);
-            let _ = RegSetValueExW(key, w!("ProxyServer"), 0, REG_SZ, Some(sbytes));
-            let ovr = wide("localhost;127.*;10.*;172.16.*;192.168.*;<local>");
-            let obytes = std::slice::from_raw_parts(ovr.as_ptr() as *const u8, ovr.len() * 2);
-            let _ = RegSetValueExW(key, w!("ProxyOverride"), 0, REG_SZ, Some(obytes));
+            let mut opts = [
+                InternetPerConnOptionW {
+                    dw_option: INTERNET_PER_CONNECTION_FLAGS,
+                    value: OptionValue {
+                        dw_value: PROXY_TYPE_DIRECT | PROXY_TYPE_PROXY,
+                    },
+                },
+                InternetPerConnOptionW {
+                    dw_option: INTERNET_PER_CONNECTION_PROXY_SERVER,
+                    value: OptionValue {
+                        psz_value: server_w.as_mut_ptr(),
+                    },
+                },
+                InternetPerConnOptionW {
+                    dw_option: INTERNET_PER_CONNECTION_PROXY_BYPASS,
+                    value: OptionValue {
+                        psz_value: bypass_w.as_mut_ptr(),
+                    },
+                },
+            ];
+            let mut list = InternetPerConnOptionListW {
+                dw_size: std::mem::size_of::<InternetPerConnOptionListW>() as u32,
+                psz_connection: std::ptr::null_mut(),
+                dw_option_count: opts.len() as u32,
+                dw_option_error: 0,
+                p_options: opts.as_mut_ptr(),
+            };
+            let ok = InternetSetOptionW(
+                std::ptr::null_mut(),
+                INTERNET_OPTION_PER_CONNECTION_OPTION,
+                &mut list as *mut _ as *mut std::ffi::c_void,
+                std::mem::size_of::<InternetPerConnOptionListW>() as u32,
+            );
+            if ok == 0 {
+                return Err("WinINET 设置系统代理失败（INTERNET_OPTION_PER_CONNECTION_OPTION）".into());
+            }
+        } else {
+            let mut opts = [InternetPerConnOptionW {
+                dw_option: INTERNET_PER_CONNECTION_FLAGS,
+                value: OptionValue {
+                    dw_value: PROXY_TYPE_DIRECT,
+                },
+            }];
+            let mut list = InternetPerConnOptionListW {
+                dw_size: std::mem::size_of::<InternetPerConnOptionListW>() as u32,
+                psz_connection: std::ptr::null_mut(),
+                dw_option_count: opts.len() as u32,
+                dw_option_error: 0,
+                p_options: opts.as_mut_ptr(),
+            };
+            let _ = InternetSetOptionW(
+                std::ptr::null_mut(),
+                INTERNET_OPTION_PER_CONNECTION_OPTION,
+                &mut list as *mut _ as *mut std::ffi::c_void,
+                std::mem::size_of::<InternetPerConnOptionListW>() as u32,
+            );
         }
-        let _ = RegCloseKey(key);
-        let _ = InternetSetOptionW(std::ptr::null_mut(), 39, std::ptr::null_mut(), 0); // INTERNET_OPTION_SETTINGS_CHANGED
-        let _ = InternetSetOptionW(std::ptr::null_mut(), 37, std::ptr::null_mut(), 0); // INTERNET_OPTION_REFRESH
-        let _ = PCWSTR::null();
+        let _ = InternetSetOptionW(std::ptr::null_mut(), INTERNET_OPTION_SETTINGS_CHANGED, std::ptr::null_mut(), 0);
+        let _ = InternetSetOptionW(std::ptr::null_mut(), INTERNET_OPTION_REFRESH, std::ptr::null_mut(), 0);
     }
     Ok(())
 }

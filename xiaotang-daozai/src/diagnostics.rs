@@ -34,6 +34,26 @@ pub fn report(title: &str, details: &str) {
     eprintln!("{text}");
 }
 
+/// 记录正常或异常退出的原因与运行时长，便于排查「无崩溃弹窗却消失」类问题。
+pub fn note_exit(reason: &str) {
+    let uptime = STARTED.get().map(|at| at.elapsed().as_secs()).unwrap_or(0);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let dir = diagnostics_dir();
+    if std::fs::create_dir_all(&dir).is_ok() {
+        let _ = std::fs::write(
+            dir.join("last-exit.log"),
+            format!(
+                "岛仔 {}\n进程：{}\n时间（Unix 秒）：{now}\n已运行：{uptime} 秒\n原因：{reason}\n",
+                env!("CARGO_PKG_VERSION"),
+                std::process::id()
+            ),
+        );
+    }
+}
+
 /// 仅记录最近一次启动停留的阶段，不记录账号或用户内容。
 pub fn startup(stage:&str) {
     let directory=daozai::model::config_dir().join("diagnostics");

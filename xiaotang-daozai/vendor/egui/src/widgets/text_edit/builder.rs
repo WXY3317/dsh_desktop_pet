@@ -724,8 +724,10 @@ impl TextEdit<'_> {
 
             if has_focus {
                 if let Some(cursor_range) = state.cursor.range(&galley) {
-                    // Add text selection rectangles to the galley:
-                    paint_text_selection(&mut galley, ui.visuals(), &cursor_range, None);
+                    // Add text selection rectangles to the galley (skip solid fill during IME preedit):
+                    if !state.ime_composing {
+                        paint_text_selection(&mut galley, ui.visuals(), &cursor_range, None);
+                    }
                 }
             }
 
@@ -743,6 +745,24 @@ impl TextEdit<'_> {
             }
 
             painter.galley(galley_pos, galley.clone(), text_color);
+
+            // Subtle native-style underline for uncommitted IME preedit text instead of blue fill
+            if has_focus && state.ime_composing {
+                if let Some(cursor_range) = state.cursor.range(&galley) {
+                    let [min, max] = cursor_range.sorted_cursors();
+                    if min != max {
+                        let min_r = cursor_rect(&galley, &min, row_height).translate(galley_pos.to_vec2());
+                        let max_r = cursor_rect(&galley, &max, row_height).translate(galley_pos.to_vec2());
+                        if (min_r.bottom() - max_r.bottom()).abs() < 2.0 {
+                            let y = max_r.bottom() - 1.0;
+                            painter.line_segment(
+                                [crate::pos2(min_r.left(), y), crate::pos2(max_r.left(), y)],
+                                crate::Stroke::new(1.0_f32, text_color.gamma_multiply(0.42)),
+                            );
+                        }
+                    }
+                }
+            }
 
             if has_focus {
                 if let Some(cursor_range) = state.cursor.range(&galley) {
@@ -795,6 +815,7 @@ impl TextEdit<'_> {
         // Ensures correct IME behavior when the text input area gains or loses focus.
         if state.ime_enabled && (response.gained_focus() || response.lost_focus()) {
             state.ime_enabled = false;
+            state.ime_composing = false;
             if let Some(mut ccursor_range) = state.cursor.char_range() {
                 ccursor_range.secondary.index = ccursor_range.primary.index;
                 state.cursor.set_char_range(Some(ccursor_range));
@@ -1051,6 +1072,7 @@ fn events(
             Event::Ime(ime_event) => match ime_event {
                 ImeEvent::Enabled => {
                     state.ime_enabled = true;
+                    state.ime_composing = false;
                     state.ime_cursor_range = cursor_range;
                     None
                 }
@@ -1065,6 +1087,7 @@ fn events(
                         if !text_mark.is_empty() {
                             text.insert_text_at(&mut ccursor, text_mark, char_limit);
                         }
+                        state.ime_composing = !text_mark.is_empty();
                         state.ime_cursor_range = cursor_range;
                         Some(CCursorRange::two(start_cursor, ccursor))
                     }
@@ -1074,6 +1097,7 @@ fn events(
                         None
                     } else {
                         state.ime_enabled = false;
+                        state.ime_composing = false;
 
                         if !prediction.is_empty()
                             && cursor_range.secondary.ccursor.index
@@ -1090,6 +1114,7 @@ fn events(
                 }
                 ImeEvent::Disabled => {
                     state.ime_enabled = false;
+                    state.ime_composing = false;
                     None
                 }
             },

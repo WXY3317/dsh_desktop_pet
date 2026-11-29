@@ -45,6 +45,10 @@ pub struct TextEditState {
     #[cfg_attr(feature = "serde", serde(skip))]
     pub(crate) ime_enabled: bool,
 
+    // Whether the IME is currently displaying uncommitted preedit text.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub(crate) ime_composing: bool,
+
     // cursor range for IME candidate.
     #[cfg_attr(feature = "serde", serde(skip))]
     pub(crate) ime_cursor_range: CursorRange,

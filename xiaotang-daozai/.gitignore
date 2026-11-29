@@ -1,4 +1,8 @@
 /target/
+/clash_engine/
+/assets/characters/
+/assets/voice-models/
+/characters/
 /prebuilt/
 /daozai.exe
 /dist/

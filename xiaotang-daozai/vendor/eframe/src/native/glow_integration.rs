@@ -1361,6 +1361,12 @@ impl GlutinWindowContext {
         viewport_output: &ViewportIdMap<ViewportOutput>,
     ) {
         if self.current_viewport.is_some_and(|id| !viewport_output.contains_key(&id)) {
+            // 先从即将销毁的子窗口解绑 OpenGL 上下文，避免 DestroyWindow 后上下文悬空导致 NVIDIA WGL 崩溃
+            if let Some(current) = self.current_gl_context.take() {
+                if let Ok(not_current) = current.make_not_current() {
+                    self.not_current_gl_context = Some(not_current);
+                }
+            }
             self.current_viewport = None;
         }
         // GC old viewports
