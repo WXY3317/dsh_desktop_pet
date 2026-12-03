@@ -1349,7 +1349,7 @@ fn fetch_provider_nodes(ctrl: &str, secret: &str) -> (HashMap<String, String>, H
 
 const SERVICE_PROBE_URLS: &[&str] = &[
     "https://chatgpt.com/",
-    "https://antigravity.google/",
+    "https://antigravity.google.com/",
 ];
 
 fn probe_node_delay(ctrl: &str, secret: &str, node: &str, provider: Option<&str>) -> Option<u32> {
