@@ -928,6 +928,13 @@ impl App {
                             green,
                             "● 虚拟网卡 TUN 已开启",
                         )
+                    } else if snap.connected {
+                        (
+                            red_soft,
+                            egui::Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(220, 38, 38, 90)),
+                            red,
+                            "○ 虚拟网卡 TUN 未激活 · 点击重试",
+                        )
                     } else {
                         (
                             accent_soft,
@@ -954,7 +961,8 @@ impl App {
                     .on_hover_text("连接代理时默认开启规则模式与虚拟网卡 TUN 模式（接管终端与非系统代理应用流量；Windows 需管理员权限激活）")
                     .clicked()
                 {
-                    self.clash.set_tun_mode(!snap.tun_mode, ui.ctx().clone());
+                    let retry_tun = snap.connected && snap.tun_mode && !snap.tun_active;
+                    self.clash.set_tun_mode(retry_tun || !snap.tun_mode, ui.ctx().clone());
                 }
             });
 

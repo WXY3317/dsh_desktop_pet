@@ -646,10 +646,17 @@ impl ClashService {
             format!("测速完成：{ok_count}/{total} 可用，但没有节点同时通过 ChatGPT 和 Antigravity 连通性检测，已保留当前节点")
         };
 
+        let actual_tun = query_mihomo_tun(&ctrl, &secret);
         {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             st.testing_delays = false;
             st.action_tip = summary;
+            if let Some(active) = actual_tun {
+                st.tun_active = active;
+                if active && st.status_text.contains("TUN 未能激活") {
+                    st.status_text = format!("代理已连接（127.0.0.1:{}），TUN 已激活", st.port);
+                }
+            }
         }
         *self.last_auto_test.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
         if let Some(c) = ctx {
@@ -1717,23 +1724,27 @@ fn patch_mihomo_tun(ctrl: &str, secret: &str, enable: bool) -> bool {
     }
     let body = serde_json::json!({ "tun": { "enable": enable } }).to_string();
     let _ = req.set("Content-Type", "application/json").send_string(&body);
-    // 回读实际状态，避免无管理员权限时假阳性
-    let mut get_req = ureq::get(&url).timeout(Duration::from_secs(3));
-    if !secret.is_empty() {
-        get_req = get_req.set("Authorization", &format!("Bearer {secret}"));
-    }
-    if let Ok(resp) = get_req.call() {
-        if let Ok(raw) = resp.into_string() {
-            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
-                return v
-                    .get("tun")
-                    .and_then(|t| t.get("enable"))
-                    .and_then(|x| x.as_bool())
-                    .unwrap_or(false);
-            }
+    // TUN 虚拟网卡的启停可能晚于 PATCH 响应；等待实际状态收敛，避免误报。
+    for attempt in 0..16 {
+        if query_mihomo_tun(ctrl, secret) == Some(enable) {
+            return enable;
+        }
+        if attempt < 15 {
+            std::thread::sleep(Duration::from_millis(300));
         }
     }
     false
+}
+
+fn query_mihomo_tun(ctrl: &str, secret: &str) -> Option<bool> {
+    let url = format!("http://{ctrl}/configs");
+    let mut req = ureq::get(&url).timeout(Duration::from_secs(3));
+    if !secret.is_empty() {
+        req = req.set("Authorization", &format!("Bearer {secret}"));
+    }
+    let raw = req.call().ok()?.into_string().ok()?;
+    let v = serde_json::from_str::<serde_json::Value>(&raw).ok()?;
+    v.get("tun")?.get("enable")?.as_bool()
 }
 
 fn load_allowances(dir: &Path) -> HashMap<String, String> {
