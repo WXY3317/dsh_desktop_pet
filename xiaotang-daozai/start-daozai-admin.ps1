@@ -1,6 +1,15 @@
 $ErrorActionPreference = 'Stop'
 $project = Split-Path -Parent $MyInvocation.MyCommand.Path
-$exe = Join-Path $project 'target\acceptance\daozai.exe'
+$builds = Join-Path $project 'target\acceptance\builds'
+$latest = Get-ChildItem -LiteralPath $builds -Directory -ErrorAction SilentlyContinue |
+    Where-Object { Test-Path -LiteralPath (Join-Path $_.FullName 'daozai.exe') } |
+    Sort-Object LastWriteTime -Descending |
+    Select-Object -First 1
+$exe = if ($latest) {
+    Join-Path $latest.FullName 'daozai.exe'
+} else {
+    Join-Path $project 'target\acceptance\daozai.exe'
+}
 if (-not (Test-Path -LiteralPath $exe)) {
     $exe = Join-Path $project 'target\release\daozai.exe'
 }
