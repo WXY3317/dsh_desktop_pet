@@ -573,8 +573,9 @@ impl ClashService {
         let total = candidates.len();
         let mut ok_count: usize = 0;
         let mut best: Option<(String, u32)> = None;
+        let mut service_ok_count = 0;
         for chunk in candidates.chunks(8) {
-            let results: Vec<(String, Option<u32>)> = std::thread::scope(|s| {
+            let results: Vec<(String, Option<u32>, bool)> = std::thread::scope(|s| {
                 let handles: Vec<_> = chunk
                     .iter()
                     .map(|node| {
@@ -584,7 +585,11 @@ impl ClashService {
                         let prov = node_providers.get(node).cloned();
                         s.spawn(move || {
                             let ms = probe_node_delay(ctrl_ref, secret_ref, &n, prov.as_deref());
-                            (n, ms)
+                            let services_ok = ms.is_some()
+                                && SERVICE_PROBE_URLS.iter().all(|url| {
+                                    probe_node_url(ctrl_ref, secret_ref, &n, prov.as_deref(), url).is_some()
+                                });
+                            (n, ms, services_ok)
                         })
                     })
                     .collect();
@@ -595,14 +600,17 @@ impl ClashService {
             });
             {
                 let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                for (node, ms_opt) in results {
+                for (node, ms_opt, services_ok) in results {
                     if let Some(ms) = ms_opt {
                         ok_count += 1;
                         st.node_delays.insert(node.clone(), ms);
                         if st.current_node == node {
                             st.delay_ms = Some(ms);
                         }
-                        if best.as_ref().is_none_or(|(_, bms)| ms < *bms) {
+                        if services_ok {
+                            service_ok_count += 1;
+                        }
+                        if services_ok && best.as_ref().is_none_or(|(_, bms)| ms < *bms) {
                             best = Some((node, ms));
                         }
                     } else {
@@ -638,9 +646,9 @@ impl ClashService {
                     st.delay_ms = Some(best_ms);
                 }
             }
-            format!("测速完成：{ok_count}/{total} 可用，已优选 {best_node} ({best_ms} ms)")
+            format!("测速完成：{ok_count}/{total} 可用，{service_ok_count} 个可连接 ChatGPT 和 Antigravity，已优选 {best_node} ({best_ms} ms)")
         } else {
-            format!("测速完成：0/{total} 可用（当前订阅节点全部超时，请检查订阅或切换其他订阅）")
+            format!("测速完成：{ok_count}/{total} 可用，但没有节点同时通过 ChatGPT 和 Antigravity 连通性检测，已保留当前节点")
         };
 
         {
@@ -1339,17 +1347,28 @@ fn fetch_provider_nodes(ctrl: &str, secret: &str) -> (HashMap<String, String>, H
     (prov_map, delays)
 }
 
+const SERVICE_PROBE_URLS: &[&str] = &[
+    "https://chatgpt.com/",
+    "https://antigravity.google/",
+];
+
 fn probe_node_delay(ctrl: &str, secret: &str, node: &str, provider: Option<&str>) -> Option<u32> {
+    probe_node_url(ctrl, secret, node, provider, "https://www.gstatic.com/generate_204")
+}
+
+fn probe_node_url(ctrl: &str, secret: &str, node: &str, provider: Option<&str>, target: &str) -> Option<u32> {
     let url = if let Some(prov) = provider {
         format!(
-            "http://{ctrl}/providers/proxies/{}/{}/healthcheck?timeout=3500&url=https://www.gstatic.com/generate_204",
+            "http://{ctrl}/providers/proxies/{}/{}/healthcheck?timeout=3500&url={}",
             url_encode(prov),
-            url_encode(node)
+            url_encode(node),
+            url_encode(target)
         )
     } else {
         format!(
-            "http://{ctrl}/proxies/{}/delay?timeout=3500&url=https://www.gstatic.com/generate_204",
-            url_encode(node)
+            "http://{ctrl}/proxies/{}/delay?timeout=3500&url={}",
+            url_encode(node),
+            url_encode(target)
         )
     };
     let mut req = ureq::get(&url).timeout(Duration::from_secs(5));
