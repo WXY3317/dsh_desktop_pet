@@ -14,7 +14,7 @@ if ($args -notcontains '-Elevated') {
     exit
 }
 Get-CimInstance Win32_Process | Where-Object {
-    $_.Name -eq 'daozai.exe' -and $_.ExecutablePath -eq $exe
+    $_.Name -eq 'daozai.exe'
 } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
 Get-CimInstance Win32_Process | Where-Object {
     $_.Name -eq 'verge-mihomo.exe' -and
