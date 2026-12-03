@@ -1512,6 +1512,21 @@ fn main() -> std::process::ExitCode {
             Err(error) => {diagnostics::report("诊断收集未完成。", &error); std::process::ExitCode::FAILURE}
         };
     }
+    // 启动时自动请求管理员权限，以便代理模块可直接开启虚拟网卡 TUN 模式；
+    // 若用户取消 UAC 授权，则降级以普通权限继续运行（可用系统代理）。
+    #[cfg(windows)]
+    {
+        let raw_args: Vec<String> = std::env::args().skip(1).collect();
+        let no_elevate_env = std::env::var("DAOZAI_NO_ELEVATE")
+            .map(|v| matches!(v.trim(), "1" | "true" | "TRUE"))
+            .unwrap_or(false);
+        if daozai::clash_proxy::should_auto_elevate(&raw_args, no_elevate_env)
+            && !daozai::clash_proxy::is_process_elevated()
+            && daozai::clash_proxy::try_relaunch_as_admin(&raw_args)
+        {
+            return std::process::ExitCode::SUCCESS;
+        }
+    }
     match run() {
         Ok(()) => {
             diagnostics::note_exit("run() 正常返回（消息循环退出）");
