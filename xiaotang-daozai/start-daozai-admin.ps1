@@ -1,6 +1,9 @@
 $ErrorActionPreference = 'Stop'
 $project = Split-Path -Parent $MyInvocation.MyCommand.Path
-$exe = Join-Path $project 'target\release\daozai.exe'
+$exe = Join-Path $project 'target\acceptance\daozai.exe'
+if (-not (Test-Path -LiteralPath $exe)) {
+    $exe = Join-Path $project 'target\release\daozai.exe'
+}
 if (-not (Test-Path -LiteralPath $exe)) {
     $exe = Join-Path $project 'target\x86_64-pc-windows-msvc\release\daozai.exe'
 }
