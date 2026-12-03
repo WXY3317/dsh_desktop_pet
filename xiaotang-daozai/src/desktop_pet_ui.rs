@@ -175,7 +175,7 @@ impl App {
         // 卡片右上角操作按钮：测速 + 连接/断开
         let test_hit = c
             .hit(258.0, 46.0, 54.0, 24.0, "island-proxy-test")
-            .on_hover_text("一键测速并自动切换当前国家内最低延迟节点（每 10 分钟自动优选）")
+            .on_hover_text("一键检测 ChatGPT 和 Antigravity 连通性，并切换到可用节点中延迟最低的线路（每 10 分钟自动优选）")
             .on_hover_cursor(egui::CursorIcon::PointingHand);
         let test_hover = test_hit.hovered();
         let test_bg = if snap.testing_delays {
@@ -317,8 +317,8 @@ impl App {
             let hit = c
                 .hit(x, y, chip_w, chip_h, ("island-proxy-country", i))
                 .on_hover_text(match code_opt {
-                    Some(code) => format!("切换到「{label} ({code})」并优选最低延迟节点"),
-                    None => "自动在所有国家中选择延迟最低的节点（每 10 分钟自动优选）".into(),
+                    Some(code) => format!("切换到「{label} ({code})」并优选可连接 ChatGPT 和 Antigravity 的低延迟节点"),
+                    None => "自动在所有国家中选择可连接 ChatGPT 和 Antigravity 的低延迟节点（每 10 分钟自动优选）".into(),
                 })
                 .on_hover_cursor(egui::CursorIcon::PointingHand);
             let hover = hit.hovered();
