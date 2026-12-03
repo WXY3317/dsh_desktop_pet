@@ -1,4 +1,5 @@
 /target/
+/.venv/
 /clash_engine/
 /assets/characters/
 /assets/voice-models/
@@ -7,6 +8,7 @@
 /daozai.exe
 /dist/
 /design/
+/start-antigravity-with-proxy.cmd
 /BUILD-ORDER-*.md
 /UI-SPEC.md
 *.pdb
