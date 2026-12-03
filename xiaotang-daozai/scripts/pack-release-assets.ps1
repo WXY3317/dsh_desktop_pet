@@ -309,7 +309,30 @@ if ($Upload) {
     $token = $env:GITHUB_TOKEN
     if (-not $token) { $token = $env:GH_TOKEN }
     if (-not $token) {
-        throw "未检测到 gh CLI 或 GITHUB_TOKEN/GH_TOKEN 环境变量。请安装 gh 并执行 gh auth login，或设置 `$env:GITHUB_TOKEN 后重试，也可以直接打开 https://github.com/$Repo/releases/new（Tag 填 $Tag）手动拖入 $OutDir 内的 5 个文件。"
+        try {
+            $psi = New-Object System.Diagnostics.ProcessStartInfo
+            $psi.FileName = "git"
+            $psi.Arguments = "credential fill"
+            $psi.RedirectStandardInput = $true
+            $psi.RedirectStandardOutput = $true
+            $psi.RedirectStandardError = $true
+            $psi.UseShellExecute = $false
+            $psi.CreateNoWindow = $true
+            $p = [System.Diagnostics.Process]::Start($psi)
+            $p.StandardInput.Write("protocol=https`nhost=github.com`n`n")
+            $p.StandardInput.Close()
+            if ($p.WaitForExit(4000) -and $p.ExitCode -eq 0) {
+                $credOut = $p.StandardOutput.ReadToEnd()
+                if ($credOut -match '(?m)^password=(.+)$') {
+                    $token = $Matches[1].Trim()
+                }
+            } elseif (-not $p.HasExited) {
+                $p.Kill()
+            }
+        } catch {}
+    }
+    if (-not $token) {
+        throw "未检测到 gh CLI、GITHUB_TOKEN/GH_TOKEN 或已保存的 Git 凭据。请设置 `$env:GITHUB_TOKEN 后重试，或直接打开 https://github.com/$Repo/releases/new（Tag 填 $Tag）手动上传 $OutDir 内的 5 个文件。"
     }
 
     $headers = @{
@@ -346,16 +369,34 @@ if ($Upload) {
             Write-Host "删除旧附件：$name ..."
             Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/releases/assets/$($old.id)" -Headers $headers -Method Delete | Out-Null
         }
-        $uploadUrl = "$uploadBase?name=$([Uri]::EscapeDataString($name))"
+        $uploadUrl = "${uploadBase}?name=$([Uri]::EscapeDataString($name))"
         $mb = [math]::Round((Get-Item -LiteralPath $filePath).Length / 1MB, 1)
         Write-Host "正在上传 $name ($mb MB)..."
-        $upHeaders = @{
-            Authorization = "Bearer $token"
-            Accept = "application/vnd.github+json"
-            "User-Agent" = "daozai-asset-publisher"
-            "Content-Type" = "application/octet-stream"
+        if (Get-Command curl.exe -ErrorAction SilentlyContinue) {
+            # 使用 curl.exe -X POST -T 流式上传（零整文件内存缓冲），token 通过临时私有配置传递避免出现在命令行
+            $cfgFile = Join-Path $env:TEMP ("daozai-curl-up-" + [guid]::NewGuid().ToString("N") + ".cfg")
+            $respFile = Join-Path $env:TEMP ("daozai-curl-resp-" + [guid]::NewGuid().ToString("N") + ".json")
+            try {
+                $cfgContent = "header = `"Authorization: Bearer $token`"`nheader = `"Accept: application/vnd.github+json`"`nheader = `"User-Agent: daozai-asset-publisher`"`nheader = `"Content-Type: application/octet-stream`"`n"
+                [System.IO.File]::WriteAllText($cfgFile, $cfgContent, $utf8NoBom)
+                $httpCode = & curl.exe -sS --retry 2 --retry-delay 3 -K $cfgFile -X POST -T $filePath -o $respFile -w "%{http_code}" $uploadUrl
+                if ($LASTEXITCODE -ne 0 -or $httpCode -notmatch '^20\d$') {
+                    $errBody = if (Test-Path -LiteralPath $respFile) { Get-Content -LiteralPath $respFile -Raw -ErrorAction SilentlyContinue } else { "" }
+                    throw "上传 $name 失败（curl exit=$LASTEXITCODE, HTTP=$httpCode）：$errBody"
+                }
+            } finally {
+                Remove-Item -LiteralPath $cfgFile, $respFile -Force -ErrorAction SilentlyContinue
+            }
+        } else {
+            $upHeaders = @{
+                Authorization = "Bearer $token"
+                Accept = "application/vnd.github+json"
+                "User-Agent" = "daozai-asset-publisher"
+                "Content-Type" = "application/octet-stream"
+            }
+            Invoke-RestMethod -Uri $uploadUrl -Headers $upHeaders -Method Post -InFile $filePath -TimeoutSec 1800 | Out-Null
         }
-        Invoke-RestMethod -Uri $uploadUrl -Headers $upHeaders -Method Post -InFile $filePath -TimeoutSec 1800 | Out-Null
+        Write-Host "  上传完成：$name"
     }
     Write-Host "全部资源包已上传至：https://github.com/$Repo/releases/tag/$Tag"
 }

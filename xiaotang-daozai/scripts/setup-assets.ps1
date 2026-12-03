@@ -82,6 +82,29 @@ if (-not $Token) {
     $Token = $env:GITHUB_TOKEN
     if (-not $Token) { $Token = $env:GH_TOKEN }
 }
+if (-not $Token -and -not $LocalDir) {
+    try {
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName = "git"
+        $psi.Arguments = "credential fill"
+        $psi.RedirectStandardInput = $true
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $true
+        $psi.UseShellExecute = $false
+        $psi.CreateNoWindow = $true
+        $p = [System.Diagnostics.Process]::Start($psi)
+        $p.StandardInput.Write("protocol=https`nhost=github.com`n`n")
+        $p.StandardInput.Close()
+        if ($p.WaitForExit(4000) -and $p.ExitCode -eq 0) {
+            $credOut = $p.StandardOutput.ReadToEnd()
+            if ($credOut -match '(?m)^password=(.+)$') {
+                $Token = $Matches[1].Trim()
+            }
+        } elseif (-not $p.HasExited) {
+            $p.Kill()
+        }
+    } catch {}
+}
 
 $cacheDir = Join-Path $project 'dist\.asset-cache'
 New-Item -ItemType Directory -Force -Path $cacheDir | Out-Null
@@ -140,13 +163,34 @@ function Get-AssetFile {
             throw "Release $Tag 中未找到附件：$FileName"
         }
         $asset = $releaseAssetsByName[$FileName]
-        $headers = @{
-            Authorization = "Bearer $Token"
-            Accept = "application/octet-stream"
-            "User-Agent" = "daozai-asset-setup"
-        }
         Write-Host "  [API] 下载 $FileName ..."
-        Invoke-WebRequest -Uri $asset.url -Headers $headers -OutFile $dst -TimeoutSec 1800
+        if (Get-Command curl.exe -ErrorAction SilentlyContinue) {
+            $cfgFile = Join-Path $env:TEMP ("daozai-curl-dl-" + [guid]::NewGuid().ToString("N") + ".cfg")
+            try {
+                $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+                $cfgContent = "header = `"Authorization: Bearer $Token`"`nheader = `"Accept: application/octet-stream`"`nheader = `"User-Agent: daozai-asset-setup`"`n"
+                [System.IO.File]::WriteAllText($cfgFile, $cfgContent, $utf8NoBom)
+                # 先不带 -L 请求 GitHub Asset API 获取 302 预签名 S3 直链，避免把 Authorization 头带给 S3 触发 400
+                $hdrOut = & curl.exe -sS -I -K $cfgFile $asset.url
+                $signedUrl = ($hdrOut | Where-Object { $_ -match '^location:\s*(.+)$' } | Select-Object -First 1) -replace '^location:\s*', ''
+                $signedUrl = if ($signedUrl) { $signedUrl.Trim() } else { "" }
+                if ($signedUrl) {
+                    & curl.exe -fL --retry 3 --retry-delay 2 --progress-bar -o $dst $signedUrl
+                } else {
+                    & curl.exe -fL --retry 3 --retry-delay 2 --progress-bar -K $cfgFile -o $dst $asset.url
+                }
+                if ($LASTEXITCODE -ne 0) { throw "curl exit=$LASTEXITCODE" }
+            } finally {
+                Remove-Item -LiteralPath $cfgFile -Force -ErrorAction SilentlyContinue
+            }
+        } else {
+            $headers = @{
+                Authorization = "Bearer $Token"
+                Accept = "application/octet-stream"
+                "User-Agent" = "daozai-asset-setup"
+            }
+            Invoke-WebRequest -Uri $asset.url -Headers $headers -OutFile $dst -TimeoutSec 1800
+        }
         return $dst
     }
 
