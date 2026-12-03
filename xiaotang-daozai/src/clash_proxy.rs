@@ -585,10 +585,12 @@ impl ClashService {
                         let prov = node_providers.get(node).cloned();
                         s.spawn(move || {
                             let ms = probe_node_delay(ctrl_ref, secret_ref, &n, prov.as_deref());
-                            let services_ok = ms.is_some()
-                                && SERVICE_PROBE_URLS.iter().all(|url| {
-                                    probe_node_url(ctrl_ref, secret_ref, &n, prov.as_deref(), url).is_some()
-                                });
+                            let services_ok = ms.is_some() && std::thread::scope(|scope| {
+                                let checks: Vec<_> = SERVICE_PROBE_URLS.iter().map(|url| {
+                                    scope.spawn(|| probe_node_url(ctrl_ref, secret_ref, &n, prov.as_deref(), url).is_some())
+                                }).collect();
+                                checks.into_iter().all(|check| check.join().unwrap_or(false))
+                            });
                             (n, ms, services_ok)
                         })
                     })
@@ -629,24 +631,17 @@ impl ClashService {
 
         let summary = if let Some((best_node, best_ms)) = best {
             let group = self.snapshot().group;
-            if !group.is_empty() {
-                let url = format!("http://{ctrl}/proxies/{}", url_encode(&group));
-                let mut req = ureq::put(&url).timeout(Duration::from_secs(4));
-                if !secret.is_empty() {
-                    req = req.set("Authorization", &format!("Bearer {secret}"));
-                }
-                let body = serde_json::json!({ "name": best_node }).to_string();
-                if req
-                    .set("Content-Type", "application/json")
-                    .send_string(&body)
-                    .is_ok()
-                {
-                    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                    st.current_node = best_node.clone();
-                    st.delay_ms = Some(best_ms);
-                }
+            let switched = !group.is_empty()
+                && pin_ai_exit_if_present(&ctrl, &secret, &best_node)
+                && select_group_node(&ctrl, &secret, &group, &best_node);
+            if switched {
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.current_node = best_node.clone();
+                st.delay_ms = Some(best_ms);
+                format!("测速完成：{ok_count}/{total} 可用，{service_ok_count} 个可连接 ChatGPT 和 Antigravity，已优选 {best_node} ({best_ms} ms)")
+            } else {
+                format!("测速完成：{service_ok_count} 个节点通过服务检测，但切换代理组失败，请检查订阅和 AI 出口配置")
             }
-            format!("测速完成：{ok_count}/{total} 可用，{service_ok_count} 个可连接 ChatGPT 和 Antigravity，已优选 {best_node} ({best_ms} ms)")
         } else {
             format!("测速完成：{ok_count}/{total} 可用，但没有节点同时通过 ChatGPT 和 Antigravity 连通性检测，已保留当前节点")
         };
@@ -670,17 +665,11 @@ impl ClashService {
                 let dir = me.snapshot().engine_dir;
                 if let Some(dir) = dir {
                     let (_port, ctrl, secret) = read_engine_params(&dir);
-                    let url = format!("http://{ctrl}/proxies/{}", url_encode(&group));
-                    let mut req = ureq::put(&url).timeout(Duration::from_secs(4));
-                    if !secret.is_empty() {
-                        req = req.set("Authorization", &format!("Bearer {secret}"));
-                    }
-                    let body = serde_json::json!({ "name": node }).to_string();
-                    if req
-                        .set("Content-Type", "application/json")
-                        .send_string(&body)
-                        .is_ok()
-                    {
+                    if select_group_node(&ctrl, &secret, &group, &node) {
+                        if !pin_ai_exit_if_present(&ctrl, &secret, &node) {
+                            me.state.lock().unwrap_or_else(|e| e.into_inner()).action_tip =
+                                "节点已切换，但 AI 出口未同步；ChatGPT 可能仍使用另一条线路".into();
+                        }
                         me.refresh_nodes_blocking();
                         let prov = me.snapshot().node_providers.get(&node).cloned();
                         if let Some(ms) = probe_node_delay(&ctrl, &secret, &node, prov.as_deref()) {
@@ -1493,12 +1482,45 @@ fn fetch_provider_nodes(ctrl: &str, secret: &str) -> (HashMap<String, String>, H
 
 const SERVICE_PROBE_URLS: &[&str] = &[
     "https://chatgpt.com/",
+    "https://chatgpt.com/backend-api/codex/models",
+    "https://ws.chatgpt.com/",
     // Antigravity 的实际请求链：先换取 OAuth 令牌，再调用 Cloud Code API。
     // 无凭据的 GET 可能返回 4xx；mihomo 的延迟接口默认接受任意 HTTP 状态，
     // 因而这里验证的是 TLS/HTTP 可达性，不代表账号已获授权。
     "https://oauth2.googleapis.com/token",
     "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist",
 ];
+
+fn select_group_node(ctrl: &str, secret: &str, group: &str, node: &str) -> bool {
+    let url = format!("http://{ctrl}/proxies/{}", url_encode(group));
+    let mut req = ureq::put(&url).timeout(Duration::from_secs(4));
+    if !secret.is_empty() {
+        req = req.set("Authorization", &format!("Bearer {secret}"));
+    }
+    req.set("Content-Type", "application/json")
+        .send_string(&serde_json::json!({ "name": node }).to_string())
+        .is_ok()
+}
+
+fn pin_ai_exit_if_present(ctrl: &str, secret: &str, node: &str) -> bool {
+    let url = format!("http://{ctrl}/proxies/{}", url_encode("AI 出口"));
+    let mut req = ureq::get(&url).timeout(Duration::from_secs(4));
+    if !secret.is_empty() {
+        req = req.set("Authorization", &format!("Bearer {secret}"));
+    }
+    let resp = match req.call() {
+        Ok(resp) => resp,
+        Err(ureq::Error::Status(404, _)) => return true,
+        Err(_) => return false,
+    };
+    let Ok(raw) = resp.into_string() else { return false; };
+    let Ok(info) = serde_json::from_str::<serde_json::Value>(&raw) else { return false; };
+    let Some(all) = info.get("all").and_then(|v| v.as_array()) else { return false; };
+    if !all.iter().any(|v| v.as_str() == Some(node)) {
+        return false;
+    }
+    select_group_node(ctrl, secret, "AI 出口", node)
+}
 
 fn probe_node_delay(ctrl: &str, secret: &str, node: &str, provider: Option<&str>) -> Option<u32> {
     probe_node_url(ctrl, secret, node, provider, "https://www.gstatic.com/generate_204")
