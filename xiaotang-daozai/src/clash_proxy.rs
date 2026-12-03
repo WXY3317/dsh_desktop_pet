@@ -1044,7 +1044,11 @@ impl ClashService {
         st.port = port;
         st.mode = "rule".into();
         st.tun_active = tun_active;
-        Ok(format!("代理已连接（127.0.0.1:{port}）"))
+        if snap.tun_mode && !tun_active {
+            Ok(format!("系统代理已连接（127.0.0.1:{port}），但 TUN 未能激活；Antigravity 等不读取系统代理的程序可能直连失败"))
+        } else {
+            Ok(format!("代理已连接（127.0.0.1:{port}）"))
+        }
     }
 
     fn disconnect_blocking(&self) -> Result<String, String> {
@@ -1349,7 +1353,11 @@ fn fetch_provider_nodes(ctrl: &str, secret: &str) -> (HashMap<String, String>, H
 
 const SERVICE_PROBE_URLS: &[&str] = &[
     "https://chatgpt.com/",
-    "https://antigravity.google.com/",
+    // Antigravity 的实际请求链：先换取 OAuth 令牌，再调用 Cloud Code API。
+    // 无凭据的 GET 可能返回 4xx；mihomo 的延迟接口默认接受任意 HTTP 状态，
+    // 因而这里验证的是 TLS/HTTP 可达性，不代表账号已获授权。
+    "https://oauth2.googleapis.com/token",
+    "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist",
 ];
 
 fn probe_node_delay(ctrl: &str, secret: &str, node: &str, provider: Option<&str>) -> Option<u32> {
