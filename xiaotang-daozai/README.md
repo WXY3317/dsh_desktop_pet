@@ -92,6 +92,12 @@ Windows 桌面伙伴，把消息、音乐、日程、天气和 AI 额度放到�
 
 ## AI 还剩多少额度，抬眼就知道
 
+### WXY 对话的本机 Agent
+
+新电脑首次打开 WXY 对话时，默认选择 **WorkBuddy Agent**，也可在对话设置中切换到 **DSH Agent**。两种模式都会调用本机 Agent CLI，能在配置的工作目录中使用工具；普通 OpenAI 兼容 API 仍可手动添加，但只有文字对话能力。
+
+WorkBuddy 需要在这台电脑安装并登录 WorkBuddy，DSH 需要安装并配置 DeepSeek Harness 的 `dsh` 命令。账号、模型凭据及工作目录不会随项目或预编译 EXE 一起迁移。若未配置工作目录，Agent 使用启动岛仔时的当前目录。可在对话设置中用「测试连接」检查本机 CLI；缺少 CLI 时会显示错误，不会悄悄改用普通 API。
+
 ![AI 额度面板：Codex 额度、WorkBuddy 积分与 DeepSeek 余额](docs/images/readme/ai-quota.webp)
 
 支持 **Codex、Claude、Kimi、Grok Bot、Gemini、GLM Coding Plan、WorkBuddy、DeepSeek 和 Kiro**。

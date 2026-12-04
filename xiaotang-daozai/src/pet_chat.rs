@@ -103,6 +103,33 @@ impl Default for DshProviderProfile {
     }
 }
 
+fn default_agent_profiles() -> Vec<DshProviderProfile> {
+    let mut workbuddy = DshProviderProfile::default();
+    workbuddy.id = "agent-workbuddy".into();
+    workbuddy.name = "WorkBuddy Agent".into();
+    workbuddy.backend = "workbuddy".into();
+    workbuddy.workbuddy_model = "auto".into();
+    let mut dsh = DshProviderProfile::default();
+    dsh.id = "agent-dsh".into();
+    dsh.name = "DSH Agent".into();
+    dsh.backend = "dsh".into();
+    vec![workbuddy, dsh]
+}
+
+#[cfg(test)]
+mod agent_defaults_tests {
+    use super::default_agent_profiles;
+
+    #[test]
+    fn fresh_install_offers_both_local_agents() {
+        let profiles = default_agent_profiles();
+        assert_eq!(profiles[0].backend, "workbuddy");
+        assert_eq!(profiles[0].workbuddy_model, "auto");
+        assert_eq!(profiles[1].backend, "dsh");
+        assert_ne!(profiles[0].id, profiles[1].id);
+    }
+}
+
 impl DshProviderProfile {
     pub fn effective_model(&self) -> &str {
         if self.backend == "workbuddy" {
@@ -151,18 +178,16 @@ impl DshChatStore {
         self.workbuddy_models = read_cached_workbuddy_models();
         let Some(path) = dsh_config_path() else {
             if self.providers.is_empty() {
-                let def = DshProviderProfile::default();
-                self.active_provider_id = def.id.clone();
-                self.providers.push(def);
+                self.providers = default_agent_profiles();
+                self.active_provider_id = self.providers[0].id.clone();
             }
             return;
         };
         self.config_path = Some(path.clone());
         let Ok(raw) = std::fs::read_to_string(&path) else {
             if self.providers.is_empty() {
-                let def = DshProviderProfile::default();
-                self.active_provider_id = def.id.clone();
-                self.providers.push(def);
+                self.providers = default_agent_profiles();
+                self.active_provider_id = self.providers[0].id.clone();
             }
             return;
         };
@@ -254,7 +279,17 @@ impl DshChatStore {
         }
         list.sort_by(|a, b| a.id.cmp(&b.id));
         if list.is_empty() {
-            list.push(DshProviderProfile::default());
+            list = default_agent_profiles();
+        } else {
+            let had_agent = list.iter().any(|p| matches!(p.backend.as_str(), "workbuddy" | "dsh"));
+            for agent in default_agent_profiles() {
+                if !list.iter().any(|p| p.backend == agent.backend) {
+                    if !had_agent && agent.backend == "workbuddy" {
+                        self.active_provider_id = agent.id.clone();
+                    }
+                    list.push(agent);
+                }
+            }
         }
         if !list.iter().any(|p| p.id == self.active_provider_id) {
             self.active_provider_id = list[0].id.clone();
@@ -574,10 +609,10 @@ impl PetChatWindow {
         std::thread::Builder::new()
             .name("daozai-pet-chat-test".into())
             .spawn(move || {
-                let res = if prof.backend == "workbuddy" {
-                    test_workbuddy_blocking(&prof)
-                } else {
-                    test_connection_blocking(&prof.base_url, &prof.model, &prof.api_key, prof.timeout.min(15) as u64)
+                let res = match prof.backend.as_str() {
+                    "workbuddy" => test_workbuddy_blocking(&prof),
+                    "dsh" => test_dsh_blocking(&prof),
+                    _ => test_connection_blocking(&prof.base_url, &prof.model, &prof.api_key, prof.timeout.min(15) as u64),
                 };
                 let _ = tx.send(res);
                 ctx.request_repaint();
@@ -2480,10 +2515,10 @@ impl PetChatWindow {
         std::thread::Builder::new()
             .name("daozai-pet-chat-stream".into())
             .spawn(move || {
-                if prof.backend == "workbuddy" {
-                    stream_workbuddy(&prof, &system_prompt, &user_text, &attached, &cancel, &tx, &ctx);
-                } else {
-                    stream_openai_compatible(&prof, &system_prompt, &history, &attached, &cancel, &tx, &ctx);
+                match prof.backend.as_str() {
+                    "workbuddy" => stream_workbuddy(&prof, &system_prompt, &user_text, &attached, &cancel, &tx, &ctx),
+                    "dsh" => stream_dsh(&prof, &system_prompt, &history, &attached, &cancel, &tx, &ctx),
+                    _ => stream_openai_compatible(&prof, &system_prompt, &history, &attached, &cancel, &tx, &ctx),
                 }
                 ctx.request_repaint();
             })
@@ -2724,8 +2759,8 @@ fn stream_workbuddy(
     let ws = prof.workbuddy_workspace.trim();
     if !ws.is_empty() && Path::new(ws).is_dir() {
         cmd.current_dir(ws);
-    } else if let Some(home) = std::env::var_os("USERPROFILE") {
-        cmd.current_dir(home);
+    } else if let Ok(project_dir) = std::env::current_dir() {
+        cmd.current_dir(project_dir);
     }
     if let Some(wb_home) = workbuddy_home_dir() {
         let s = wb_home.to_string_lossy().to_string();
@@ -2850,7 +2885,107 @@ fn stream_workbuddy(
     }
 }
 
-// ---- OpenAI 兼容 / DSH HTTP SSE ----
+fn dsh_home_dir() -> Result<PathBuf, String> {
+    let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))
+        .ok_or("无法确定用户目录")?;
+    let dir = PathBuf::from(home).join(".dsh-pet").join("harness-home");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("无法创建 DSH 配置目录：{e}"))?;
+    Ok(dir)
+}
+
+fn dsh_command(prof: &DshProviderProfile) -> Command {
+    let bin = prof.dsh_bin.trim();
+    Command::new(if bin.is_empty() { "dsh" } else { bin })
+}
+
+fn test_dsh_blocking(prof: &DshProviderProfile) -> Result<String, String> {
+    let mut cmd = dsh_command(prof);
+    cmd.args(["headless", "--help"])
+        .env("DSH_HOME", dsh_home_dir()?)
+        .stdout(Stdio::piped()).stderr(Stdio::piped());
+    #[cfg(windows)] {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let out = cmd.output().map_err(|e| format!("找不到 DSH Agent CLI（dsh）：{e}"))?;
+    if !out.status.success() {
+        return Err(format!("DSH Agent CLI 检测失败：{}", String::from_utf8_lossy(&out.stderr).trim()));
+    }
+    Ok("DSH Agent CLI 已检测到；请确保本机已配置模型和登录信息".into())
+}
+
+fn stream_dsh(
+    prof: &DshProviderProfile,
+    system_prompt: &str,
+    history: &[ChatMsg],
+    attached: &[PathBuf],
+    cancel: &AtomicBool,
+    tx: &mpsc::Sender<StreamEvent>,
+    ctx: &egui::Context,
+) {
+    let home = match dsh_home_dir() {
+        Ok(home) => home,
+        Err(e) => { let _ = tx.send(StreamEvent::Error(e)); return; }
+    };
+    let mut task = String::new();
+    task.push_str(system_prompt);
+    task.push_str("\n请结合以下对话完成最新请求；需要检查本机文件时请实际使用工具。\n");
+    for msg in history.iter().rev().take(12).rev().filter(|m| !m.content.trim().is_empty()) {
+        task.push_str(if msg.role == "assistant" { "助手：" } else { "用户：" });
+        task.push_str(&msg.content);
+        task.push('\n');
+    }
+    for file in attached { task.push_str(&format!("附件：{}\n", file.display())); }
+    let mut cmd = dsh_command(prof);
+    cmd.args(["headless", "--approval-policy", "never", "--permission-mode", prof.dsh_permission_mode.as_str(), "-"])
+        .env("DSH_HOME", home)
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let ws = prof.dsh_workspace.trim();
+    if !ws.is_empty() && Path::new(ws).is_dir() { cmd.current_dir(ws); }
+    else if let Ok(dir) = std::env::current_dir() { cmd.current_dir(dir); }
+    #[cfg(windows)] {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(e) => { let _ = tx.send(StreamEvent::Error(format!("启动 DSH Agent 失败：{e}。请安装 DeepSeek Harness 或设置 DSH 可执行文件路径"))); return; }
+    };
+    let stdout = child.stdout.take().map(|pipe| std::thread::spawn(move || {
+        use std::io::Read;
+        let mut text = String::new();
+        let _ = BufReader::new(pipe).read_to_string(&mut text);
+        text
+    }));
+    let stderr = child.stderr.take().map(|pipe| std::thread::spawn(move || {
+        use std::io::Read;
+        let mut text = String::new();
+        let _ = BufReader::new(pipe).read_to_string(&mut text);
+        text
+    }));
+    if let Some(mut stdin) = child.stdin.take() { let _ = stdin.write_all(task.as_bytes()); }
+    let status = loop {
+        if cancel.load(Ordering::Relaxed) { let _ = child.kill(); break child.wait(); }
+        match child.try_wait() {
+            Ok(Some(status)) => break Ok(status),
+            Ok(None) => std::thread::sleep(Duration::from_millis(100)),
+            Err(e) => break Err(e),
+        }
+    };
+    let answer = stdout.and_then(|h| h.join().ok()).unwrap_or_default();
+    let error = stderr.and_then(|h| h.join().ok()).unwrap_or_default();
+    if cancel.load(Ordering::Relaxed) { let _ = tx.send(StreamEvent::Done); return; }
+    if status.is_ok_and(|s| s.success()) && !answer.trim().is_empty() {
+        let _ = tx.send(StreamEvent::Delta(answer.trim().to_string()));
+        let _ = tx.send(StreamEvent::Done);
+    } else {
+        let detail = if !error.trim().is_empty() { error.trim() } else { answer.trim() };
+        let _ = tx.send(StreamEvent::Error(format!("DSH Agent 未完成请求：{}", detail.chars().take(500).collect::<String>())));
+    }
+    ctx.request_repaint();
+}
+
+// ---- OpenAI 兼容 HTTP SSE ----
 
 fn normalize_chat_endpoint(api_url: &str) -> String {
     let base = api_url.trim().trim_end_matches('/');
