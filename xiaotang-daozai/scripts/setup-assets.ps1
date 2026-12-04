@@ -119,6 +119,18 @@ if (-not $LocalDir -and (($selected | Where-Object { $_ -ne 'clash' }).Count -gt
             $useGhCli = $true
         }
     }
+    if (-not $Token -and -not $useGhCli -and -not [Console]::IsInputRedirected) {
+        Write-Host '需要访问 GitHub Release。私有仓库请粘贴有读取权限的 PAT；输入不会显示，也不会保存。'
+        $secureToken = Read-Host 'GitHub PAT（直接回车尝试匿名下载）' -AsSecureString
+        if ($secureToken -and $secureToken.Length -gt 0) {
+            $tokenPtr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secureToken)
+            try {
+                $Token = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($tokenPtr)
+            } finally {
+                [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($tokenPtr)
+            }
+        }
+    }
     if ($Token) {
         $apiHeaders = @{
             Authorization = "Bearer $Token"

@@ -42,8 +42,11 @@ Set-Location .\dsh_desktop_pet\xiaotang-daozai
 
 ```powershell
 
-# 如需完整桌宠素材和离线语音，再拉取其余资源（私有 Release 需要 GitHub 登录或 Token）
-# powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\setup-assets.ps1 -Only characters,pet,voice
+# 如需完整桌宠素材和离线语音，从 GitHub Release 拉取；私有仓库会隐藏输入 PAT
+.\拉取运行资源.cmd -Only characters,pet,voice
+
+# 只需要桌宠画面时，语音包可省略
+# .\拉取运行资源.cmd -Only characters,pet
 
 # 如需高精度语音，再加 -InstallVoiceEnv 创建 Python 环境并安装依赖
 
