@@ -35,6 +35,7 @@ $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 
 $project = if ($TargetDir) { $TargetDir } else { Split-Path -Parent $PSScriptRoot }
+$bundledClashDir = Join-Path (Split-Path -Parent $PSScriptRoot) 'resources\clash'
 New-Item -ItemType Directory -Force -Path $project | Out-Null
 
 # 兼容逗号分隔的 -Only "clash,pet"
@@ -82,7 +83,7 @@ if (-not $Token) {
     $Token = $env:GITHUB_TOKEN
     if (-not $Token) { $Token = $env:GH_TOKEN }
 }
-if (-not $Token -and -not $LocalDir) {
+if (-not $Token -and -not $LocalDir -and (($selected | Where-Object { $_ -ne 'clash' }).Count -gt 0 -or -not (Test-Path -LiteralPath (Join-Path $bundledClashDir 'daozai-assets-clash.zip')))) {
     try {
         $psi = New-Object System.Diagnostics.ProcessStartInfo
         $psi.FileName = "git"
@@ -111,7 +112,7 @@ New-Item -ItemType Directory -Force -Path $cacheDir | Out-Null
 
 $releaseAssetsByName = @{}
 $useGhCli = $false
-if (-not $LocalDir) {
+if (-not $LocalDir -and (($selected | Where-Object { $_ -ne 'clash' }).Count -gt 0 -or -not (Test-Path -LiteralPath (Join-Path $bundledClashDir 'daozai-assets-clash.zip')))) {
     if (-not $Token -and (Get-Command gh -ErrorAction SilentlyContinue)) {
         & gh auth status *> $null
         if ($LASTEXITCODE -eq 0) {
@@ -140,6 +141,11 @@ function Get-AssetFile {
         if (Test-Path -LiteralPath $lp) { return $lp }
         if ($Optional) { return $null }
         throw "在本地目录未找到文件：$lp"
+    }
+
+    if ($FileName -eq 'daozai-assets-clash.zip') {
+        $bundled = Join-Path $bundledClashDir $FileName
+        if (Test-Path -LiteralPath $bundled) { return $bundled }
     }
 
     $dst = Join-Path $cacheDir $FileName
@@ -214,7 +220,8 @@ function Get-AssetFile {
 
 # 读取 SHA256SUMS.txt（存在时自动校验）
 $expectedHashes = @{}
-$sumsPath = Get-AssetFile -FileName 'SHA256SUMS.txt' -Optional
+$onlyBundledClash = $selected.Count -eq 1 -and $selected[0] -eq 'clash' -and -not $LocalDir -and (Test-Path -LiteralPath (Join-Path $bundledClashDir 'daozai-assets-clash.zip'))
+$sumsPath = if ($onlyBundledClash) { Join-Path $bundledClashDir 'SHA256SUMS.txt' } else { Get-AssetFile -FileName 'SHA256SUMS.txt' -Optional }
 if ($sumsPath -and (Test-Path -LiteralPath $sumsPath)) {
     foreach ($line in (Get-Content -LiteralPath $sumsPath -Encoding UTF8)) {
         if ($line -match '^\s*([0-9a-fA-F]{64})\s+\*?(.+?)\s*$') {
@@ -222,6 +229,14 @@ if ($sumsPath -and (Test-Path -LiteralPath $sumsPath)) {
         }
     }
     Write-Host "已加载校验清单：SHA256SUMS.txt（$($expectedHashes.Count) 项）"
+}
+if (-not $LocalDir -and (Test-Path -LiteralPath (Join-Path $bundledClashDir 'daozai-assets-clash.zip'))) {
+    $bundledSum = (Get-Content -LiteralPath (Join-Path $bundledClashDir 'SHA256SUMS.txt') -Raw).Trim()
+    if ($bundledSum -match '^([0-9a-fA-F]{64})\s+daozai-assets-clash\.zip$') {
+        $expectedHashes['daozai-assets-clash.zip'] = $Matches[1].ToLowerInvariant()
+    } else {
+        throw '仓库内代理内核校验清单格式错误。'
+    }
 }
 
 Write-Host "目标项目目录：$project"
