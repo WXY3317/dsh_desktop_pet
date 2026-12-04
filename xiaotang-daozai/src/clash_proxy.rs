@@ -1746,37 +1746,27 @@ fn persist_allowances(dir: &Path, entries: &HashMap<String, String>) {
 }
 
 pub fn find_clash_engine_dir(custom: &str) -> Option<PathBuf> {
+    let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf));
+    let cwd = std::env::current_dir().ok();
+    find_clash_engine_dir_from(custom, exe_dir.as_deref(), cwd.as_deref())
+}
+
+fn find_clash_engine_dir_from(custom: &str, exe_dir: Option<&Path>, cwd: Option<&Path>) -> Option<PathBuf> {
     let mut cands: Vec<PathBuf> = Vec::new();
     let trimmed = custom.trim();
-    if !trimmed.is_empty() {
-        cands.push(PathBuf::from(trimmed));
+    let custom_path = Path::new(trimmed);
+    if !trimmed.is_empty() && custom_path.is_absolute() {
+        cands.push(custom_path.to_path_buf());
     }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            // 优先匹配同级及上级目录内的 clash_engine（覆盖便携版与 xiaotang-daozai 根目录迁移布局）
-            cands.push(dir.join("clash_engine"));
-            if let Some(p1) = dir.parent() {
-                cands.push(p1.join("clash_engine"));
-                if let Some(p2) = p1.parent() {
-                    cands.push(p2.join("clash_engine"));
-                    cands.push(p2.join("dsh_codex").join("clash_engine"));
-                    if let Some(p3) = p2.parent() {
-                        cands.push(p3.join("clash_engine"));
-                        cands.push(p3.join("dsh_codex").join("clash_engine"));
-                    }
-                }
+    for base in [exe_dir, cwd].into_iter().flatten() {
+        // Release、便携版和测试版的可执行文件深度不同；从程序位置逐级寻找项目资源。
+        for ancestor in base.ancestors().take(8) {
+            if !trimmed.is_empty() && !custom_path.is_absolute() {
+                cands.push(ancestor.join(custom_path));
             }
+            cands.push(ancestor.join("clash_engine"));
         }
     }
-    if let Ok(cwd) = std::env::current_dir() {
-        cands.push(cwd.join("clash_engine"));
-        if let Some(parent) = cwd.parent() {
-            cands.push(parent.join("clash_engine"));
-            cands.push(parent.join("dsh_codex").join("clash_engine"));
-        }
-    }
-    cands.push(PathBuf::from(r"G:\dsh_codex\xiaotang-daozai\clash_engine"));
-    cands.push(PathBuf::from(r"G:\dsh_codex\dsh_codex\clash_engine"));
     cands
         .into_iter()
         .find(|p| p.join("core").join("verge-mihomo.exe").is_file())
@@ -2096,5 +2086,24 @@ mod elevation_tests {
         assert_eq!(quote_windows_arg("hello world"), "\"hello world\"");
         assert_eq!(quote_windows_arg(r#"a"b"#), r#""a\"b""#);
         assert_eq!(quote_windows_arg(r#"C:\my dir\"#), r#""C:\my dir\\""#);
+    }
+}
+
+#[cfg(test)]
+mod engine_path_tests {
+    use super::*;
+
+    #[test]
+    fn finds_project_engine_from_nested_test_binary() {
+        let root = std::env::temp_dir().join(format!("daozai-engine-path-{}", std::process::id()));
+        let project = root.join("checkout");
+        let engine = project.join("clash_engine");
+        std::fs::create_dir_all(engine.join("core")).unwrap();
+        std::fs::write(engine.join("core/verge-mihomo.exe"), []).unwrap();
+        let exe_dir = project.join("target/acceptance/builds/hash");
+        let stale = root.join("old-machine/clash_engine");
+        assert_eq!(find_clash_engine_dir_from(stale.to_str().unwrap(), Some(&exe_dir), None), Some(engine.clone()));
+        assert_eq!(find_clash_engine_dir_from("clash_engine", Some(&exe_dir), None), Some(engine.clone()));
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

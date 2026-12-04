@@ -513,7 +513,17 @@ impl Settings {
                 "desktop_pet_x" => if let Ok(n) = v.parse::<f32>() { if n.is_finite() { s.desktop_pet_x = n; } },
                 "desktop_pet_y" => if let Ok(n) = v.parse::<f32>() { if n.is_finite() { s.desktop_pet_y = n; } },
                 "desktop_pet_chars_dir" => s.desktop_pet_chars_dir = v.trim().to_string(),
-                "clash_engine_dir" => s.clash_engine_dir = v.trim().to_string(),
+                "clash_engine_dir" => {
+                    let path = std::path::Path::new(v.trim());
+                    // 旧配置可能保存了另一台电脑的项目绝对路径。项目自带内核始终自动定位。
+                    let project_engine = path.file_name().is_some_and(|name| name == "clash_engine")
+                        && path.parent().is_some_and(|parent| parent.join("Cargo.toml").is_file());
+                    s.clash_engine_dir = if path.is_absolute() && (!path.exists() || project_engine) {
+                        String::new()
+                    } else {
+                        v.trim().to_string()
+                    };
+                },
                 "pet_chat_api_url" => if !v.trim().is_empty() { s.pet_chat_api_url = v.trim().to_string(); },
                 "pet_chat_model" => if !v.trim().is_empty() { s.pet_chat_model = v.trim().to_string(); },
                 "pet_chat_api_key" => s.pet_chat_api_key = v.trim().to_string(),

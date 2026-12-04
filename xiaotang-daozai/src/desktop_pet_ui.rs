@@ -1389,7 +1389,7 @@ impl App {
                                 egui::TextEdit::singleline(&mut self.settings.clash_engine_dir)
                                     .frame(false)
                                     .desired_width(ui.available_width())
-                                    .hint_text("留空自动识别 dsh_codex/clash_engine"),
+                                    .hint_text("留空自动识别当前项目的 clash_engine"),
                             );
                             if resp.lost_focus() {
                                 self.clash.set_custom_dir(&self.settings.clash_engine_dir);
@@ -1398,6 +1398,7 @@ impl App {
                     if let Some(dir) = &snap.engine_dir {
                         ui.add_space(3.0);
                         ui.label(egui::RichText::new(format!("当前路径：{}", dir.display())).color(text_muted).size(11.0));
+                        ui.label(egui::RichText::new(format!("代理端口：{}（读取自 data/config.yaml）", snap.port)).color(text_muted).size(11.0));
                     }
                 });
         });
