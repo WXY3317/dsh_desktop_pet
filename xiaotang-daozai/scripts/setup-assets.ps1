@@ -302,7 +302,11 @@ Write-Host ""
 Write-Host "============================================================"
 Write-Host "  全部运行资源已准备就绪！"
 Write-Host "  下一步："
-Write-Host "    1. 编译：cd xiaotang-daozai && cargo build --locked --release --bin daozai"
-Write-Host "    2. 启动：双击 xiaotang-daozai\启动岛仔.cmd"
-Write-Host "    3. 首次使用代理：在「设置 -> 代理」粘贴你的订阅链接即可连接"
+if (Test-Path -LiteralPath (Join-Path $project 'prebuilt\daozai.exe')) {
+    Write-Host "    1. 无需编译：双击 xiaotang-daozai\启动岛仔.cmd"
+} else {
+    Write-Host "    1. 编译：在 xiaotang-daozai 目录执行 cargo build --locked --release --bin daozai"
+    Write-Host "    2. 启动：双击 xiaotang-daozai\启动岛仔.cmd"
+}
+Write-Host "    首次使用代理：在「设置 -> 代理」粘贴你的订阅链接即可连接"
 Write-Host "============================================================"

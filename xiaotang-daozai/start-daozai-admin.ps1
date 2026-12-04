@@ -16,11 +16,25 @@ if (-not (Test-Path -LiteralPath $exe)) {
 if (-not (Test-Path -LiteralPath $exe)) {
     $exe = Join-Path $project 'target\x86_64-pc-windows-msvc\release\daozai.exe'
 }
+$prebuilt = Join-Path $project 'prebuilt\daozai.exe'
+if (-not (Test-Path -LiteralPath $exe)) { $exe = $prebuilt }
 if (-not (Test-Path -LiteralPath $exe)) { throw 'Daozai executable not found.' }
+if ($exe -eq $prebuilt) {
+    $sumFile = Join-Path $project 'prebuilt\SHA256SUMS.txt'
+    $expected = (Get-Content -LiteralPath $sumFile -Raw).Trim().Split(' ')[0]
+    $actual = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash
+    if ($actual -ne $expected) { throw 'Prebuilt executable checksum mismatch. Pull main again.' }
+}
 $admin = '-NoProfile -ExecutionPolicy Bypass -File "' + $MyInvocation.MyCommand.Path + '" -Elevated'
 if ($args -notcontains '-Elevated') {
     Start-Process powershell.exe -Verb RunAs -ArgumentList $admin
     exit
+}
+if (-not (Test-Path -LiteralPath (Join-Path $project 'clash_engine\core\verge-mihomo.exe'))) {
+    & (Join-Path $project 'scripts\setup-assets.ps1') -Only clash
+    if (-not (Test-Path -LiteralPath (Join-Path $project 'clash_engine\core\verge-mihomo.exe'))) {
+        throw 'Proxy engine setup failed.'
+    }
 }
 Get-CimInstance Win32_Process | Where-Object {
     $_.Name -eq 'daozai.exe'

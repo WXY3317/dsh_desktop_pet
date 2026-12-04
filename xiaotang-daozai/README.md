@@ -171,7 +171,7 @@ QQ 收信、邮件日程和飞书个人日历已进行真实账号测试。其�
 <details>
 <summary id="从源码构建与参与开发"><b>从源码构建与参与开发</b></summary>
 
-需要 Rust stable、MSVC C++ 构建工具和 Windows SDK。新设备只需拉取 `main`，克隆、内核安装与启动步骤见[仓库根目录说明](../README.md#在另一台-windows-电脑上克隆编译启动)。以下命令在 `xiaotang-daozai` 目录执行：
+新设备只需拉取 `main`，无需编译即可启动，见[仓库根目录说明](../README.md#在另一台-windows-电脑上克隆并启动)。如要自行编译，需安装 Rust stable、MSVC C++ 构建工具和 Windows SDK。以下命令在 `xiaotang-daozai` 目录执行：
 
 ```powershell
 rustup default stable-x86_64-pc-windows-msvc
