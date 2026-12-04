@@ -7,48 +7,51 @@
 - **`xiaotang-daozai/`**：唯一核心 Rust 工程目录
   - `src/`：岛仔灵动岛主体 + 原生 Rust 桌宠（`desktop_pet.rs` / `desktop_pet_ui.rs`）、AI 对话（`pet_chat.rs`）、Clash/Mihomo 代理控制（`clash_proxy.rs`）、离线高精度语音通话（`voice_call.rs`）、全局快捷键（`global_hotkeys.rs`）等
   - `assets/voice_bridge.py`：SenseVoice + Silero VAD + Edge-TTS 语音桥接脚本
-  - `scripts/setup-assets.ps1` / `拉取运行资源.cmd`：新设备克隆后一键拉取 GitHub Release 运行资源包
+  - `resources/clash/`：随仓库提供的脱敏代理内核包；`scripts/setup-assets.ps1` 负责解压和初始化
+  - `拉取运行资源.cmd`：按需安装代理内核、桌宠素材和语音模型
   - `scripts/pack-release-assets.ps1`：生成并上传脱敏 GitHub Release 资源分包
   - `scripts/pack-portable.ps1`：一键生成脱敏 Windows 便携绿色包脚本
   - `启动岛仔.cmd` / `start-daozai-admin.ps1`：本机启动脚本（程序启动时也会自动请求管理员权限以开启代理 TUN 模式）
   - 详见 [xiaotang-daozai/README.md](xiaotang-daozai/README.md)
 
-> 大体积运行资产与个人配置（`target/`、`assets/characters/`、`assets/voice-models/`、`characters/`、`clash_engine/`、`.venv/`、`dist/`）均已通过 `.gitignore` 排除，通过 GitHub Release 资源包按需拉取。
+> 代理内核的脱敏压缩包已纳入 `main`，安装后解压到本机的 `clash_engine/`。个人订阅、登录信息和缓存不会随仓库提供。桌宠与语音的大型运行资源仍需按需下载。
 
-## 新设备克隆后 3 步开箱跑通
+## 在另一台 Windows 电脑上克隆、编译、启动
 
-### 1. 克隆仓库并拉取运行资源（桌宠 + 代理内核 + 语音模型）
+先安装 Git、Rust stable（`x86_64-pc-windows-msvc`）、Visual Studio C++ Build Tools 和 Windows SDK。私有仓库需要先登录 GitHub 或配置 Git 凭据。
+
+### 1. 只拉取 `main` 分支
 
 ```powershell
-git clone git@github.com:WXY3317/dsh_desktop_pet.git
-cd dsh_desktop_pet\xiaotang-daozai
-
-# 公开仓库（或已登录 gh CLI）直接运行：
-powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\setup-assets.ps1
-
-# 如仓库为私有且未安装 gh CLI，设置只读 Token 后运行：
-# $env:GITHUB_TOKEN = "github_pat_xxx"
-# powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\setup-assets.ps1
-
-# 常用可选参数：
-#   -Mirror "https://gh-proxy.com/"   # 国内镜像加速
-#   -SkipVoice                        # 跳过 229MB 语音模型（改用 Windows 内置语音）
-#   -InstallVoiceEnv                  # 一键创建 .venv 并安装高精度语音 Python 依赖
-#   -LocalDir "E:\release-assets"     # 从 U 盘/局域网离线包安装
+git clone --branch main --single-branch https://github.com/WXY3317/dsh_desktop_pet.git
+Set-Location .\dsh_desktop_pet\xiaotang-daozai
 ```
 
-也可以直接双击 `xiaotang-daozai\拉取运行资源.cmd`。
+以后更新：在该目录执行 `git pull --ff-only origin main`，再重新编译。
 
-### 2. 编译 Release 版本
+### 2. 准备代理内核及可选资源
 
 ```powershell
-cd xiaotang-daozai
+# 直接使用仓库内的脱敏内核包，无需另行下载内核
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\setup-assets.ps1 -Only clash
+
+# 如需完整桌宠素材和离线语音，再拉取其余资源（可能需要 GitHub Release 访问权限）
+# powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\setup-assets.ps1 -Only characters,pet,voice
+
+# 如需高精度语音，再加 -InstallVoiceEnv 创建 Python 环境并安装依赖
+```
+
+也可以执行 `.\拉取运行资源.cmd -Only clash`。已有的 `clash_engine\data\config.yaml` 和 `settings.json` 不会被覆盖。
+
+### 3. 编译 Release 版本
+
+```powershell
 cargo build --locked --release --bin daozai
 ```
 
-### 3. 启动与首次配置
+### 4. 启动与首次配置
 
-- 双击 `xiaotang-daozai\启动岛仔.cmd` 或直接双击 `xiaotang-daozai\target\release\daozai.exe`（会自动请求管理员权限以支持代理 TUN 虚拟网卡模式）。
+- 在当前 `xiaotang-daozai` 文件夹双击 `启动岛仔.cmd`。新克隆的电脑会使用刚编译出的 `target\release\daozai.exe`；需要代理 TUN 时会请求管理员权限。
 - **首次使用代理**：打开「岛仔设置 → 代理」，粘贴你的订阅链接并启用即可一键连接。
 - **首次使用 AI 对话**：打开「岛仔设置 → AI 对话」，填入 API Key 或切换为 WorkBuddy。
 

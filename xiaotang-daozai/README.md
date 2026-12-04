@@ -171,12 +171,13 @@ QQ 收信、邮件日程和飞书个人日历已进行真实账号测试。其�
 <details>
 <summary id="从源码构建与参与开发"><b>从源码构建与参与开发</b></summary>
 
-需要 Rust stable、MSVC C++ 构建工具和 Windows SDK。
+需要 Rust stable、MSVC C++ 构建工具和 Windows SDK。新设备只需拉取 `main`，克隆、内核安装与启动步骤见[仓库根目录说明](../README.md#在另一台-windows-电脑上克隆编译启动)。以下命令在 `xiaotang-daozai` 目录执行：
 
 ```powershell
 rustup default stable-x86_64-pc-windows-msvc
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\setup-assets.ps1 -Only clash
 cargo build --locked --release --bin daozai
-.\target\release\daozai.exe
+.\启动岛仔.cmd
 ```
 
 运行测试及打包：
