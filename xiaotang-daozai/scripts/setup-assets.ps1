@@ -284,12 +284,28 @@ foreach ($k in $selected) {
 if ($selected -contains 'clash') {
     $cfgTpl = Join-Path $project 'clash_engine\data\config.template.yaml'
     $cfgDst = Join-Path $project 'clash_engine\data\config.yaml'
+    $setTpl = Join-Path $project 'clash_engine\settings.template.json'
+    $setDst = Join-Path $project 'clash_engine\settings.json'
+    $missingTemplates = @()
+    if (-not (Test-Path -LiteralPath $cfgDst) -and -not (Test-Path -LiteralPath $cfgTpl)) {
+        $missingTemplates += 'clash_engine/data/config.template.yaml'
+    }
+    if (-not (Test-Path -LiteralPath $setDst) -and -not (Test-Path -LiteralPath $setTpl)) {
+        $missingTemplates += 'clash_engine/settings.template.json'
+    }
+    if ($missingTemplates.Count -gt 0) {
+        $zipPath = Get-AssetFile -FileName $packages.clash.File
+        if ($expectedHashes.ContainsKey($packages.clash.File)) {
+            $actual = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actual -ne $expectedHashes[$packages.clash.File]) { throw '代理内核资源包 SHA256 校验失败。' }
+        }
+        & tar.exe -x -f $zipPath -C $project @missingTemplates
+        if ($LASTEXITCODE -ne 0) { throw '从代理内核资源包恢复配置模板失败。' }
+    }
     if ((Test-Path -LiteralPath $cfgTpl) -and -not (Test-Path -LiteralPath $cfgDst)) {
         Copy-Item -LiteralPath $cfgTpl -Destination $cfgDst -Force
         Write-Host "[初始化] 已生成默认代理配置：$cfgDst"
     }
-    $setTpl = Join-Path $project 'clash_engine\settings.template.json'
-    $setDst = Join-Path $project 'clash_engine\settings.json'
     if ((Test-Path -LiteralPath $setTpl) -and -not (Test-Path -LiteralPath $setDst)) {
         Copy-Item -LiteralPath $setTpl -Destination $setDst -Force
         Write-Host "[初始化] 已生成默认代理设置：$setDst"

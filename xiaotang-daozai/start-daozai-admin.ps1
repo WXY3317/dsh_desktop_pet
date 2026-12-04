@@ -30,9 +30,11 @@ if ($args -notcontains '-Elevated') {
     Start-Process powershell.exe -Verb RunAs -ArgumentList $admin
     exit
 }
-if (-not (Test-Path -LiteralPath (Join-Path $project 'clash_engine\core\verge-mihomo.exe'))) {
+$engineExe = Join-Path $project 'clash_engine\core\verge-mihomo.exe'
+$engineConfig = Join-Path $project 'clash_engine\data\config.yaml'
+if (-not (Test-Path -LiteralPath $engineExe) -or -not (Test-Path -LiteralPath $engineConfig)) {
     & (Join-Path $project 'scripts\setup-assets.ps1') -Only clash
-    if (-not (Test-Path -LiteralPath (Join-Path $project 'clash_engine\core\verge-mihomo.exe'))) {
+    if (-not (Test-Path -LiteralPath $engineExe) -or -not (Test-Path -LiteralPath $engineConfig)) {
         throw 'Proxy engine setup failed.'
     }
 }
