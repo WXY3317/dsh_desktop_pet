@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-    新设备克隆仓库后，一键从 GitHub Release（或本地离线包目录）拉取并配置岛仔运行资源。
+    新设备克隆仓库后，默认安装随仓库提供的代理内核；其他资源按需从 GitHub Release 或本地目录安装。
 .DESCRIPTION
     自动下载并解压以下脱敏运行资产到 xiaotang-daozai\：
       - clash      : Mihomo 代理内核、GeoIP/GeoSite 及默认脱敏配置模板（不覆盖已有个人配置）
@@ -21,7 +21,7 @@
 param(
     [string]$Repo = "WXY3317/dsh_desktop_pet",
     [string]$Tag = "assets-v1",
-    [string[]]$Only = @("clash", "characters", "pet", "voice"),
+    [string[]]$Only = @("clash"),
     [switch]$SkipVoice,
     [switch]$Force,
     [string]$Mirror = "",

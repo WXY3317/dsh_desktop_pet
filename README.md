@@ -9,7 +9,7 @@
   - `assets/voice_bridge.py`：SenseVoice + Silero VAD + Edge-TTS 语音桥接脚本
   - `resources/clash/`：随仓库提供的脱敏代理内核包；`scripts/setup-assets.ps1` 负责解压和初始化
   - `prebuilt/daozai.exe`：随 `main` 提供的 Windows x64 程序，克隆后可直接启动
-  - `拉取运行资源.cmd`：按需安装代理内核、桌宠素材和语音模型
+  - `拉取运行资源.cmd`：双击默认准备代理内核；其他素材用 `-Only` 参数按需安装
   - `scripts/pack-release-assets.ps1`：生成并上传脱敏 GitHub Release 资源分包
   - `scripts/pack-portable.ps1`：一键生成脱敏 Windows 便携绿色包脚本
   - `启动岛仔.cmd` / `start-daozai-admin.ps1`：本机启动脚本（程序启动时也会自动请求管理员权限以开启代理 TUN 模式）
@@ -36,13 +36,13 @@ Set-Location .\dsh_desktop_pet\xiaotang-daozai
 .\启动岛仔.cmd
 ```
 
-启动脚本在新电脑上使用 `prebuilt/daozai.exe`，首次启动自动校验并解压仓库自带的代理内核包。代理订阅和个人设置需要自行填写；启动时会请求管理员权限。
+启动脚本在新电脑上使用 `prebuilt/daozai.exe`，首次启动自动校验并解压仓库自带的代理内核包；无需另行运行「拉取运行资源.cmd」。代理订阅和个人设置需要自行填写；启动时会请求管理员权限。
 
 ### 3. 按需安装其他运行资源或自行编译
 
 ```powershell
 
-# 如需完整桌宠素材和离线语音，再拉取其余资源（可能需要 GitHub Release 访问权限）
+# 如需完整桌宠素材和离线语音，再拉取其余资源（私有 Release 需要 GitHub 登录或 Token）
 # powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\setup-assets.ps1 -Only characters,pet,voice
 
 # 如需高精度语音，再加 -InstallVoiceEnv 创建 Python 环境并安装依赖

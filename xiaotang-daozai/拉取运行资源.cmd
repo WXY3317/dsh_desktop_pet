@@ -3,7 +3,7 @@ chcp 65001 >nul
 setlocal
 cd /d "%~dp0"
 echo ============================================================
-echo   岛仔运行资源一键拉取（代理内核 + 桌宠素材 + 语音模型）
+echo   岛仔运行资源：默认准备仓库自带代理内核
 echo ============================================================
 echo.
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\setup-assets.ps1" %*
