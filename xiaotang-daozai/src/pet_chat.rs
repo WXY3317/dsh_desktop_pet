@@ -10,7 +10,6 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
-use std::sync::OnceLock;
 use std::time::Duration;
 
 use eframe::egui::{self, Color32, Pos2, Rect, TextureHandle, Vec2};
@@ -2605,56 +2604,7 @@ fn resolve_node_exe() -> String {
             }
         }
     }
-    if let Some(program_files) = std::env::var_os("ProgramFiles") {
-        let node = PathBuf::from(program_files).join("nodejs").join("node.exe");
-        if node.is_file() { return node.to_string_lossy().into_owned(); }
-    }
     "node".into()
-}
-
-fn installer_output(mut cmd: Command, label: &str) -> Result<(), String> {
-    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-    #[cfg(windows)] {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
-    }
-    let out = cmd.output().map_err(|e| format!("{label} 安装程序无法启动：{e}"))?;
-    if out.status.success() { return Ok(()); }
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let detail = if stderr.trim().is_empty() { stdout.trim() } else { stderr.trim() };
-    Err(format!("{label} 自动安装失败：{}", detail.chars().take(400).collect::<String>()))
-}
-
-fn install_winget_package(id: &str) -> Result<(), String> {
-    let mut cmd = Command::new("winget");
-    cmd.args(["install", "--id", id, "--exact", "--source", "winget", "--silent",
-        "--accept-source-agreements", "--accept-package-agreements"]);
-    installer_output(cmd, id)
-}
-
-fn ensure_workbuddy_cli(custom_bin: &str) -> Result<(String, Vec<String>), String> {
-    let (exe, args) = resolve_workbuddy_cmd(custom_bin)?;
-    if exe == "node" {
-        if Command::new("node").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok() {
-            return Ok((exe, args));
-        }
-        npm_command()?;
-        let node = resolve_node_exe();
-        if node == "node" { return Err("Node.js 安装完成，但当前进程找不到 node；请重新启动岛仔后重试".into()); }
-        return Ok((node, args));
-    }
-    if !custom_bin.trim().is_empty() || exe != "workbuddy" { return Ok((exe, args)); }
-    if Command::new("workbuddy").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok() {
-        return Ok((exe, args));
-    }
-    static INSTALL: OnceLock<Result<(), String>> = OnceLock::new();
-    INSTALL.get_or_init(|| install_winget_package("Tencent.WorkBuddy")).clone()?;
-    let (exe, args) = resolve_workbuddy_cmd("")?;
-    if exe == "workbuddy" {
-        return Err("WorkBuddy 已安装，但未找到 CLI；请先打开 WorkBuddy 完成首次启动和登录".into());
-    }
-    ensure_workbuddy_cli(&exe).map(|(found, _)| (found, args))
 }
 
 fn resolve_workbuddy_cmd(custom_bin: &str) -> Result<(String, Vec<String>), String> {
@@ -2710,7 +2660,7 @@ fn map_wb_permission(mode: &str) -> &'static str {
 }
 
 fn test_workbuddy_blocking(prof: &DshProviderProfile) -> Result<String, String> {
-    let (exe, mut args) = ensure_workbuddy_cli(&prof.workbuddy_bin)?;
+    let (exe, mut args) = resolve_workbuddy_cmd(&prof.workbuddy_bin)?;
     args.push("--version".into());
     let mut cmd = Command::new(&exe);
     cmd.args(&args).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -2749,7 +2699,7 @@ fn stream_workbuddy(
     tx: &mpsc::Sender<StreamEvent>,
     ctx: &egui::Context,
 ) {
-    let (exe, mut args) = match ensure_workbuddy_cli(&prof.workbuddy_bin) {
+    let (exe, mut args) = match resolve_workbuddy_cmd(&prof.workbuddy_bin) {
         Ok(v) => v,
         Err(e) => {
             let _ = tx.send(StreamEvent::Error(e));
@@ -2943,73 +2893,13 @@ fn dsh_home_dir() -> Result<PathBuf, String> {
     Ok(dir)
 }
 
-fn npm_command() -> Result<String, String> {
-    for candidate in [
-        std::env::var_os("ProgramFiles").map(|v| PathBuf::from(v).join("nodejs").join("npm.cmd")),
-        std::env::var_os("LOCALAPPDATA").map(|v| PathBuf::from(v).join("Programs").join("nodejs").join("npm.cmd")),
-    ].into_iter().flatten() {
-        if candidate.is_file() { return Ok(candidate.to_string_lossy().into_owned()); }
-    }
-    if Command::new("npm.cmd").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok() {
-        return Ok("npm.cmd".into());
-    }
-    static NODE_INSTALL: OnceLock<Result<(), String>> = OnceLock::new();
-    NODE_INSTALL.get_or_init(|| install_winget_package("OpenJS.NodeJS.LTS")).clone()?;
-    for candidate in [
-        std::env::var_os("ProgramFiles").map(|v| PathBuf::from(v).join("nodejs").join("npm.cmd")),
-        std::env::var_os("LOCALAPPDATA").map(|v| PathBuf::from(v).join("Programs").join("nodejs").join("npm.cmd")),
-    ].into_iter().flatten() {
-        if candidate.is_file() { return Ok(candidate.to_string_lossy().into_owned()); }
-    }
-    Err("Node.js 已安装，但当前进程找不到 npm；请重新启动岛仔后重试".into())
-}
-
-fn managed_dsh_bin() -> Result<PathBuf, String> {
-    let local = std::env::var_os("LOCALAPPDATA").ok_or("无法确定 LOCALAPPDATA")?;
-    Ok(PathBuf::from(local).join("Daozai").join("agent-cli").join("node_modules").join(".bin").join("dsh.cmd"))
-}
-
-fn ensure_dsh_cli(prof: &DshProviderProfile) -> Result<String, String> {
-    if !prof.dsh_bin.trim().is_empty() { return Ok(prof.dsh_bin.trim().into()); }
-    if Command::new("dsh").args(["headless", "--help"])
-        .env("DSH_HOME", dsh_home_dir()?)
-        .stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok() {
-        return Ok("dsh".into());
-    }
-    let managed = managed_dsh_bin()?;
-    if managed.is_file() { return Ok(managed.to_string_lossy().into_owned()); }
-    static DSH_INSTALL: OnceLock<Result<(), String>> = OnceLock::new();
-    DSH_INSTALL.get_or_init(|| {
-        let npm = npm_command()?;
-        let prefix = managed.parent().and_then(Path::parent).and_then(Path::parent)
-            .ok_or("无法确定 DSH 安装目录")?;
-        std::fs::create_dir_all(prefix).map_err(|e| format!("无法创建 DSH 安装目录：{e}"))?;
-        let mut cmd = Command::new(npm);
-        cmd.args(["install", "--prefix", &prefix.to_string_lossy(), "@deepseek-ai/dsh"]);
-        installer_output(cmd, "DSH Agent")
-    }).clone()?;
-    if managed.is_file() { Ok(managed.to_string_lossy().into_owned()) }
-    else { Err("DSH 安装完成，但未找到 dsh.cmd；请重新启动岛仔后重试".into()) }
-}
-
-fn dsh_command(prof: &DshProviderProfile) -> Result<Command, String> {
-    let bin = ensure_dsh_cli(prof)?;
-    let mut cmd = Command::new(&bin);
-    if bin.ends_with("dsh.cmd") {
-        if let Some(program_files) = std::env::var_os("ProgramFiles") {
-            let node_dir = PathBuf::from(program_files).join("nodejs");
-            if node_dir.is_dir() {
-                let mut paths = vec![node_dir];
-                paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()));
-                if let Ok(path) = std::env::join_paths(paths) { cmd.env("PATH", path); }
-            }
-        }
-    }
-    Ok(cmd)
+fn dsh_command(prof: &DshProviderProfile) -> Command {
+    let bin = prof.dsh_bin.trim();
+    Command::new(if bin.is_empty() { "dsh" } else { bin })
 }
 
 fn test_dsh_blocking(prof: &DshProviderProfile) -> Result<String, String> {
-    let mut cmd = dsh_command(prof)?;
+    let mut cmd = dsh_command(prof);
     cmd.args(["headless", "--help"])
         .env("DSH_HOME", dsh_home_dir()?)
         .stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -3046,10 +2936,7 @@ fn stream_dsh(
         task.push('\n');
     }
     for file in attached { task.push_str(&format!("附件：{}\n", file.display())); }
-    let mut cmd = match dsh_command(prof) {
-        Ok(cmd) => cmd,
-        Err(e) => { let _ = tx.send(StreamEvent::Error(e)); return; }
-    };
+    let mut cmd = dsh_command(prof);
     cmd.args(["headless", "--approval-policy", "never", "--permission-mode", prof.dsh_permission_mode.as_str(), "-"])
         .env("DSH_HOME", home)
         .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());

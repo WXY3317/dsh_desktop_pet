@@ -96,7 +96,7 @@ Windows 桌面伙伴，把消息、音乐、日程、天气和 AI 额度放到�
 
 新电脑首次打开 WXY 对话时，默认选择 **WorkBuddy Agent**，也可在对话设置中切换到 **DSH Agent**。两种模式都会调用本机 Agent CLI，能在配置的工作目录中使用工具；普通 OpenAI 兼容 API 仍可手动添加，但只有文字对话能力。
 
-首次测试连接或发送消息时，岛仔若找不到 WorkBuddy，会通过 WinGet 安装官方 WorkBuddy；若找不到 DSH，会通过 npm 将官方 `@deepseek-ai/dsh` 安装到本机用户目录。需要 Node.js 而本机没有时，也会尝试通过 WinGet 安装。自动安装需要网络连接及可用的 WinGet；安装失败会在对话窗口显示原因。安装完成后仍需在这台电脑登录 WorkBuddy 或配置 DSH 的模型凭据。账号、凭据及工作目录不会随项目或预编译 EXE 一起迁移。若未配置工作目录，Agent 使用启动岛仔时的当前目录。
+WorkBuddy 需要在这台电脑安装并登录 WorkBuddy，DSH 需要安装并配置 DeepSeek Harness 的 `dsh` 命令。账号、模型凭据及工作目录不会随项目或预编译 EXE 一起迁移。若未配置工作目录，Agent 使用启动岛仔时的当前目录。可在对话设置中用「测试连接」检查本机 CLI；缺少 CLI 时会显示错误，不会悄悄改用普通 API。
 
 ![AI 额度面板：Codex 额度、WorkBuddy 积分与 DeepSeek 余额](docs/images/readme/ai-quota.webp)
 
