@@ -35,6 +35,8 @@ $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 
 $project = if ($TargetDir) { $TargetDir } else { Split-Path -Parent $PSScriptRoot }
+$tokenProject = Split-Path -Parent $PSScriptRoot
+. (Join-Path $PSScriptRoot 'release-auth.ps1')
 $bundledClashDir = Join-Path (Split-Path -Parent $PSScriptRoot) 'resources\clash'
 New-Item -ItemType Directory -Force -Path $project | Out-Null
 
@@ -82,6 +84,7 @@ foreach ($k in $selected) {
 if (-not $Token) {
     $Token = $env:GITHUB_TOKEN
     if (-not $Token) { $Token = $env:GH_TOKEN }
+    if (-not $Token) { $Token = Get-LocalReleaseToken -Project $tokenProject }
 }
 if (-not $Token -and -not $LocalDir -and (($selected | Where-Object { $_ -ne 'clash' }).Count -gt 0 -or -not (Test-Path -LiteralPath (Join-Path $bundledClashDir 'daozai-assets-clash.zip')))) {
     try {

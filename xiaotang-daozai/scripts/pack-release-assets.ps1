@@ -24,6 +24,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $project = Split-Path -Parent $PSScriptRoot
+. (Join-Path $PSScriptRoot 'release-auth.ps1')
 if (-not $OutDir) {
     $OutDir = Join-Path $project 'dist\release-assets'
 }
@@ -308,6 +309,7 @@ if ($Upload) {
 
     $token = $env:GITHUB_TOKEN
     if (-not $token) { $token = $env:GH_TOKEN }
+    if (-not $token) { $token = Get-LocalReleaseToken -Project $project }
     if (-not $token) {
         try {
             $psi = New-Object System.Diagnostics.ProcessStartInfo

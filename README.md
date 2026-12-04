@@ -48,6 +48,9 @@ Set-Location .\dsh_desktop_pet\xiaotang-daozai
 # 只需要桌宠画面时，语音包可省略
 # .\拉取运行资源.cmd -Only characters,pet
 
+# 可选：在这台电脑保存 PAT，供下次下载或上传 Release 自动使用
+# powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\save-release-token.ps1
+
 # 如需高精度语音，再加 -InstallVoiceEnv 创建 Python 环境并安装依赖
 
 # 如要自行编译，需先安装 Rust stable、MSVC C++ Build Tools 和 Windows SDK
@@ -55,6 +58,7 @@ Set-Location .\dsh_desktop_pet\xiaotang-daozai
 ```
 
 - 已有的 `clash_engine\data\config.yaml` 和 `settings.json` 不会被覆盖。
+- 本机保存的 PAT 使用 Windows 用户加密，位于被 Git 忽略的 `.secrets/`；换电脑需在新电脑重新保存。
 - **首次使用代理**：打开「岛仔设置 → 代理」，粘贴你的订阅链接并启用即可一键连接。
 - **首次使用 AI 对话**：打开「岛仔设置 → AI 对话」，填入 API Key 或切换为 WorkBuddy。
 
