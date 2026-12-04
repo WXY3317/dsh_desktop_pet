@@ -576,7 +576,7 @@ impl App {
                             }
                         });
                         if ui.add(th.secondary_btn("恢复默认")).clicked() {
-                            self.settings.desktop_pet_name = "WXY".into();
+                            self.settings.desktop_pet_name = "深深".into();
                             self.settings.save();
                         }
                     });
