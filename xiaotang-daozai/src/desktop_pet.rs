@@ -724,6 +724,7 @@ impl DesktopPet {
         eff_scale: f32,
         body_box: [f32; 4],
         island_rect: Option<Rect>,
+        ppp: f32,
     ) {
         // 非弹弓蓄力期：挤压形变弹性回弹
         if self.mode != PetMode::SlingshotAim {
@@ -731,7 +732,7 @@ impl DesktopPet {
             self.squish_y += (1.0 - self.squish_y) * (12.0 * dt).min(1.0);
         }
 
-        let area = work_area_rect();
+        let area = work_area_rect(ppp);
         let body_l = body_box[0] * eff_scale;
         let body_t = body_box[1] * eff_scale;
         let body_r = body_box[2] * eff_scale;
@@ -878,6 +879,8 @@ impl DesktopPet {
         let dt = self.last_frame.elapsed().as_secs_f32().clamp(0.001, 0.05);
         self.last_frame = Instant::now();
 
+        let ppp = sanitize_ppp(ctx.pixels_per_point());
+
         // 1:1 原始尺寸：640×360 × DEFAULT_SCALE(0.72) × 用户缩放百分比
         let user_mult = (settings.desktop_pet_scale.clamp(50, 200) as f32) / 100.0;
         let eff_scale = DEFAULT_SCALE * user_mult;
@@ -887,12 +890,14 @@ impl DesktopPet {
         let body_box = self.current_body_box(&char_id);
 
         if !self.placed {
-            self.pos = Pos2::new(settings.desktop_pet_x, settings.desktop_pet_y);
-            // 首次落位时保证脚底在工作区内
-            let area = work_area_rect();
-            let max_y = area.max.y - body_box[3] * eff_scale;
-            if self.pos.y > max_y + 120.0 || self.pos.y < area.min.y - 120.0 {
-                self.pos.y = max_y;
+            let saved_pos = Pos2::new(settings.desktop_pet_x, settings.desktop_pet_y);
+            // 首次落位时保证桌宠身体在当前逻辑工作区内（自动修正高 DPI 旧配置遗留的越界坐标）
+            let area = work_area_rect(ppp);
+            self.pos = clamp_initial_pos(saved_pos, area, body_box, eff_scale);
+            if (self.pos - saved_pos).length_sq() > 0.25 {
+                settings.desktop_pet_x = self.pos.x;
+                settings.desktop_pet_y = self.pos.y;
+                settings.save();
             }
         }
 
@@ -906,7 +911,7 @@ impl DesktopPet {
         self.esc_was_down = esc_down;
 
         if self.mode == PetMode::Dragging {
-            if let Some(cur) = global_cursor_pos() {
+            if let Some(cur) = global_cursor_pos(ppp) {
                 if rbtn_just_pressed {
                     // 拖拽中按下右键 -> 进入弹弓蓄力瞄准（1:1 原版手势）
                     self.enter_slingshot(cur);
@@ -934,7 +939,7 @@ impl DesktopPet {
                 }
             }
         } else if self.mode == PetMode::SlingshotAim {
-            let cur = global_cursor_pos().unwrap_or(self.sling_cursor);
+            let cur = global_cursor_pos(ppp).unwrap_or(self.sling_cursor);
             if esc_just_pressed {
                 self.cancel_slingshot(false, cur);
             } else if rbtn_just_pressed {
@@ -950,7 +955,7 @@ impl DesktopPet {
 
         // 推进 2D 物理与碰撞
         let prev_pos = self.pos;
-        self.step_physics(dt, eff_scale, body_box, island_rect);
+        self.step_physics(dt, eff_scale, body_box, island_rect, ppp);
         let moved_by_physics = (self.pos - prev_pos).length_sq() > 0.05;
 
         // 推进帧序列动画（抛掷飞行期按速度加速播放）
@@ -1194,7 +1199,8 @@ impl DesktopPet {
 
                     // 3. 左键拖拽起点（Shift+左键拖直接进弹弓；普通左键拖可按右键切入弹弓）
                     if resp.drag_started_by(egui::PointerButton::Primary) {
-                        if let Some(cur) = global_cursor_pos() {
+                        let vp_ppp = sanitize_ppp(vp_ctx.pixels_per_point());
+                        if let Some(cur) = global_cursor_pos(vp_ppp) {
                             let shift = vp_ctx.input(|i| i.modifiers.shift);
                             if shift {
                                 let id = self.active_char_id.clone();
@@ -1271,15 +1277,21 @@ impl DesktopPet {
 
         // 5. 弹弓蓄力全屏透明穿透叠加层：绘制橡皮带 + 12 点抛物线预测轨迹
         if self.mode == PetMode::SlingshotAim {
-            self.show_slingshot_overlay(ctx, eff_scale, body_box);
+            self.show_slingshot_overlay(ctx, eff_scale, body_box, ppp);
         }
 
         action
     }
 
     /// 弹弓蓄力期间的全屏鼠标穿透绘制层（1:1 对齐 sprite_slingshot.py paint）。
-    fn show_slingshot_overlay(&self, ctx: &egui::Context, eff_scale: f32, body_box: [f32; 4]) {
-        let area = work_area_rect();
+    fn show_slingshot_overlay(
+        &self,
+        ctx: &egui::Context,
+        eff_scale: f32,
+        body_box: [f32; 4],
+        ppp: f32,
+    ) {
+        let area = work_area_rect(ppp);
         let vp_id = egui::ViewportId::from_hash_of("daozai-pet-slingshot-overlay");
         let builder = egui::ViewportBuilder::default()
             .with_title("弹弓瞄准")
@@ -1590,22 +1602,61 @@ fn is_vk_down(_vk: i32) -> bool {
     false
 }
 
+fn sanitize_ppp(ppp: f32) -> f32 {
+    if ppp.is_finite() && ppp > 0.1 {
+        ppp
+    } else {
+        1.0
+    }
+}
+
+fn physical_pos_to_logical(pos: Pos2, ppp: f32) -> Pos2 {
+    let scale = sanitize_ppp(ppp);
+    Pos2::new(pos.x / scale, pos.y / scale)
+}
+
+fn physical_rect_to_logical(rect: Rect, ppp: f32) -> Rect {
+    let scale = sanitize_ppp(ppp);
+    Rect::from_min_max(
+        Pos2::new(rect.min.x / scale, rect.min.y / scale),
+        Pos2::new(rect.max.x / scale, rect.max.y / scale),
+    )
+}
+
+fn clamp_initial_pos(pos: Pos2, area: Rect, body_box: [f32; 4], eff_scale: f32) -> Pos2 {
+    let min_x = area.min.x - body_box[0] * eff_scale;
+    let max_x = (area.max.x - body_box[2] * eff_scale).max(min_x);
+    let min_y = area.min.y - body_box[1] * eff_scale;
+    let max_y = (area.max.y - body_box[3] * eff_scale).max(min_y);
+    let x = if pos.x.is_finite() {
+        pos.x.clamp(min_x, max_x)
+    } else {
+        max_x
+    };
+    let y = if pos.y.is_finite() {
+        pos.y.clamp(min_y, max_y)
+    } else {
+        max_y
+    };
+    Pos2::new(x, y)
+}
+
 #[cfg(windows)]
-fn global_cursor_pos() -> Option<Pos2> {
+fn global_cursor_pos(ppp: f32) -> Option<Pos2> {
     use windows::Win32::Foundation::POINT;
     use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
     let mut pt = POINT::default();
     unsafe { GetCursorPos(&mut pt) }.ok()?;
-    Some(Pos2::new(pt.x as f32, pt.y as f32))
+    Some(physical_pos_to_logical(Pos2::new(pt.x as f32, pt.y as f32), ppp))
 }
 
 #[cfg(not(windows))]
-fn global_cursor_pos() -> Option<Pos2> {
+fn global_cursor_pos(_ppp: f32) -> Option<Pos2> {
     None
 }
 
 #[cfg(windows)]
-fn work_area_rect() -> Rect {
+fn work_area_rect(ppp: f32) -> Rect {
     use windows::Win32::Foundation::RECT;
     use windows::Win32::UI::WindowsAndMessaging::{
         SystemParametersInfoW, SPI_GETWORKAREA, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
@@ -1620,9 +1671,12 @@ fn work_area_rect() -> Rect {
         )
     };
     if ok.is_ok() && r.right > r.left && r.bottom > r.top {
-        Rect::from_min_max(
-            Pos2::new(r.left as f32, r.top as f32),
-            Pos2::new(r.right as f32, r.bottom as f32),
+        physical_rect_to_logical(
+            Rect::from_min_max(
+                Pos2::new(r.left as f32, r.top as f32),
+                Pos2::new(r.right as f32, r.bottom as f32),
+            ),
+            ppp,
         )
     } else {
         Rect::from_min_max(Pos2::ZERO, Pos2::new(1920.0, 1040.0))
@@ -1630,7 +1684,7 @@ fn work_area_rect() -> Rect {
 }
 
 #[cfg(not(windows))]
-fn work_area_rect() -> Rect {
+fn work_area_rect(_ppp: f32) -> Rect {
     Rect::from_min_max(Pos2::ZERO, Pos2::new(1920.0, 1040.0))
 }
 
@@ -1931,4 +1985,53 @@ fn read_live_ai_state() -> Option<LiveAiSnap> {
         pose,
         message,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn physical_work_area_and_cursor_convert_to_logical_points() {
+        let phys_area = Rect::from_min_max(Pos2::ZERO, Pos2::new(2880.0, 1704.0));
+        let logical_area = physical_rect_to_logical(phys_area, 2.0);
+        assert_eq!(logical_area.min, Pos2::ZERO);
+        assert_eq!(logical_area.max, Pos2::new(1440.0, 852.0));
+
+        let logical_cursor = physical_pos_to_logical(Pos2::new(1200.0, 900.0), 1.5);
+        assert!((logical_cursor.x - 800.0).abs() < 1e-3);
+        assert!((logical_cursor.y - 600.0).abs() < 1e-3);
+
+        // 非法或 0 缩放因子安全回退为 1.0
+        assert_eq!(sanitize_ppp(0.0), 1.0);
+        assert_eq!(sanitize_ppp(f32::NAN), 1.0);
+    }
+
+    #[test]
+    fn clamp_initial_pos_recovers_offscreen_high_dpi_coordinates() {
+        let logical_area = Rect::from_min_max(Pos2::ZERO, Pos2::new(1440.0, 852.0));
+        let eff_scale = DEFAULT_SCALE;
+        // 复现 200% DPI 下旧代码写入的越界 y=1466.4
+        let clamped = clamp_initial_pos(
+            Pos2::new(517.2, 1466.4),
+            logical_area,
+            DEFAULT_BODY_BOX,
+            eff_scale,
+        );
+        let expected_max_y = logical_area.max.y - DEFAULT_BODY_BOX[3] * eff_scale;
+        assert!((clamped.x - 517.2).abs() < 1e-3);
+        assert!((clamped.y - expected_max_y).abs() < 1e-3);
+
+        // 同时验证水平越界会被拉回可见工作区
+        let clamped_x = clamp_initial_pos(
+            Pos2::new(2400.0, -500.0),
+            logical_area,
+            DEFAULT_BODY_BOX,
+            eff_scale,
+        );
+        let expected_max_x = logical_area.max.x - DEFAULT_BODY_BOX[2] * eff_scale;
+        let expected_min_y = logical_area.min.y - DEFAULT_BODY_BOX[1] * eff_scale;
+        assert!((clamped_x.x - expected_max_x).abs() < 1e-3);
+        assert!((clamped_x.y - expected_min_y).abs() < 1e-3);
+    }
 }

@@ -58,9 +58,19 @@ mod protocol{
             Action::Move{uid}=>{
                 let destination=destination.ok_or("未找到目标邮件文件夹")?;
                 let caps=session.capabilities().map_err(|e|fail("检查邮箱能力",e))?;
+                let uid_str=uid.to_string();
                 if caps.has_str("MOVE"){
-                    session.uid_mv(uid.to_string(),destination).map_err(|e|fail("移动邮件",e))?;
-                }else{return Err("邮箱未提供 MOVE，无法安全移动邮件。可关闭同步在本机整理，或在邮箱客户端操作".into());}
+                    session.uid_mv(&uid_str,destination).map_err(|e|fail("移动邮件",e))?;
+                }else{
+                    // 兼容 163 等未提供 IMAP MOVE 扩展的邮箱：先复制到目标文件夹，再标记并清理原邮件。
+                    session.uid_copy(&uid_str,destination).map_err(|e|fail("复制邮件到目标文件夹",e))?;
+                    session.uid_store(&uid_str,"+FLAGS.SILENT (\\Deleted)").map_err(|e|fail("标记原邮件删除",e))?;
+                    if caps.has_str("UIDPLUS"){
+                        session.uid_expunge(&uid_str).map_err(|e|fail("清理原邮件",e))?;
+                    }else{
+                        session.expunge().map_err(|e|fail("清理原邮件",e))?;
+                    }
+                }
             }
         }
         Ok(())
@@ -119,18 +129,34 @@ mod protocol{
             change(&mut s,&request(Action::Read{uid:42,seen:true}),None).unwrap();
             let wire=String::from_utf8(out.lock().unwrap().clone()).unwrap();assert!(wire.contains("UID STORE 42 +FLAGS.SILENT (\\Seen)"));assert!(!wire.contains("EXPUNGE"));
         }
-        #[test]fn move_never_expunges_other_deleted_messages(){
-            for supports_move in [true,false]{
-                let replies=if supports_move{"* SEARCH 42\r\na2 OK search\r\n* CAPABILITY IMAP4rev1 MOVE\r\na3 OK caps\r\na4 OK move\r\n"}else{"* SEARCH 42\r\na2 OK search\r\n* CAPABILITY IMAP4rev1 UIDPLUS\r\na3 OK caps\r\na4 OK copy\r\na5 OK store\r\na6 OK expunge\r\n"};
-                let(mut s,out)=session(replies);let result=change(&mut s,&request(Action::Move{uid:42}),Some("Trash"));
-                assert_eq!(result.is_ok(),supports_move);
-                let wire=String::from_utf8(out.lock().unwrap().clone()).unwrap();assert!(!wire.lines().any(|l|l.ends_with(" EXPUNGE")));
-                if supports_move{assert!(wire.contains("UID MOVE 42 \"Trash\""));}else{assert!(!wire.contains("COPY")&&!wire.contains("STORE")&&!wire.contains("EXPUNGE"));}
-            }
+        #[test]fn move_prefers_imap_move_and_falls_back_to_uidplus_copy_expunge(){
+            let(mut s,out)=session("* SEARCH 42\r\na2 OK search\r\n* CAPABILITY IMAP4rev1 MOVE\r\na3 OK caps\r\na4 OK move\r\n");
+            change(&mut s,&request(Action::Move{uid:42}),Some("Trash")).unwrap();
+            let wire=String::from_utf8(out.lock().unwrap().clone()).unwrap();
+            assert!(wire.contains("UID MOVE 42 \"Trash\""));
+            assert!(!wire.contains("COPY")&&!wire.contains("STORE")&&!wire.contains("EXPUNGE"));
+
+            let(mut s,out)=session("* SEARCH 42\r\na2 OK search\r\n* CAPABILITY IMAP4rev1 UIDPLUS\r\na3 OK caps\r\na4 OK copy\r\na5 OK store\r\na6 OK expunge\r\n");
+            change(&mut s,&request(Action::Move{uid:42}),Some("Trash")).unwrap();
+            let wire=String::from_utf8(out.lock().unwrap().clone()).unwrap();
+            assert!(wire.contains("UID COPY 42 \"Trash\""));
+            assert!(wire.contains("UID STORE 42 +FLAGS.SILENT (\\Deleted)"));
+            assert!(wire.contains("UID EXPUNGE 42"));
+            assert!(!wire.lines().any(|l|l.ends_with(" EXPUNGE")));
         }
-        #[test]fn unsupported_move_does_not_copy_or_delete(){
-            let(mut s,out)=session("* SEARCH 42\r\na2 OK search\r\n* CAPABILITY IMAP4rev1\r\na3 OK caps\r\n");assert!(change(&mut s,&request(Action::Move{uid:42}),Some("Trash")).is_err());
-            let wire=String::from_utf8(out.lock().unwrap().clone()).unwrap();assert!(!wire.contains("COPY")&&!wire.contains("STORE"));
+        #[test]fn move_without_move_or_uidplus_uses_copy_store_expunge_and_aborts_on_copy_error(){
+            let(mut s,out)=session("* SEARCH 42\r\na2 OK search\r\n* CAPABILITY IMAP4rev1\r\na3 OK caps\r\na4 OK copy\r\na5 OK store\r\na6 OK expunge\r\n");
+            change(&mut s,&request(Action::Move{uid:42}),Some("Trash")).unwrap();
+            let wire=String::from_utf8(out.lock().unwrap().clone()).unwrap();
+            assert!(wire.contains("UID COPY 42 \"Trash\""));
+            assert!(wire.contains("UID STORE 42 +FLAGS.SILENT (\\Deleted)"));
+            assert!(wire.lines().any(|l|l.ends_with(" EXPUNGE")));
+
+            let(mut s,out)=session("* SEARCH 42\r\na2 OK search\r\n* CAPABILITY IMAP4rev1\r\na3 OK caps\r\na4 NO copy failed\r\n");
+            assert!(change(&mut s,&request(Action::Move{uid:42}),Some("Trash")).is_err());
+            let wire=String::from_utf8(out.lock().unwrap().clone()).unwrap();
+            assert!(wire.contains("UID COPY 42 \"Trash\""));
+            assert!(!wire.contains("STORE")&&!wire.contains("EXPUNGE"));
         }
         #[test]
         #[ignore="只读检查本机邮箱整理能力；不修改任何邮件"]
