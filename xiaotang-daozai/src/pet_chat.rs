@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
 use std::time::Duration;
@@ -389,9 +389,12 @@ pub struct ChatSession {
     #[serde(default)]
     pub updated_label: String,
     pub messages: Vec<ChatMsg>,
+    #[serde(default)]
+    pub dsh_session_id: String,
 }
 
 enum StreamEvent {
+    SessionId(String),
     Delta(String),
     Done,
     Error(String),
@@ -414,6 +417,7 @@ pub struct PetChatWindow {
     test_rx: Option<Receiver<Result<String, String>>>,
     pick_rx: Option<Receiver<Vec<PathBuf>>>,
     cancel_flag: Option<Arc<AtomicBool>>,
+    active_child_pid: Option<Arc<AtomicU32>>,
     peek_avatar: Option<TextureHandle>,
     peek_avatar_tried: bool,
     thumb_cache: HashMap<String, TextureHandle>,
@@ -440,6 +444,7 @@ impl Default for PetChatWindow {
                 title: "新对话".into(),
                 updated_label: "刚刚".into(),
                 messages: Vec::new(),
+                dsh_session_id: String::new(),
             }],
             active_idx: 0,
             input: String::new(),
@@ -448,6 +453,7 @@ impl Default for PetChatWindow {
             test_rx: None,
             pick_rx: None,
             cancel_flag: None,
+            active_child_pid: None,
             peek_avatar: None,
             peek_avatar_tried: false,
             thumb_cache: HashMap::new(),
@@ -576,6 +582,8 @@ impl PetChatWindow {
             .spawn(move || {
                 let res = if prof.backend == "workbuddy" {
                     test_workbuddy_blocking(&prof)
+                } else if prof.backend == "dsh" {
+                    test_dsh_blocking(&prof)
                 } else {
                     test_connection_blocking(&prof.base_url, &prof.model, &prof.api_key, prof.timeout.min(15) as u64)
                 };
@@ -594,6 +602,7 @@ impl PetChatWindow {
                 title: "新对话".into(),
                 updated_label: "刚刚".into(),
                 messages: Vec::new(),
+                dsh_session_id: String::new(),
             },
         );
         self.active_idx = 0;
@@ -605,6 +614,13 @@ impl PetChatWindow {
         if let Some(flag) = self.cancel_flag.take() {
             flag.store(true, Ordering::Relaxed);
         }
+        if let Some(pid_slot) = self.active_child_pid.take() {
+            let pid = pid_slot.swap(0, Ordering::AcqRel);
+            if pid != 0 {
+                // 异步立即终止 CLI 子进程树，避免阻塞 UI 且第一时间释放 DSH session 写锁
+                std::thread::spawn(move || kill_process_tree(pid));
+            }
+        }
         self.stream_rx = None;
     }
 
@@ -614,6 +630,11 @@ impl PetChatWindow {
         if let Some(rx) = &self.stream_rx {
             while let Ok(ev) = rx.try_recv() {
                 match ev {
+                    StreamEvent::SessionId(sid) => {
+                        if let Some(sess) = self.sessions.get_mut(self.active_idx) {
+                            sess.dsh_session_id = sid;
+                        }
+                    }
                     StreamEvent::Delta(chunk) => {
                         if let Some(sess) = self.sessions.get_mut(self.active_idx) {
                             if let Some(last) = sess.messages.last_mut().filter(|m| m.role == "assistant") {
@@ -639,6 +660,9 @@ impl PetChatWindow {
                     StreamEvent::Error(err) => {
                         ended = true;
                         if let Some(sess) = self.sessions.get_mut(self.active_idx) {
+                            if is_dsh_session_lock_or_invalid_error(&err) {
+                                sess.dsh_session_id.clear();
+                            }
                             if sess.messages.last().is_some_and(|m| m.role == "assistant" && m.content.is_empty()) {
                                 sess.messages.pop();
                             }
@@ -656,6 +680,7 @@ impl PetChatWindow {
         if ended {
             self.stream_rx = None;
             self.cancel_flag = None;
+            self.active_child_pid = None;
             self.save_sessions();
         }
         finished_reply
@@ -955,30 +980,20 @@ impl PetChatWindow {
                         }
 
                         ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
-                            let y = ui.cursor().bottom() - 34.0;
+                            let y = ui.cursor().bottom() - 36.0;
                             ui.painter().hline(
                                 ui.max_rect().x_range(),
                                 y,
                                 egui::Stroke::new(1.0_f32, hairline_c),
                             );
-                            ui.horizontal(|ui| {
-                                ui.add_space(2.0);
-                                let dot = if busy {
-                                    Color32::from_rgb(245, 158, 11)
-                                } else {
-                                    Color32::from_rgb(34, 197, 94)
-                                };
-                                ui.colored_label(dot, "●");
-                                let status_txt = format!("{} · {}", active_prof.backend_label(), model_lbl);
-                                ui.add(
-                                    egui::Label::new(
-                                        egui::RichText::new(status_txt)
-                                            .size(11.5)
-                                            .color(text_secondary),
-                                    )
-                                    .truncate(),
-                                );
-                            });
+                            self.draw_sidebar_provider_picker(
+                                ui,
+                                busy,
+                                dark,
+                                text_primary,
+                                text_secondary,
+                                hover_bg,
+                            );
                         });
                     });
             }
@@ -1073,6 +1088,7 @@ impl PetChatWindow {
                                     self.stop_stream();
                                     if let Some(sess) = self.sessions.get_mut(self.active_idx) {
                                         sess.messages.clear();
+                                        sess.dsh_session_id.clear();
                                         sess.title = "新会话".into();
                                     }
                                     self.save_sessions();
@@ -1455,7 +1471,7 @@ impl PetChatWindow {
                                                                 ui.set_max_width(text_w);
                                                                 if msg.content.trim().is_empty() {
                                                                     let placeholder = if busy && is_last {
-                                                                        "正在思考…"
+                                                                        "人家正在思考中…"
                                                                     } else {
                                                                         "（无回复内容）"
                                                                     };
@@ -1902,6 +1918,190 @@ impl PetChatWindow {
         );
         self.thumb_cache.insert(path.to_string(), tex.clone());
         Some(tex)
+    }
+
+    /// 左侧栏底部：点击直接切换已保存的 API / Agent 配置。
+    fn draw_sidebar_provider_picker(
+        &mut self,
+        ui: &mut egui::Ui,
+        busy: bool,
+        dark: bool,
+        text_primary: Color32,
+        text_secondary: Color32,
+        hover_bg: Color32,
+    ) {
+        let popup_id = ui.make_persistent_id("pet-chat-sidebar-provider-popup");
+        let is_open = ui.memory(|m| m.is_popup_open(popup_id));
+        let active_id = self.dsh.active_provider_id.clone();
+        let active_prof = self.dsh.active().cloned().unwrap_or_default();
+        let model_lbl = active_prof.effective_model().to_string();
+        let status_txt = if !active_prof.name.trim().is_empty()
+            && active_prof.name.trim() != active_prof.backend_label()
+        {
+            format!("{} · {}", active_prof.name.trim(), model_lbl)
+        } else {
+            format!("{} · {}", active_prof.backend_label(), model_lbl)
+        };
+
+        let dot = if busy {
+            Color32::from_rgb(245, 158, 11)
+        } else {
+            Color32::from_rgb(34, 197, 94)
+        };
+        let avail_w = ui.available_width().max(120.0);
+        let (rect, resp) = ui.allocate_exact_size(Vec2::new(avail_w, 28.0), egui::Sense::click());
+        let resp = resp
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text("点击切换已保存的 API / Agent 配置");
+        if resp.hovered() || is_open {
+            ui.painter().rect_filled(rect, 7.0, hover_bg);
+        }
+        let painter = ui.painter();
+        painter.circle_filled(Pos2::new(rect.left() + 9.0, rect.center().y), 3.2, dot);
+        let text_left = rect.left() + 19.0;
+        let chevron_x = rect.right() - 10.0;
+        let max_text_w = (chevron_x - text_left - 8.0).max(20.0);
+        let mut job = egui::text::LayoutJob::single_section(
+            status_txt,
+            egui::TextFormat {
+                font_id: egui::FontId::proportional(11.5),
+                color: if resp.hovered() || is_open {
+                    text_primary
+                } else {
+                    text_secondary
+                },
+                ..Default::default()
+            },
+        );
+        job.wrap = egui::text::TextWrapping {
+            max_width: max_text_w,
+            max_rows: 1,
+            break_anywhere: true,
+            overflow_character: Some('…'),
+        };
+        let galley = painter.layout_job(job);
+        painter.galley(
+            Pos2::new(text_left, rect.center().y - galley.size().y * 0.5),
+            galley,
+            text_secondary,
+        );
+        // 右侧小上下箭头指示可切换
+        let arrow_col = if resp.hovered() || is_open {
+            text_primary
+        } else {
+            text_secondary
+        };
+        let cy = rect.center().y;
+        painter.line_segment(
+            [Pos2::new(chevron_x - 3.0, cy + 1.2), Pos2::new(chevron_x, cy - 1.8)],
+            egui::Stroke::new(1.2_f32, arrow_col),
+        );
+        painter.line_segment(
+            [Pos2::new(chevron_x, cy - 1.8), Pos2::new(chevron_x + 3.0, cy + 1.2)],
+            egui::Stroke::new(1.2_f32, arrow_col),
+        );
+
+        if resp.clicked() {
+            ui.memory_mut(|m| m.toggle_popup(popup_id));
+        }
+
+        let providers: Vec<(String, String, String)> = self
+            .dsh
+            .providers
+            .iter()
+            .map(|p| {
+                let title = if p.name.trim().is_empty() {
+                    p.id.clone()
+                } else {
+                    p.name.trim().to_string()
+                };
+                let subtitle = format!("{} · {}", p.backend_label(), p.effective_model());
+                (p.id.clone(), title, subtitle)
+            })
+            .collect();
+
+        let mut chosen: Option<String> = None;
+        egui::popup_above_or_below_widget(
+            ui,
+            popup_id,
+            &resp,
+            egui::AboveOrBelow::Above,
+            egui::PopupCloseBehavior::CloseOnClickOutside,
+            |ui| {
+                ui.set_min_width(210.0);
+                ui.label(egui::RichText::new("切换已保存的 API").size(11.0).weak());
+                ui.add_space(4.0);
+                egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+                    for (pid, title, subtitle) in &providers {
+                        let sel = active_id == *pid;
+                        let item_bg = if sel {
+                            if dark {
+                                Color32::from_rgb(36, 46, 68)
+                            } else {
+                                Color32::from_rgb(238, 244, 255)
+                            }
+                        } else {
+                            Color32::TRANSPARENT
+                        };
+                        let item_resp = egui::Frame::new()
+                            .fill(item_bg)
+                            .corner_radius(7.0)
+                            .inner_margin(egui::Margin::symmetric(8, 5))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.vertical(|ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            egui::RichText::new(title)
+                                                .size(12.0)
+                                                .strong()
+                                                .color(text_primary),
+                                        );
+                                        if sel {
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    ui.label(
+                                                        egui::RichText::new("✓")
+                                                            .size(12.0)
+                                                            .strong()
+                                                            .color(Color32::from_rgb(59, 130, 246)),
+                                                    );
+                                                },
+                                            );
+                                        }
+                                    });
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(subtitle)
+                                                .size(10.5)
+                                                .color(text_secondary),
+                                        )
+                                        .truncate(),
+                                    );
+                                });
+                            })
+                            .response
+                            .interact(egui::Sense::click())
+                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                        if item_resp.clicked() {
+                            chosen = Some(pid.clone());
+                            ui.memory_mut(|m| m.close_popup());
+                        }
+                        ui.add_space(2.0);
+                    }
+                });
+            },
+        );
+
+        if let Some(pid) = chosen {
+            if self.dsh.active_provider_id != pid {
+                self.dsh.active_provider_id = pid;
+                self.test_status.clear();
+                self.test_ok = None;
+                let _ = self.dsh.save();
+            }
+        }
     }
 
     /// 输入框左下角内联权限切换菜单（参考 Codex / DeepSeek Harness / WorkBuddy）。
@@ -2471,20 +2671,49 @@ impl PetChatWindow {
             .get(self.active_idx)
             .map(|s| s.messages.clone())
             .unwrap_or_default();
+        let dsh_session_id = self
+            .sessions
+            .get(self.active_idx)
+            .map(|s| s.dsh_session_id.trim().to_string())
+            .filter(|s| !s.is_empty());
 
         let (tx, rx) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
+        let child_pid_slot = Arc::new(AtomicU32::new(0));
         self.stream_rx = Some(rx);
         self.cancel_flag = Some(cancel.clone());
+        self.active_child_pid = Some(child_pid_slot.clone());
 
         std::thread::Builder::new()
             .name("daozai-pet-chat-stream".into())
             .spawn(move || {
                 if prof.backend == "workbuddy" {
-                    stream_workbuddy(&prof, &system_prompt, &user_text, &attached, &cancel, &tx, &ctx);
+                    stream_workbuddy(
+                        &prof,
+                        &system_prompt,
+                        &user_text,
+                        &attached,
+                        &cancel,
+                        &child_pid_slot,
+                        &tx,
+                        &ctx,
+                    );
+                } else if prof.backend == "dsh" {
+                    stream_dsh(
+                        &prof,
+                        &system_prompt,
+                        &user_text,
+                        &attached,
+                        dsh_session_id.as_deref(),
+                        &cancel,
+                        &child_pid_slot,
+                        &tx,
+                        &ctx,
+                    );
                 } else {
                     stream_openai_compatible(&prof, &system_prompt, &history, &attached, &cancel, &tx, &ctx);
                 }
+                child_pid_slot.store(0, Ordering::Release);
                 ctx.request_repaint();
             })
             .ok();
@@ -2655,12 +2884,14 @@ fn test_workbuddy_blocking(prof: &DshProviderProfile) -> Result<String, String> 
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn stream_workbuddy(
     prof: &DshProviderProfile,
     system_prompt: &str,
     user_text: &str,
     attached: &[PathBuf],
     cancel: &AtomicBool,
+    child_pid_slot: &AtomicU32,
     tx: &mpsc::Sender<StreamEvent>,
     ctx: &egui::Context,
 ) {
@@ -2748,6 +2979,14 @@ fn stream_workbuddy(
         }
     };
     let child_pid = child.id();
+    child_pid_slot.store(child_pid, Ordering::Release);
+    if cancel.load(Ordering::Relaxed) {
+        kill_process_tree(child_pid);
+        let _ = child.kill();
+        let _ = child.wait();
+        child_pid_slot.store(0, Ordering::Release);
+        return;
+    }
     // 独立线程排空 stderr，防止子进程输出超过 4KB 管道缓冲导致死锁
     let stderr_handle = child.stderr.take().map(|stderr| {
         std::thread::spawn(move || {
@@ -2843,6 +3082,426 @@ fn stream_workbuddy(
             err_msg = format!("WorkBuddy CLI 退出异常：{}", trimmed.chars().take(240).collect::<String>());
         }
     }
+    if !err_msg.is_empty() {
+        let _ = tx.send(StreamEvent::Error(err_msg));
+    } else {
+        let _ = tx.send(StreamEvent::Done);
+    }
+}
+
+// ---- DeepSeek Harness (dsh) CLI 探测与流式执行 ----
+
+#[derive(Debug, PartialEq, Eq)]
+enum DshLineEvent {
+    SessionId(String),
+    Text(String),
+    Final(String),
+    Error(String),
+    Ignore,
+}
+
+fn parse_dsh_json_line(line: &str) -> DshLineEvent {
+    let trimmed = line.trim();
+    if !trimmed.starts_with('{') {
+        return DshLineEvent::Ignore;
+    }
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+        return DshLineEvent::Ignore;
+    };
+    match val.get("type").and_then(|v| v.as_str()).unwrap_or("") {
+        "session" => {
+            if let Some(sid) = val.get("sessionId").and_then(|v| v.as_str()) {
+                let s = sid.trim();
+                if !s.is_empty() {
+                    return DshLineEvent::SessionId(s.to_string());
+                }
+            }
+            DshLineEvent::Ignore
+        }
+        "text" => {
+            if let Some(txt) = val.get("text").and_then(|v| v.as_str()) {
+                if !txt.is_empty() {
+                    return DshLineEvent::Text(txt.to_string());
+                }
+            }
+            DshLineEvent::Ignore
+        }
+        "final" => {
+            if let Some(txt) = val.get("text").and_then(|v| v.as_str()) {
+                if !txt.is_empty() {
+                    return DshLineEvent::Final(txt.to_string());
+                }
+            }
+            DshLineEvent::Ignore
+        }
+        "status" => {
+            if val.get("phase").and_then(|v| v.as_str()) == Some("turn_end")
+                && val.pointer("/reason/kind").and_then(|v| v.as_str()) == Some("error")
+            {
+                let msg = val
+                    .pointer("/reason/error/message")
+                    .and_then(|v| v.as_str())
+                    .or_else(|| val.pointer("/reason/message").and_then(|v| v.as_str()))
+                    .unwrap_or("DeepSeek Harness 执行失败");
+                return DshLineEvent::Error(msg.to_string());
+            }
+            DshLineEvent::Ignore
+        }
+        "error" => {
+            let msg = val
+                .get("message")
+                .and_then(|v| v.as_str())
+                .or_else(|| val.pointer("/error/message").and_then(|v| v.as_str()))
+                .unwrap_or("DeepSeek Harness 执行失败");
+            DshLineEvent::Error(msg.to_string())
+        }
+        _ => DshLineEvent::Ignore,
+    }
+}
+
+fn kill_process_tree(pid: u32) {
+    if pid == 0 {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let _ = Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .creation_flags(0x0800_0000)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+fn is_dsh_session_lock_or_invalid_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("already owned by an active write handle")
+        || lower.contains("active write handle")
+        || lower.contains("unknown session")
+        || lower.contains("session not found")
+}
+
+/// 若指向 DeepSeek Harness 安装目录下的 `dsh.cmd`，则直接解析为 `DeepSeek Harness.exe --expose-internals <cli.js>`
+/// 以免去 `cmd.exe` 中转和空格路径转义问题。
+fn unwrap_dsh_electron_cmd(dsh_cmd: &Path) -> Option<(PathBuf, Vec<String>)> {
+    let fname = dsh_cmd.file_name()?.to_string_lossy().to_ascii_lowercase();
+    if fname != "dsh.cmd" {
+        return None;
+    }
+    let bin_dir = dsh_cmd.parent()?; // ...\resources\runtime\cli\bin
+    let cli_dir = bin_dir.parent()?; // ...\resources\runtime\cli
+    let runtime_dir = cli_dir.parent()?; // ...\resources\runtime
+    let resources_dir = runtime_dir.parent()?; // ...\resources
+    let app_dir = resources_dir.parent()?; // ...\DeepSeek Harness
+    let electron_exe = app_dir.join("DeepSeek Harness.exe");
+    let cli_js = resources_dir
+        .join("app.asar")
+        .join("dsh")
+        .join("node_modules")
+        .join("@deepseek-ai")
+        .join("dsh-desktop-host")
+        .join("lib")
+        .join("cli.js");
+    if electron_exe.is_file() {
+        return Some((
+            electron_exe,
+            vec!["--expose-internals".into(), cli_js.to_string_lossy().to_string()],
+        ));
+    }
+    None
+}
+
+fn resolve_dsh_cmd(custom: &str) -> Result<(PathBuf, Vec<String>, bool), String> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    let trimmed = custom.trim().trim_matches('"');
+    if !trimmed.is_empty() {
+        candidates.push(PathBuf::from(trimmed));
+    }
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        candidates.push(
+            PathBuf::from(local)
+                .join("Programs")
+                .join("DeepSeek Harness")
+                .join("resources")
+                .join("runtime")
+                .join("cli")
+                .join("bin")
+                .join("dsh.cmd"),
+        );
+    }
+    if let Some(pf) = std::env::var_os("ProgramFiles") {
+        candidates.push(
+            PathBuf::from(pf)
+                .join("DeepSeek Harness")
+                .join("resources")
+                .join("runtime")
+                .join("cli")
+                .join("bin")
+                .join("dsh.cmd"),
+        );
+    }
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            for name in ["dsh.cmd", "dsh.exe", "dsh"] {
+                candidates.push(dir.join(name));
+            }
+        }
+    }
+    for cand in candidates {
+        if cand.is_file() {
+            if let Some((exe, base_args)) = unwrap_dsh_electron_cmd(&cand) {
+                return Ok((exe, base_args, true));
+            }
+            return Ok((cand, Vec::new(), false));
+        }
+    }
+    Err("未找到本机 DeepSeek Harness CLI（dsh.cmd），请确认已安装 DeepSeek Harness 或在配置中填写 dsh_bin 路径".into())
+}
+
+fn test_dsh_blocking(prof: &DshProviderProfile) -> Result<String, String> {
+    let (exe, mut args, electron_node) = resolve_dsh_cmd(&prof.dsh_bin)?;
+    args.push("--version".into());
+    let mut cmd = Command::new(&exe);
+    cmd.args(&args).stdout(Stdio::piped()).stderr(Stdio::piped());
+    if electron_node {
+        cmd.env("ELECTRON_RUN_AS_NODE", "1");
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let out = cmd
+        .output()
+        .map_err(|e| format!("无法启动 DeepSeek Harness CLI：{e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(format!("DeepSeek Harness CLI 返回异常：{stderr}"));
+    }
+    let ver = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if prof.api_key.trim().is_empty() {
+        Ok(format!("已检测到本机 DeepSeek Harness（{ver}），将使用 Harness 本机凭据"))
+    } else {
+        Ok(format!("已连接本机 DeepSeek Harness（{ver}）"))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_dsh_once(
+    exe: &Path,
+    base_args: &[String],
+    electron_node: bool,
+    prof: &DshProviderProfile,
+    system_prompt: &str,
+    user_text: &str,
+    attached: &[PathBuf],
+    session_id: Option<&str>,
+    cancel: &AtomicBool,
+    child_pid_slot: &AtomicU32,
+    tx: &mpsc::Sender<StreamEvent>,
+    ctx: &egui::Context,
+) -> (bool, String) {
+    let mut args = base_args.to_vec();
+    args.extend(["--profile".into(), "headless".into(), "--json".into()]);
+    let resumed = session_id.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(sid) = resumed {
+        args.push("--session-id".into());
+        args.push(sid.to_string());
+    }
+    args.push("-".into());
+
+    let mut prompt_text = String::new();
+    // 仅在新建会话时带入角色/系统提示词，避免续聊时重复拼接
+    if resumed.is_none() && !system_prompt.trim().is_empty() {
+        prompt_text.push_str("【角色与对话要求】\n");
+        prompt_text.push_str(system_prompt.trim());
+        prompt_text.push_str("\n\n");
+    }
+    if !attached.is_empty() {
+        prompt_text.push_str("【已上传附件文件，请直接读取并分析以下路径】\n");
+        for f in attached {
+            prompt_text.push_str(&format!("- {}\n", f.display()));
+        }
+        prompt_text.push('\n');
+    }
+    if user_text.trim().is_empty() {
+        prompt_text.push_str("请查看并分析上面附加的文件。");
+    } else {
+        prompt_text.push_str(user_text);
+    }
+
+    let mut cmd = Command::new(exe);
+    cmd.args(&args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(ws_dir) = resolve_dsh_workspace(&prof.dsh_workspace) {
+        cmd.current_dir(ws_dir);
+    }
+    cmd.env(
+        "DSH_PERMISSION_MODE",
+        normalize_dsh_permission_mode(&prof.dsh_permission_mode),
+    );
+    if electron_node {
+        cmd.env("ELECTRON_RUN_AS_NODE", "1");
+    }
+    if !prof.api_key.trim().is_empty() {
+        cmd.env("DEEPSEEK_API_KEY", prof.api_key.trim());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            return (false, format!("启动 DeepSeek Harness CLI 失败：{e}"));
+        }
+    };
+    let child_pid = child.id();
+    child_pid_slot.store(child_pid, Ordering::Release);
+    if cancel.load(Ordering::Relaxed) {
+        kill_process_tree(child_pid);
+        let _ = child.kill();
+        let _ = child.wait();
+        child_pid_slot.store(0, Ordering::Release);
+        return (false, String::new());
+    }
+    let stderr_handle = child.stderr.take().map(|stderr| {
+        std::thread::spawn(move || {
+            let mut buf = String::new();
+            let mut r = BufReader::new(stderr);
+            let mut line = String::new();
+            while r.read_line(&mut line).unwrap_or(0) > 0 {
+                if buf.len() < 4096 {
+                    buf.push_str(&line);
+                }
+                line.clear();
+            }
+            buf
+        })
+    });
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(prompt_text.as_bytes());
+        let _ = stdin.write_all(b"\n");
+    }
+
+    let mut emitted = false;
+    let mut err_msg = String::new();
+    if let Some(stdout) = child.stdout.take() {
+        let reader = BufReader::new(stdout);
+        for line_res in reader.lines() {
+            if cancel.load(Ordering::Relaxed) {
+                kill_process_tree(child_pid);
+                let _ = child.kill();
+                break;
+            }
+            let Ok(line) = line_res else { break };
+            match parse_dsh_json_line(&line) {
+                DshLineEvent::SessionId(sid) => {
+                    let _ = tx.send(StreamEvent::SessionId(sid));
+                }
+                DshLineEvent::Text(txt) => {
+                    emitted = true;
+                    let _ = tx.send(StreamEvent::Delta(txt));
+                    ctx.request_repaint();
+                }
+                DshLineEvent::Final(txt) => {
+                    if !emitted {
+                        emitted = true;
+                        let _ = tx.send(StreamEvent::Delta(txt));
+                        ctx.request_repaint();
+                    }
+                }
+                DshLineEvent::Error(msg) => {
+                    err_msg = msg;
+                }
+                DshLineEvent::Ignore => {}
+            }
+        }
+    }
+    let status = child.wait().ok();
+    child_pid_slot.store(0, Ordering::Release);
+    let stderr_text = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    if err_msg.is_empty()
+        && !emitted
+        && !cancel.load(Ordering::Relaxed)
+        && status.is_some_and(|s| !s.success())
+    {
+        let trimmed = stderr_text.trim();
+        if !trimmed.is_empty() {
+            err_msg = format!(
+                "DeepSeek Harness 执行失败：{}",
+                trimmed.chars().take(240).collect::<String>()
+            );
+        }
+    }
+    (emitted, err_msg)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stream_dsh(
+    prof: &DshProviderProfile,
+    system_prompt: &str,
+    user_text: &str,
+    attached: &[PathBuf],
+    session_id: Option<&str>,
+    cancel: &AtomicBool,
+    child_pid_slot: &AtomicU32,
+    tx: &mpsc::Sender<StreamEvent>,
+    ctx: &egui::Context,
+) {
+    let (exe, base_args, electron_node) = match resolve_dsh_cmd(&prof.dsh_bin) {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = tx.send(StreamEvent::Error(e));
+            return;
+        }
+    };
+    let (mut emitted, mut err_msg) = run_dsh_once(
+        &exe,
+        &base_args,
+        electron_node,
+        prof,
+        system_prompt,
+        user_text,
+        attached,
+        session_id,
+        cancel,
+        child_pid_slot,
+        tx,
+        ctx,
+    );
+    // 若复用的 session 正被其他写句柄占用或失效，自动新建一个 DSH session 无缝重试一次
+    if session_id.is_some_and(|s| !s.trim().is_empty())
+        && !emitted
+        && !cancel.load(Ordering::Relaxed)
+        && is_dsh_session_lock_or_invalid_error(&err_msg)
+    {
+        let (retry_emitted, retry_err) = run_dsh_once(
+            &exe,
+            &base_args,
+            electron_node,
+            prof,
+            system_prompt,
+            user_text,
+            attached,
+            None,
+            cancel,
+            child_pid_slot,
+            tx,
+            ctx,
+        );
+        emitted = retry_emitted;
+        err_msg = retry_err;
+    }
+    let _ = emitted;
     if !err_msg.is_empty() {
         let _ = tx.send(StreamEvent::Error(err_msg));
     } else {
@@ -3575,5 +4234,120 @@ fn draw_voice_wave_bars(
         let x = start_x + i as f32 * step;
         let rect = Rect::from_center_size(Pos2::new(x, center.y), Vec2::new(bar_w, h));
         painter.rect_filled(rect, bar_w * 0.5, color);
+    }
+}
+
+fn normalize_dsh_permission_mode(raw: &str) -> &'static str {
+    match raw.trim() {
+        "read-only" => "read-only",
+        "danger-full-access" => "danger-full-access",
+        _ => "workspace-write",
+    }
+}
+
+fn path_contains_temp_dir(dir: &Path, temp_dir: &Path) -> bool {
+    let norm = |p: &Path| {
+        let s = p
+            .to_string_lossy()
+            .replace('/', "\\")
+            .trim_end_matches('\\')
+            .to_ascii_lowercase();
+        s
+    };
+    let d = norm(dir);
+    let t = norm(temp_dir);
+    if d.is_empty() || t.is_empty() {
+        return false;
+    }
+    t == d || t.starts_with(&format!("{d}\\"))
+}
+
+fn resolve_dsh_workspace(configured: &str) -> Option<PathBuf> {
+    let temp_dir = std::env::temp_dir();
+    let is_safe_dir = |p: &Path| p.is_dir() && !path_contains_temp_dir(p, &temp_dir);
+
+    let ws = configured.trim();
+    if !ws.is_empty() {
+        let p = PathBuf::from(ws);
+        if is_safe_dir(&p) {
+            return Some(p);
+        }
+    }
+    if let Some(home) = std::env::var_os("USERPROFILE") {
+        let home_p = PathBuf::from(home);
+        for sub in ["Desktop", "Documents"] {
+            let cand = home_p.join(sub);
+            if is_safe_dir(&cand) {
+                return Some(cand);
+            }
+        }
+    }
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        let ws_dir = PathBuf::from(appdata).join("dsh-pet-standalone").join("workspace");
+        let _ = std::fs::create_dir_all(&ws_dir);
+        if is_safe_dir(&ws_dir) {
+            return Some(ws_dir);
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        if is_safe_dir(&cwd) {
+            return Some(cwd);
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod dsh_tests {
+    use super::*;
+
+    #[test]
+    fn parse_dsh_json_events() {
+        assert_eq!(
+            parse_dsh_json_line(r#"{"type":"session","sessionId":"session-abc","cwd":"D:\\code"}"#),
+            DshLineEvent::SessionId("session-abc".into())
+        );
+        assert_eq!(
+            parse_dsh_json_line(r#"{"type":"text","text":"你好"}"#),
+            DshLineEvent::Text("你好".into())
+        );
+        assert_eq!(
+            parse_dsh_json_line(r#"{"type":"final","text":"完成"}"#),
+            DshLineEvent::Final("完成".into())
+        );
+        assert_eq!(
+            parse_dsh_json_line(
+                r#"{"type":"status","phase":"turn_end","turn":1,"reason":{"kind":"error","error":{"message":"missing key","code":"MISSING_CREDENTIAL"}}}"#
+            ),
+            DshLineEvent::Error("missing key".into())
+        );
+        assert_eq!(
+            parse_dsh_json_line(r#"{"type":"thinking","text":""}"#),
+            DshLineEvent::Ignore
+        );
+        assert_eq!(
+            parse_dsh_json_line(
+                r#"{"type":"tool_call","callId":"c1","tool":"pwsh","input":{"description":"Get CPU info","command":"Get-CimInstance"}}"#
+            ),
+            DshLineEvent::Ignore
+        );
+        assert!(is_dsh_session_lock_or_invalid_error(
+            r#"session "session-6c1732ed-1b6f-4eb6-9349-3fd98ec6148b" is already owned by an active write handle"#
+        ));
+    }
+
+    #[test]
+    fn dsh_permission_and_workspace_avoid_temp_parent() {
+        assert_eq!(normalize_dsh_permission_mode("danger-full-access"), "danger-full-access");
+        assert_eq!(normalize_dsh_permission_mode("read-only"), "read-only");
+        assert_eq!(normalize_dsh_permission_mode(""), "workspace-write");
+
+        let temp = Path::new(r"C:\Users\13275\AppData\Local\Temp");
+        assert!(path_contains_temp_dir(Path::new(r"C:\Users\13275"), temp));
+        assert!(!path_contains_temp_dir(Path::new(r"C:\Users\13275\Desktop"), temp));
+
+        if let Some(ws) = resolve_dsh_workspace("") {
+            assert!(!path_contains_temp_dir(&ws, &std::env::temp_dir()));
+        }
     }
 }

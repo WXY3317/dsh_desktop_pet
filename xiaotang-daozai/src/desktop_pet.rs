@@ -15,6 +15,12 @@ const CANVAS_W: f32 = 640.0;
 const CANVAS_H: f32 = 360.0;
 const DEFAULT_SCALE: f32 = 0.72; // 640 * 0.72 = 460.8px, 360 * 0.72 = 259.2px
 const DEFAULT_BODY_BOX: [f32; 4] = [212.0, 60.0, 428.0, 330.0];
+// 左右屏边碰撞内收（逻辑 640×360 画布像素），让衣摆/发梢真正贴到屏边再反弹
+const WALL_EDGE_INSET: f32 = 16.0;
+// 自动贴边吸附阈值（逻辑 640×360 画布像素）与左右探头角度/内收比例
+const EDGE_SNAP_MARGIN: f32 = 56.0;
+const EDGE_PEEK_ANGLE_DEG: f32 = 45.0;
+const EDGE_PEEK_TUCK_RATIO: f32 = 0.24;
 
 // ---- 1:1 对齐 pet/physics.py 物理常量 ----
 const GRAVITY: f32 = 1400.0;
@@ -75,6 +81,25 @@ enum PetMode {
     Thrown,
     RandomAct,
     Wandering,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DockedEdge {
+    Left,
+    Right,
+    Top,
+    Bottom,
+}
+
+impl DockedEdge {
+    fn target_angle_deg(self) -> f32 {
+        match self {
+            DockedEdge::Left => EDGE_PEEK_ANGLE_DEG,
+            DockedEdge::Right => -EDGE_PEEK_ANGLE_DEG,
+            DockedEdge::Top => 180.0,
+            DockedEdge::Bottom => 0.0,
+        }
+    }
 }
 
 struct ActiveClip {
@@ -203,6 +228,11 @@ pub struct DesktopPet {
     // 碰撞 / 弹弓挤压形变
     squish_x: f32,
     squish_y: f32,
+    // 自动贴边状态（贴上边旋转 180°，贴左右边 ±45° 探头，贴下边站立）
+    docked_edge: Option<DockedEdge>,
+    dock_angle_deg: f32,
+    dock_target_pos: Option<Pos2>,
+    dock_save_pending: bool,
     // 气泡与状态联动
     bubble_text: String,
     bubble_until: Option<Instant>,
@@ -256,6 +286,10 @@ impl DesktopPet {
             next_behavior_at: now + Duration::from_secs(12),
             squish_x: 1.0,
             squish_y: 1.0,
+            docked_edge: None,
+            dock_angle_deg: 0.0,
+            dock_target_pos: None,
+            dock_save_pending: false,
             bubble_text: String::new(),
             bubble_until: None,
             last_frame: now,
@@ -649,6 +683,8 @@ impl DesktopPet {
     fn enter_slingshot(&mut self, cursor: Pos2) {
         self.mode = PetMode::SlingshotAim;
         self.vel = Vec2::ZERO;
+        self.docked_edge = None;
+        self.dock_target_pos = None;
         self.sling_anchor_pos = self.pos;
         self.sling_anchor_cursor = cursor;
         self.sling_cursor = cursor;
@@ -732,15 +768,44 @@ impl DesktopPet {
             self.squish_y += (1.0 - self.squish_y) * (12.0 * dt).min(1.0);
         }
 
+        // 自动贴边姿态角平滑过渡（贴上边旋转 180°，贴左右边 ±45° 探头，脱边回 0°）
+        let target_angle = self.docked_edge.map_or(0.0, DockedEdge::target_angle_deg);
+        let angle_diff = target_angle - self.dock_angle_deg;
+        if angle_diff.abs() < 0.25 {
+            self.dock_angle_deg = target_angle;
+        } else {
+            self.dock_angle_deg += angle_diff * (14.0 * dt).min(1.0);
+        }
+
+        // 自动贴边磁吸平滑滑入目标位
+        if let Some(target) = self.dock_target_pos {
+            if matches!(
+                self.mode,
+                PetMode::Idle | PetMode::ClickReact | PetMode::RandomAct
+            ) {
+                let delta = target - self.pos;
+                if delta.length_sq() <= 0.36 {
+                    self.pos = target;
+                    self.dock_target_pos = None;
+                    self.dock_save_pending = true;
+                } else {
+                    self.pos += delta * (16.0 * dt).min(1.0);
+                }
+            } else {
+                self.dock_target_pos = None;
+            }
+        }
+
         let area = work_area_rect(ppp);
         let body_l = body_box[0] * eff_scale;
         let body_t = body_box[1] * eff_scale;
         let body_r = body_box[2] * eff_scale;
         let body_b = body_box[3] * eff_scale;
+        let wall_inset = WALL_EDGE_INSET * eff_scale;
 
-        // 按 body_box 约束，让脚底精准贴任务栏、身体左右精准碰屏边
-        let min_x = area.min.x - body_l;
-        let max_x = (area.max.x - body_r).max(min_x);
+        // 按 body_box 约束，让脚底精准贴任务栏、身体左右精准贴屏边反弹
+        let min_x = area.min.x - (body_l + wall_inset);
+        let max_x = (area.max.x - (body_r - wall_inset)).max(min_x);
         let min_y = area.min.y - body_t;
         let max_y = (area.max.y - body_b).max(min_y);
 
@@ -804,6 +869,7 @@ impl DesktopPet {
                         if self.vel.x.abs() < REST_VX {
                             self.vel = Vec2::ZERO;
                             self.mode = PetMode::Idle;
+                            self.docked_edge = Some(DockedEdge::Bottom);
                             let id = self.active_char_id.clone();
                             self.pick_clip(&id, "idle", true);
                         }
@@ -836,7 +902,11 @@ impl DesktopPet {
                 if Instant::now() >= self.next_behavior_at {
                     let id = self.active_char_id.clone();
                     self.rng_counter = self.rng_counter.wrapping_add(1);
-                    if self.rng_counter % 3 == 0 {
+                    let edge_locked = matches!(
+                        self.docked_edge,
+                        Some(DockedEdge::Top | DockedEdge::Left | DockedEdge::Right)
+                    );
+                    if !edge_locked && self.rng_counter % 3 == 0 {
                         self.mode = PetMode::Wandering;
                         self.wander_dir = if self.rng_counter % 2 == 0 { 1.0 } else { -1.0 };
                         self.wander_until = Some(Instant::now() + Duration::from_secs(4));
@@ -893,7 +963,13 @@ impl DesktopPet {
             let saved_pos = Pos2::new(settings.desktop_pet_x, settings.desktop_pet_y);
             // 首次落位时保证桌宠身体在当前逻辑工作区内（自动修正高 DPI 旧配置遗留的越界坐标）
             let area = work_area_rect(ppp);
-            self.pos = clamp_initial_pos(saved_pos, area, body_box, eff_scale);
+            if let Some(edge) = detect_restored_edge(saved_pos, area, body_box, eff_scale) {
+                self.docked_edge = Some(edge);
+                self.dock_angle_deg = edge.target_angle_deg();
+                self.pos = snap_target_pos(edge, saved_pos, area, body_box, eff_scale);
+            } else {
+                self.pos = clamp_initial_pos(saved_pos, area, body_box, eff_scale);
+            }
             if (self.pos - saved_pos).length_sq() > 0.25 {
                 settings.desktop_pet_x = self.pos.x;
                 settings.desktop_pet_y = self.pos.y;
@@ -928,7 +1004,25 @@ impl DesktopPet {
                         self.mode = PetMode::Idle;
                         let id = self.active_char_id.clone();
                         self.pick_clip(&id, "idle", true);
-                        settings.save();
+                        let area = work_area_rect(ppp);
+                        if let Some(edge) = detect_edge_snap(
+                            self.pos,
+                            area,
+                            body_box,
+                            eff_scale,
+                            EDGE_SNAP_MARGIN * eff_scale,
+                        ) {
+                            self.docked_edge = Some(edge);
+                            self.dock_target_pos =
+                                Some(snap_target_pos(edge, self.pos, area, body_box, eff_scale));
+                            if edge == DockedEdge::Top {
+                                self.say("倒挂在屏幕顶边啦～", 2);
+                            }
+                        } else {
+                            self.docked_edge = None;
+                            self.dock_target_pos = None;
+                            settings.save();
+                        }
                     }
                 } else {
                     self.pos = cur - self.dragging_offset;
@@ -957,6 +1051,12 @@ impl DesktopPet {
         let prev_pos = self.pos;
         self.step_physics(dt, eff_scale, body_box, island_rect, ppp);
         let moved_by_physics = (self.pos - prev_pos).length_sq() > 0.05;
+        if self.dock_save_pending {
+            self.dock_save_pending = false;
+            settings.desktop_pet_x = self.pos.x;
+            settings.desktop_pet_y = self.pos.y;
+            settings.save();
+        }
 
         // 推进帧序列动画（抛掷飞行期按速度加速播放）
         let speed_mult = if self.mode == PetMode::Thrown {
@@ -1038,7 +1138,7 @@ impl DesktopPet {
                 .show(vp_ctx, |ui| {
                     let full = ui.max_rect();
 
-                    // 1. 全身帧序列动画绘制（严格保持原始 16:9 纵横比 + 围绕脚底中心做弹性形变）
+                    // 1. 全身帧序列动画绘制（严格保持原始 16:9 纵横比 + 围绕脚底中心做弹性形变 + 贴边旋转）
                     let draw_w = win_w * self.squish_x;
                     let draw_h = win_h * self.squish_y;
                     let feet_anchor_y = full.top() + body_box[3] * eff_scale;
@@ -1048,22 +1148,34 @@ impl DesktopPet {
                         Pos2::new(sprite_center_x - draw_w * 0.5, sprite_top),
                         Vec2::new(draw_w, draw_h),
                     );
+                    let dock_angle_rad = self.dock_angle_deg.to_radians();
+                    let upside_down = self.dock_angle_deg.abs() > 90.0;
+                    let rot_pivot = full.center();
 
-                    // 交互热区按 body_box 略微外扩，避免透明空白区域误吞点击
+                    // 交互热区按 body_box 略微外扩，避免透明空白区域误吞点击（倒挂时镜像到底部对应区）
+                    let (hit_l, hit_t, hit_r, hit_b) = if upside_down {
+                        (
+                            full.left() + (CANVAS_W - body_box[2]) * eff_scale - 14.0,
+                            full.top() + (CANVAS_H - body_box[3]) * eff_scale - 8.0,
+                            full.left() + (CANVAS_W - body_box[0]) * eff_scale + 14.0,
+                            full.top() + (CANVAS_H - body_box[1]) * eff_scale + 10.0,
+                        )
+                    } else {
+                        (
+                            full.left() + body_box[0] * eff_scale - 14.0,
+                            full.top() + body_box[1] * eff_scale - 10.0,
+                            full.left() + body_box[2] * eff_scale + 14.0,
+                            full.top() + body_box[3] * eff_scale + 8.0,
+                        )
+                    };
                     let hit_rect = Rect::from_min_max(
-                        Pos2::new(
-                            (full.left() + body_box[0] * eff_scale - 14.0).max(full.left()),
-                            (full.top() + body_box[1] * eff_scale - 10.0).max(full.top()),
-                        ),
-                        Pos2::new(
-                            (full.left() + body_box[2] * eff_scale + 14.0).min(full.right()),
-                            (full.top() + body_box[3] * eff_scale + 8.0).min(full.bottom()),
-                        ),
+                        Pos2::new(hit_l.max(full.left()), hit_t.max(full.top())),
+                        Pos2::new(hit_r.min(full.right()), hit_b.min(full.bottom())),
                     );
                     let resp = ui.allocate_rect(hit_rect, egui::Sense::click_and_drag());
 
                     if let Some(ctex) = costume_tex {
-                        // CrossPet AI 换装立绘：严格按原图宽高比等比缩放，脚底与 body_box 对齐，保留弹性形变
+                        // CrossPet AI 换装立绘：严格按原图宽高比等比缩放，脚底与 body_box 对齐，保留弹性形变与贴边旋转
                         let sz = ctex.size_vec2();
                         let aspect = (sz.x / sz.y.max(1.0)).clamp(0.4, 2.5);
                         let base_h = (body_box[3] - body_box[1]) * eff_scale * 1.06;
@@ -1079,7 +1191,19 @@ impl DesktopPet {
                         } else {
                             Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0))
                         };
-                        ui.painter().image(ctex.id(), c_rect, uv, Color32::WHITE);
+                        if self.dock_angle_deg.abs() > 0.1 {
+                            paint_rotated_image(
+                                ui.painter(),
+                                ctex.id(),
+                                c_rect,
+                                uv,
+                                rot_pivot,
+                                dock_angle_rad,
+                                Color32::WHITE,
+                            );
+                        } else {
+                            ui.painter().image(ctex.id(), c_rect, uv, Color32::WHITE);
+                        }
 
                         // 脚下精致 AI 换装名牌（● Claude · 思考中）
                         if let Some((_, pose, cname, accent)) = &active_costume_info {
@@ -1090,8 +1214,14 @@ impl DesktopPet {
                                 Color32::WHITE,
                             );
                             let tw = galley.size().x + 14.0;
+                            let pill_y = if upside_down {
+                                (full.top() + (CANVAS_H - body_box[1]) * eff_scale + 10.0)
+                                    .min(full.bottom() - 10.0)
+                            } else {
+                                (feet_anchor_y + 10.0).min(full.bottom() - 10.0)
+                            };
                             let pill = Rect::from_center_size(
-                                Pos2::new(body_cx, (feet_anchor_y + 10.0).min(full.bottom() - 10.0)),
+                                Pos2::new(body_cx, pill_y),
                                 Vec2::new(tw, 19.0),
                             );
                             ui.painter().rect_filled(
@@ -1117,10 +1247,22 @@ impl DesktopPet {
                         } else {
                             Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0))
                         };
-                        ui.painter().image(tex.id(), sprite_rect, uv, Color32::WHITE);
+                        if self.dock_angle_deg.abs() > 0.1 {
+                            paint_rotated_image(
+                                ui.painter(),
+                                tex.id(),
+                                sprite_rect,
+                                uv,
+                                rot_pivot,
+                                dock_angle_rad,
+                                Color32::WHITE,
+                            );
+                        } else {
+                            ui.painter().image(tex.id(), sprite_rect, uv, Color32::WHITE);
+                        }
                     }
 
-                    // 2. 顶部圆角对话气泡（1:1 对齐原版 classic_top：按文字自适应紧凑宽度 + 暖黄亮色高对比 + 底部小尖角）
+                    // 2. 圆角对话气泡（正常在头顶上方，顶部倒挂贴边时放到下方避免被屏幕顶边裁切）
                     if !self.bubble_text.is_empty() {
                         let painter = ui.painter();
                         let fg = Color32::from_rgb(64, 55, 37); // #403725
@@ -1142,10 +1284,17 @@ impl DesktopPet {
                         let bh = (text_size.y + pad_y * 2.0).clamp(26.0, 62.0);
 
                         let body_cx = full.left() + (body_box[0] + body_box[2]) * 0.5 * eff_scale;
-                        let head_top = full.top() + body_box[1] * eff_scale;
                         let tail_h = 6.0;
-                        let b_bottom = (head_top - tail_h - 2.0).max(full.top() + bh + 2.0);
-                        let b_top = (b_bottom - bh).max(full.top() + 2.0);
+                        let b_top = if upside_down {
+                            let head_bottom = full.top() + (CANVAS_H - body_box[1]) * eff_scale;
+                            (head_bottom + tail_h + 2.0)
+                                .min(full.bottom() - bh - 2.0)
+                                .max(full.top() + tail_h + 2.0)
+                        } else {
+                            let head_top = full.top() + body_box[1] * eff_scale;
+                            let b_bottom = (head_top - tail_h - 2.0).max(full.top() + bh + 2.0);
+                            (b_bottom - bh).max(full.top() + 2.0)
+                        };
                         let b_rect = Rect::from_min_size(
                             Pos2::new(
                                 (body_cx - bw * 0.5).clamp(full.left() + 8.0, full.right() - bw - 8.0),
@@ -1168,13 +1317,21 @@ impl DesktopPet {
                             egui::Stroke::new(1.6_f32, border),
                             egui::StrokeKind::Inside,
                         );
-                        // 底部指向头顶的小尖角
+                        // 指向角色头部的小尖角（倒挂时朝上，正常时朝下）
                         let tip_x = body_cx.clamp(b_rect.left() + 14.0, b_rect.right() - 14.0);
-                        let tri = vec![
-                            Pos2::new(tip_x - 5.5, b_rect.bottom() - 1.5),
-                            Pos2::new(tip_x + 5.5, b_rect.bottom() - 1.5),
-                            Pos2::new(tip_x, b_rect.bottom() + tail_h),
-                        ];
+                        let tri = if upside_down {
+                            vec![
+                                Pos2::new(tip_x - 5.5, b_rect.top() + 1.5),
+                                Pos2::new(tip_x + 5.5, b_rect.top() + 1.5),
+                                Pos2::new(tip_x, b_rect.top() - tail_h),
+                            ]
+                        } else {
+                            vec![
+                                Pos2::new(tip_x - 5.5, b_rect.bottom() - 1.5),
+                                Pos2::new(tip_x + 5.5, b_rect.bottom() - 1.5),
+                                Pos2::new(tip_x, b_rect.bottom() + tail_h),
+                            ]
+                        };
                         painter.add(egui::Shape::convex_polygon(
                             tri.clone(),
                             bg,
@@ -1209,6 +1366,8 @@ impl DesktopPet {
                             } else {
                                 self.mode = PetMode::Dragging;
                                 self.vel = Vec2::ZERO;
+                                self.docked_edge = None;
+                                self.dock_target_pos = None;
                                 self.drag_trail.clear();
                                 self.dragging_offset = cur - self.pos;
                                 self.drag_trail.push_back((Instant::now(), self.pos));
@@ -1264,16 +1423,39 @@ impl DesktopPet {
                     }
                 });
 
-            let delay = if matches!(
-                self.mode,
-                PetMode::Thrown | PetMode::Dragging | PetMode::SlingshotAim | PetMode::Wandering
-            ) {
+            let dock_animating = self.dock_target_pos.is_some()
+                || (self.dock_angle_deg
+                    - self.docked_edge.map_or(0.0, DockedEdge::target_angle_deg))
+                .abs()
+                    > 0.25;
+            let delay = if dock_animating
+                || matches!(
+                    self.mode,
+                    PetMode::Thrown | PetMode::Dragging | PetMode::SlingshotAim | PetMode::Wandering
+                ) {
                 Duration::from_millis(16)
             } else {
                 Duration::from_millis(33)
             };
             vp_ctx.request_repaint_after(delay);
         });
+
+        // 驱动主上下文在飞行/拖拽/蓄力/巡游/贴边动画期间保持 60 FPS，避免低帧率导致单帧跳过屏边
+        let dock_animating = self.dock_target_pos.is_some()
+            || (self.dock_angle_deg
+                - self.docked_edge.map_or(0.0, DockedEdge::target_angle_deg))
+            .abs()
+                > 0.25;
+        let root_delay = if dock_animating
+            || matches!(
+                self.mode,
+                PetMode::Thrown | PetMode::Dragging | PetMode::SlingshotAim | PetMode::Wandering
+            ) {
+            Duration::from_millis(16)
+        } else {
+            Duration::from_millis(33)
+        };
+        ctx.request_repaint_after(root_delay);
 
         // 5. 弹弓蓄力全屏透明穿透叠加层：绘制橡皮带 + 12 点抛物线预测轨迹
         if self.mode == PetMode::SlingshotAim {
@@ -1639,6 +1821,162 @@ fn clamp_initial_pos(pos: Pos2, area: Rect, body_box: [f32; 4], eff_scale: f32) 
         max_y
     };
     Pos2::new(x, y)
+}
+
+fn snap_target_pos(
+    edge: DockedEdge,
+    pos: Pos2,
+    area: Rect,
+    body_box: [f32; 4],
+    eff_scale: f32,
+) -> Pos2 {
+    let win_h = (CANVAS_H * eff_scale).round();
+    let body_l = body_box[0] * eff_scale;
+    let body_t = body_box[1] * eff_scale;
+    let body_r = body_box[2] * eff_scale;
+    let body_b = body_box[3] * eff_scale;
+    let body_w = (body_r - body_l).max(1.0);
+    let wall_inset = WALL_EDGE_INSET * eff_scale;
+
+    let min_x = area.min.x - (body_l + wall_inset);
+    let max_x = (area.max.x - (body_r - wall_inset)).max(min_x);
+    let min_y = area.min.y - body_t;
+    let max_y = (area.max.y - body_b).max(min_y);
+
+    match edge {
+        DockedEdge::Top => {
+            // 旋转 180° 后脚底位于画布顶部 (win_h - body_b) 处，对齐工作区顶边
+            let top_y = area.min.y - (win_h - body_b);
+            Pos2::new(pos.x.clamp(min_x, max_x), top_y)
+        }
+        DockedEdge::Bottom => Pos2::new(pos.x.clamp(min_x, max_x), max_y),
+        DockedEdge::Left => {
+            let left_x = area.min.x - body_l - body_w * EDGE_PEEK_TUCK_RATIO;
+            Pos2::new(left_x, pos.y.clamp(min_y, max_y))
+        }
+        DockedEdge::Right => {
+            let right_x = area.max.x - body_r + body_w * EDGE_PEEK_TUCK_RATIO;
+            Pos2::new(right_x, pos.y.clamp(min_y, max_y))
+        }
+    }
+}
+
+fn detect_edge_snap(
+    pos: Pos2,
+    area: Rect,
+    body_box: [f32; 4],
+    eff_scale: f32,
+    margin: f32,
+) -> Option<DockedEdge> {
+    if !pos.x.is_finite() || !pos.y.is_finite() {
+        return None;
+    }
+    let body_l = pos.x + body_box[0] * eff_scale;
+    let body_t = pos.y + body_box[1] * eff_scale;
+    let body_r = pos.x + body_box[2] * eff_scale;
+    let body_b = pos.y + body_box[3] * eff_scale;
+
+    let mut best: Option<(DockedEdge, f32)> = None;
+    let mut consider = |edge: DockedEdge, dist: f32| {
+        if dist <= margin && best.is_none_or(|(_, best_d)| dist < best_d) {
+            best = Some((edge, dist));
+        }
+    };
+
+    if body_t <= area.min.y + margin {
+        consider(DockedEdge::Top, (body_t - area.min.y).max(0.0));
+    }
+    if body_l <= area.min.x + margin {
+        consider(DockedEdge::Left, (body_l - area.min.x).max(0.0));
+    }
+    if body_r >= area.max.x - margin {
+        consider(DockedEdge::Right, (area.max.x - body_r).max(0.0));
+    }
+    if body_b >= area.max.y - margin {
+        consider(DockedEdge::Bottom, (area.max.y - body_b).max(0.0));
+    }
+    best.map(|(e, _)| e)
+}
+
+fn detect_restored_edge(
+    saved_pos: Pos2,
+    area: Rect,
+    body_box: [f32; 4],
+    eff_scale: f32,
+) -> Option<DockedEdge> {
+    if !saved_pos.x.is_finite() || !saved_pos.y.is_finite() {
+        return None;
+    }
+    let tol = 6.0;
+    let body_l = body_box[0] * eff_scale;
+    let body_t = body_box[1] * eff_scale;
+    let body_r = body_box[2] * eff_scale;
+    let body_b = body_box[3] * eff_scale;
+    let wall_inset = WALL_EDGE_INSET * eff_scale;
+    let min_x = area.min.x - (body_l + wall_inset);
+    let max_x = (area.max.x - (body_r - wall_inset)).max(min_x);
+    let min_y = area.min.y - body_t;
+    let max_y = (area.max.y - body_b).max(min_y);
+
+    let top_target = snap_target_pos(DockedEdge::Top, saved_pos, area, body_box, eff_scale);
+    if (saved_pos.y - top_target.y).abs() <= tol
+        && saved_pos.x >= min_x - 60.0
+        && saved_pos.x <= max_x + 60.0
+    {
+        return Some(DockedEdge::Top);
+    }
+    let left_target = snap_target_pos(DockedEdge::Left, saved_pos, area, body_box, eff_scale);
+    if (saved_pos.x - left_target.x).abs() <= tol
+        && saved_pos.y >= min_y - 20.0
+        && saved_pos.y <= max_y + 20.0
+    {
+        return Some(DockedEdge::Left);
+    }
+    let right_target = snap_target_pos(DockedEdge::Right, saved_pos, area, body_box, eff_scale);
+    if (saved_pos.x - right_target.x).abs() <= tol
+        && saved_pos.y >= min_y - 20.0
+        && saved_pos.y <= max_y + 20.0
+    {
+        return Some(DockedEdge::Right);
+    }
+    None
+}
+
+fn rotate_point_around(p: Pos2, pivot: Pos2, angle_rad: f32) -> Pos2 {
+    let (sin_a, cos_a) = angle_rad.sin_cos();
+    let d = p - pivot;
+    Pos2::new(
+        pivot.x + d.x * cos_a - d.y * sin_a,
+        pivot.y + d.x * sin_a + d.y * cos_a,
+    )
+}
+
+fn paint_rotated_image(
+    painter: &egui::Painter,
+    tex_id: egui::TextureId,
+    rect: Rect,
+    uv: Rect,
+    pivot: Pos2,
+    angle_rad: f32,
+    tint: Color32,
+) {
+    let mut mesh = egui::Mesh::with_texture(tex_id);
+    let corners = [
+        (rect.left_top(), Pos2::new(uv.min.x, uv.min.y)),
+        (rect.right_top(), Pos2::new(uv.max.x, uv.min.y)),
+        (rect.right_bottom(), Pos2::new(uv.max.x, uv.max.y)),
+        (rect.left_bottom(), Pos2::new(uv.min.x, uv.max.y)),
+    ];
+    for (p, uv_pt) in corners {
+        mesh.vertices.push(egui::epaint::Vertex {
+            pos: rotate_point_around(p, pivot, angle_rad),
+            uv: uv_pt,
+            color: tint,
+        });
+    }
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(0, 2, 3);
+    painter.add(egui::Shape::mesh(mesh));
 }
 
 #[cfg(windows)]
@@ -2033,5 +2371,64 @@ mod tests {
         let expected_min_y = logical_area.min.y - DEFAULT_BODY_BOX[1] * eff_scale;
         assert!((clamped_x.x - expected_max_x).abs() < 1e-3);
         assert!((clamped_x.y - expected_min_y).abs() < 1e-3);
+    }
+
+    #[test]
+    fn edge_snap_detects_all_four_edges_and_rotates_top_180_degrees() {
+        let area = Rect::from_min_max(Pos2::ZERO, Pos2::new(1440.0, 852.0));
+        let eff_scale = DEFAULT_SCALE;
+        let margin = EDGE_SNAP_MARGIN * eff_scale;
+        let win_h = (CANVAS_H * eff_scale).round();
+
+        // 拖近上边缘 -> 吸附 Top，目标角度 180°，脚底翻转后贴齐 area.min.y
+        let near_top = Pos2::new(500.0, area.min.y - DEFAULT_BODY_BOX[1] * eff_scale + 10.0);
+        let top_edge = detect_edge_snap(near_top, area, DEFAULT_BODY_BOX, eff_scale, margin);
+        assert_eq!(top_edge, Some(DockedEdge::Top));
+        assert_eq!(DockedEdge::Top.target_angle_deg(), 180.0);
+        let top_pos = snap_target_pos(DockedEdge::Top, near_top, area, DEFAULT_BODY_BOX, eff_scale);
+        let expected_top_y = area.min.y - (win_h - DEFAULT_BODY_BOX[3] * eff_scale);
+        assert!((top_pos.y - expected_top_y).abs() < 1e-3);
+        assert_eq!(
+            detect_restored_edge(top_pos, area, DEFAULT_BODY_BOX, eff_scale),
+            Some(DockedEdge::Top)
+        );
+
+        // 拖近左边缘 -> 吸附 Left，+45° 探头
+        let near_left = Pos2::new(area.min.x - DEFAULT_BODY_BOX[0] * eff_scale + 8.0, 300.0);
+        assert_eq!(
+            detect_edge_snap(near_left, area, DEFAULT_BODY_BOX, eff_scale, margin),
+            Some(DockedEdge::Left)
+        );
+        assert_eq!(DockedEdge::Left.target_angle_deg(), EDGE_PEEK_ANGLE_DEG);
+
+        // 拖近右边缘 -> 吸附 Right，-45° 探头
+        let near_right = Pos2::new(area.max.x - DEFAULT_BODY_BOX[2] * eff_scale - 8.0, 300.0);
+        assert_eq!(
+            detect_edge_snap(near_right, area, DEFAULT_BODY_BOX, eff_scale, margin),
+            Some(DockedEdge::Right)
+        );
+        assert_eq!(DockedEdge::Right.target_angle_deg(), -EDGE_PEEK_ANGLE_DEG);
+
+        // 拖近下边缘 -> 吸附 Bottom，0° 站立
+        let near_bottom = Pos2::new(500.0, area.max.y - DEFAULT_BODY_BOX[3] * eff_scale - 10.0);
+        assert_eq!(
+            detect_edge_snap(near_bottom, area, DEFAULT_BODY_BOX, eff_scale, margin),
+            Some(DockedEdge::Bottom)
+        );
+        assert_eq!(DockedEdge::Bottom.target_angle_deg(), 0.0);
+
+        // 屏幕正中 -> 不吸附
+        let center = Pos2::new(500.0, 300.0);
+        assert_eq!(
+            detect_edge_snap(center, area, DEFAULT_BODY_BOX, eff_scale, margin),
+            None
+        );
+
+        // 验证 180° 旋转数学：围绕中心点精确中心对称
+        let pivot = Pos2::new(230.0, 130.0);
+        let pt = Pos2::new(100.0, 40.0);
+        let rot180 = rotate_point_around(pt, pivot, std::f32::consts::PI);
+        assert!((rot180.x - (2.0 * pivot.x - pt.x)).abs() < 1e-3);
+        assert!((rot180.y - (2.0 * pivot.y - pt.y)).abs() < 1e-3);
     }
 }

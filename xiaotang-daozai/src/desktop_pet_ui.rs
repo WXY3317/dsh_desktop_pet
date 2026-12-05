@@ -11,7 +11,18 @@ impl App {
         self.pet_chat.dsh.ensure_loaded();
         self.desktop_pet.set_dialogue_mode(&self.pet_chat.dsh.dialogue_mode);
         let proxy_on = self.clash.snapshot().connected;
-        let island_rect = ctx.input(|i| i.viewport().outer_rect);
+        // 使用灵动岛实际可见实体区域（而非整个透明大画布 outer_rect），避免桌宠向上甩时在屏幕中上部撞到空气墙
+        let island_rect = ctx.input(|i| i.viewport().outer_rect).map(|outer| {
+            let win = if self.dock().is_side() {
+                outer
+            } else {
+                egui::Rect::from_min_size(
+                    outer.min,
+                    egui::Vec2::new(crate::app::WIN_W.min(outer.width()), outer.height()),
+                )
+            };
+            self.island_rect(win, self.w.pos.max(1.0), self.h.pos.max(1.0))
+        });
         let action = self.desktop_pet.show(ctx, &mut self.settings, proxy_on, island_rect);
         match action {
             PetAction::None => {}
@@ -1167,7 +1178,7 @@ impl App {
                             ui.set_width(ui.available_width());
                             ui.horizontal(|ui| {
                                 if ui.radio(src.enabled, "").clicked() && !src.enabled {
-                                    self.clash.select_source(idx);
+                                    self.clash.select_source(idx, ui.ctx().clone());
                                 }
                                 if self.clash.ui.rename_idx == Some(idx) {
                                     ui.add(
@@ -1184,12 +1195,20 @@ impl App {
                                     }
                                 } else {
                                     let label = src.display_label();
-                                    ui.label(
-                                        egui::RichText::new(&label)
-                                            .size(13.0)
-                                            .strong()
-                                            .color(if src.enabled { accent } else { text_primary }),
-                                    );
+                                    let lbl_resp = ui
+                                        .add(
+                                            egui::Label::new(
+                                                egui::RichText::new(&label)
+                                                    .size(13.0)
+                                                    .strong()
+                                                    .color(if src.enabled { accent } else { text_primary }),
+                                            )
+                                            .sense(egui::Sense::click()),
+                                        )
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                    if lbl_resp.clicked() && !src.enabled {
+                                        self.clash.select_source(idx, ui.ctx().clone());
+                                    }
                                     if let Some(rem) = snap.allowances.get(&src.url) {
                                         egui::Frame::new()
                                             .fill(green_soft)

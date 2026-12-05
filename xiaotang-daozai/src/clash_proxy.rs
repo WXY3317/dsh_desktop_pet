@@ -716,7 +716,7 @@ impl ClashService {
 
     // ---- 订阅管理（1:1 读写 clash_engine/settings.json & allowances.json） ----
 
-    pub fn select_source(&self, idx: usize) {
+    pub fn select_source(&self, idx: usize, ctx: eframe::egui::Context) {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if idx >= st.sources.len() {
             return;
@@ -724,30 +724,70 @@ impl ClashService {
         for (i, s) in st.sources.iter_mut().enumerate() {
             s.enabled = i == idx;
         }
+        let active_label = st.sources[idx].display_label();
+        let active_is_http = st.sources[idx].kind == "http";
         let dir = st.engine_dir.clone();
         let sources = st.sources.clone();
         let direct_cn = st.direct_cn;
         let prio = st.country_priority.clone();
         let connected = st.connected;
+        // 立刻清空旧订阅的节点列表与延迟，避免切换期间界面残留上一个订阅的节点
+        st.nodes.clear();
+        st.node_delays.clear();
+        st.node_providers.clear();
+        st.current_node.clear();
+        st.delay_ms = None;
+        st.refreshing_nodes = true;
+        st.status_text = format!("正在切换订阅「{active_label}」…");
         drop(st);
+        ctx.request_repaint();
+
         if let Some(dir) = dir {
             let _ = save_engine_settings(&dir, &sources, direct_cn, &prio);
-            let changed = sync_config_yaml_with_active_source(&dir, &sources);
-            if connected && changed {
-                let me = self.clone();
-                std::thread::Builder::new()
-                    .name("daozai-clash-reload-sub".into())
-                    .spawn(move || {
-                        let (_port, ctrl, secret) = read_engine_params(&dir);
-                        let cfg = dir.join("data").join("config.yaml");
-                        if reload_mihomo_config(&ctrl, &secret, &cfg) {
-                            std::thread::sleep(Duration::from_millis(800));
-                            me.refresh_nodes_blocking();
-                            me.test_and_pick_best_blocking(None, None);
-                        }
-                    })
-                    .ok();
+            let _ = sync_config_yaml_with_active_source(&dir, &sources);
+            // 关键：必须删除旧的 providers/sub0.yaml 缓存，否则 mihomo 在 interval=3600 内会继续加载旧订阅节点
+            if active_is_http {
+                let _ = std::fs::remove_file(dir.join("data").join("providers").join("sub0.yaml"));
             }
+            let me = self.clone();
+            std::thread::Builder::new()
+                .name("daozai-clash-reload-sub".into())
+                .spawn(move || {
+                    let (_port, ctrl, secret) = read_engine_params(&dir);
+                    let alive = connected || controller_alive(&ctrl, &secret);
+                    if alive {
+                        let cfg = dir.join("data").join("config.yaml");
+                        let reloaded = reload_mihomo_config(&ctrl, &secret, &cfg);
+                        if active_is_http {
+                            let _ = update_mihomo_provider(&ctrl, &secret, "sub0");
+                        }
+                        if reloaded {
+                            std::thread::sleep(Duration::from_millis(500));
+                        }
+                        me.refresh_nodes_blocking();
+                        {
+                            let mut st = me.state.lock().unwrap_or_else(|e| e.into_inner());
+                            st.refreshing_nodes = false;
+                            if st.nodes.is_empty() {
+                                st.status_text = format!("已切换「{active_label}」，暂未拉取到可用节点");
+                            } else {
+                                st.status_text = format!("已切换订阅「{active_label}」");
+                            }
+                        }
+                        ctx.request_repaint();
+                        me.test_and_pick_best_blocking(None, Some(&ctx));
+                    } else {
+                        let mut st = me.state.lock().unwrap_or_else(|e| e.into_inner());
+                        st.refreshing_nodes = false;
+                        st.status_text = format!("已切换订阅「{active_label}」，连接代理后加载节点");
+                    }
+                    ctx.request_repaint();
+                })
+                .ok();
+        } else {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.refreshing_nodes = false;
+            ctx.request_repaint();
         }
     }
 
@@ -1867,19 +1907,22 @@ fn url_encode(s: &str) -> String {
     out
 }
 
-/// 将 `settings.json` 中当前启用的 HTTP 订阅 URL 同步写入 `data/config.yaml` 的 `sub0` provider。
+/// 将 `settings.json` 中当前启用的订阅（HTTP 链接或本地 YAML）同步写入 `data/config.yaml` 的 `sub0` provider。
 fn sync_config_yaml_with_active_source(dir: &Path, sources: &[ProxySource]) -> bool {
     let Some(active) = sources.iter().find(|s| s.enabled) else {
         return false;
     };
-    if active.kind != "http" || active.url.trim().is_empty() {
+    let is_http = active.kind == "http" && !active.url.trim().is_empty();
+    let is_file = active.kind == "file" && !active.path.trim().is_empty();
+    if !is_http && !is_file {
         return false;
     }
     let cfg_path = dir.join("data").join("config.yaml");
     let Ok(raw) = std::fs::read_to_string(&cfg_path) else {
         return false;
     };
-    let target_url = active.url.trim();
+    let target_type = if is_http { "http" } else { "file" };
+    let target_url = if is_http { active.url.trim() } else { "" };
     let mut in_sub0 = false;
     let mut changed = false;
     let mut out_lines: Vec<String> = Vec::new();
@@ -1890,7 +1933,13 @@ fn sync_config_yaml_with_active_source(dir: &Path, sources: &[ProxySource]) -> b
         } else if in_sub0 && !line.starts_with("    ") && !trimmed.is_empty() {
             in_sub0 = false;
         }
-        if in_sub0 && line.starts_with("    url:") {
+        if in_sub0 && line.starts_with("    type:") {
+            let new_line = format!("    type: {target_type}");
+            if line != new_line {
+                changed = true;
+            }
+            out_lines.push(new_line);
+        } else if in_sub0 && line.starts_with("    url:") {
             let new_line = format!("    url: \"{target_url}\"");
             if line != new_line {
                 changed = true;
@@ -1905,13 +1954,26 @@ fn sync_config_yaml_with_active_source(dir: &Path, sources: &[ProxySource]) -> b
         body.push('\n');
         let _ = crate::model::atomic_write(&cfg_path, body.as_bytes());
     }
+    let sub0_cache = dir.join("data").join("providers").join("sub0.yaml");
+    if is_file {
+        let src_path = Path::new(active.path.trim());
+        if src_path.is_file() {
+            if let Some(parent) = sub0_cache.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::copy(src_path, &sub0_cache);
+            changed = true;
+        }
+    } else if changed {
+        let _ = std::fs::remove_file(&sub0_cache);
+    }
     changed
 }
 
 /// 通知正在运行的 mihomo 热重载 `data/config.yaml`（切换订阅后立即生效）。
 fn reload_mihomo_config(ctrl: &str, secret: &str, cfg_path: &Path) -> bool {
     let url = format!("http://{ctrl}/configs?force=true");
-    let mut req = ureq::put(&url).timeout(Duration::from_secs(6));
+    let mut req = ureq::put(&url).timeout(Duration::from_secs(15));
     if !secret.is_empty() {
         req = req.set("Authorization", &format!("Bearer {secret}"));
     }
@@ -1919,6 +1981,16 @@ fn reload_mihomo_config(ctrl: &str, secret: &str, cfg_path: &Path) -> bool {
     req.set("Content-Type", "application/json")
         .send_string(&body)
         .is_ok()
+}
+
+/// 强制 mihomo 立即从远端拉取指定 proxy-provider（如 `sub0`），不等待缓存过期。
+fn update_mihomo_provider(ctrl: &str, secret: &str, provider: &str) -> bool {
+    let url = format!("http://{ctrl}/providers/proxies/{}", url_encode(provider));
+    let mut req = ureq::put(&url).timeout(Duration::from_secs(15));
+    if !secret.is_empty() {
+        req = req.set("Authorization", &format!("Bearer {secret}"));
+    }
+    req.send_string("").is_ok()
 }
 
 #[cfg(windows)]
