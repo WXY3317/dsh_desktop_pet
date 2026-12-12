@@ -124,6 +124,21 @@ impl DshProviderProfile {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkBuddyModel {
+    pub id: String,
+    pub name: String,
+    /// 标准化消耗速率（如 `0.15x` / `0.00x` / `0.11x` / `0.69x`），无则为空
+    pub credits: String,
+    /// 促销或调度等级徽章（如 `限时免费` / `夜间折扣` / `订阅优先`）
+    pub badge_label: Option<String>,
+    pub badge_color: Option<Color32>,
+    /// 是否属于智能模式分组（快速 / 均衡 / 极致）
+    pub is_smart_tier: bool,
+    /// 悬停说明（模型 ID + 中文简介 + 优惠/调度提示）
+    pub tooltip: String,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct DshChatStore {
     pub loaded: bool,
@@ -134,7 +149,7 @@ pub struct DshChatStore {
     pub web_search_enabled: bool,
     pub providers: Vec<DshProviderProfile>,
     pub workbuddy_login_user: Option<String>,
-    pub workbuddy_models: Vec<(String, String)>, // (id, display_name)
+    pub workbuddy_models: Vec<WorkBuddyModel>,
 }
 
 impl DshChatStore {
@@ -2221,7 +2236,7 @@ impl PetChatWindow {
         }
     }
 
-    /// 输入框右下角无边框轻量模型选择菜单（替代生硬灰底 ComboBox）。
+    /// 输入框右下角无边框轻量模型选择菜单（支持滚动、消耗速率与优惠徽章展示）。
     fn draw_inline_model_picker(
         &mut self,
         ui: &mut egui::Ui,
@@ -2234,7 +2249,6 @@ impl PetChatWindow {
             .dsh
             .active()
             .is_some_and(|p| p.backend == "workbuddy");
-        let wb_models = self.dsh.workbuddy_models.clone();
         let mut chosen_model: Option<String> = None;
 
         let popup_id = ui.make_persistent_id("pet-chat-inline-model-popup");
@@ -2243,10 +2257,34 @@ impl PetChatWindow {
         } else {
             Color32::from_rgb(242, 244, 248)
         };
-        let resp = draw_ghost_dropdown_trigger(ui, current_model, text_secondary, hover_bg, "切换当前模型");
+        let trigger_label = if is_wb {
+            if let Some(m) = self.dsh.workbuddy_models.iter().find(|m| m.id == current_model) {
+                if m.credits.is_empty() {
+                    m.name.clone()
+                } else {
+                    format!("{} · {}", m.name, m.credits)
+                }
+            } else {
+                current_model.to_string()
+            }
+        } else {
+            current_model.to_string()
+        };
+        let resp =
+            draw_ghost_dropdown_trigger(ui, &trigger_label, text_secondary, hover_bg, "切换当前模型");
         if resp.clicked() {
+            let opening = !ui.memory(|m| m.is_popup_open(popup_id));
+            if is_wb && opening {
+                let refreshed = read_cached_workbuddy_models();
+                if !refreshed.is_empty() {
+                    self.dsh.workbuddy_models = refreshed;
+                }
+            }
             ui.memory_mut(|m| m.toggle_popup(popup_id));
         }
+
+        let wb_models = self.dsh.workbuddy_models.clone();
+        let max_popup_h = (ui.ctx().screen_rect().height() * 0.56).clamp(180.0, 340.0);
 
         egui::popup_above_or_below_widget(
             ui,
@@ -2255,47 +2293,89 @@ impl PetChatWindow {
             egui::AboveOrBelow::Above,
             egui::PopupCloseBehavior::CloseOnClickOutside,
             |ui| {
-                ui.set_min_width(190.0);
                 if is_wb {
-                    ui.label(egui::RichText::new("WorkBuddy 模型").weak().size(11.0));
+                    ui.set_min_width(304.0);
+                    ui.set_max_width(336.0);
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("WorkBuddy 模型").weak().size(11.0));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.add_space(22.0);
+                            ui.label(egui::RichText::new("消耗速率").weak().size(11.0));
+                        });
+                    });
                     ui.add_space(4.0);
-                    if !wb_models.is_empty() {
-                        for (mid, mname) in &wb_models {
-                            let sel = current_model == mid;
-                            let lbl = if mname.is_empty() || mname == mid {
-                                mid.clone()
+                    egui::ScrollArea::vertical()
+                        .id_salt("pet-chat-inline-model-scroll")
+                        .max_height(max_popup_h)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            if !wb_models.is_empty() {
+                                let mut prev_smart = false;
+                                for (idx, m) in wb_models.iter().enumerate() {
+                                    if idx > 0 && prev_smart && !m.is_smart_tier {
+                                        ui.add_space(3.0);
+                                        ui.separator();
+                                        ui.add_space(3.0);
+                                    }
+                                    prev_smart = m.is_smart_tier;
+                                    let sel = current_model == m.id;
+                                    if draw_workbuddy_model_option(
+                                        ui,
+                                        m,
+                                        sel,
+                                        dark,
+                                        text_primary,
+                                        text_secondary,
+                                    ) {
+                                        chosen_model = Some(m.id.clone());
+                                        ui.memory_mut(|mem| mem.close_popup());
+                                    }
+                                }
                             } else {
-                                format!("{mname} ({mid})")
-                            };
-                            if draw_popup_option(ui, &lbl, sel, dark, text_primary) {
-                                chosen_model = Some(mid.clone());
-                                ui.memory_mut(|m| m.close_popup());
+                                for &m in WORKBUDDY_MODEL_PRESETS {
+                                    if draw_popup_option(
+                                        ui,
+                                        m,
+                                        current_model == m,
+                                        dark,
+                                        text_primary,
+                                    ) {
+                                        chosen_model = Some(m.to_string());
+                                        ui.memory_mut(|mem| mem.close_popup());
+                                    }
+                                }
                             }
-                        }
-                    } else {
-                        for &m in WORKBUDDY_MODEL_PRESETS {
-                            if draw_popup_option(ui, m, current_model == m, dark, text_primary) {
-                                chosen_model = Some(m.to_string());
-                                ui.memory_mut(|m| m.close_popup());
-                            }
-                        }
-                    }
+                        });
                 } else {
+                    ui.set_min_width(210.0);
                     ui.label(egui::RichText::new("切换模型").weak().size(11.0));
                     ui.add_space(4.0);
-                    for m in [
-                        "deepseek-chat",
-                        "deepseek-reasoner",
-                        "deepseek-v4-flash",
-                        "gpt-4o-mini",
-                        "claude-sonnet-4-20250514",
-                        "gemini-2.5-flash",
-                    ] {
-                        if draw_popup_option(ui, m, current_model == m, dark, text_primary) {
-                            chosen_model = Some(m.to_string());
-                            ui.memory_mut(|m| m.close_popup());
-                        }
-                    }
+                    egui::ScrollArea::vertical()
+                        .id_salt("pet-chat-inline-model-scroll")
+                        .max_height(max_popup_h)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            for m in [
+                                "deepseek-chat",
+                                "deepseek-reasoner",
+                                "deepseek-v4-flash",
+                                "gpt-4o-mini",
+                                "claude-sonnet-4-20250514",
+                                "gemini-2.5-flash",
+                            ] {
+                                if draw_popup_option(
+                                    ui,
+                                    m,
+                                    current_model == m,
+                                    dark,
+                                    text_primary,
+                                ) {
+                                    chosen_model = Some(m.to_string());
+                                    ui.memory_mut(|mem| mem.close_popup());
+                                }
+                            }
+                        });
                 }
             },
         );
@@ -2773,9 +2853,150 @@ pub fn read_workbuddy_login_user() -> Option<String> {
     None
 }
 
+/// 提取版本目录名中的数字序列用于语义排序（保证 `5.12.3 > 5.9.1`、`22.23.4-6 > 22.9.0`）。
+fn version_sort_key(name: &str) -> Vec<u64> {
+    let mut nums = Vec::new();
+    let mut cur: Option<u64> = None;
+    for ch in name.chars() {
+        if let Some(d) = ch.to_digit(10) {
+            cur = Some(cur.unwrap_or(0).saturating_mul(10).saturating_add(d as u64));
+        } else if let Some(n) = cur.take() {
+            nums.push(n);
+        }
+    }
+    if let Some(n) = cur {
+        nums.push(n);
+    }
+    nums
+}
+
+fn compare_version_names_desc(a: &str, b: &str) -> std::cmp::Ordering {
+    version_sort_key(b)
+        .cmp(&version_sort_key(a))
+        .then_with(|| b.cmp(a))
+}
+
+fn looks_like_version_token(s: &str) -> bool {
+    let t = s.trim().trim_start_matches(['v', 'V']);
+    !t.is_empty()
+        && t.contains('.')
+        && t.chars().next().is_some_and(|c| c.is_ascii_digit())
+        && t.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+}
+
+/// 从 WorkBuddy 安装根目录的 `activation.record` 解析当前激活版本号（例如 `5.12.3`）。
+fn parse_workbuddy_activation_version(raw: &str) -> Option<String> {
+    let lines: Vec<&str> = raw.lines().map(str::trim).collect();
+    if let Some(&line) = lines.get(3) {
+        if looks_like_version_token(line) {
+            return Some(line.to_string());
+        }
+    }
+    lines
+        .into_iter()
+        .find(|line| looks_like_version_token(line))
+        .map(str::to_string)
+}
+
+fn find_cli_script_in_resources(resources_dir: &Path) -> Option<PathBuf> {
+    let dist_dir = resources_dir
+        .join("app.asar.unpacked")
+        .join("cli")
+        .join("dist");
+    for name in ["codebuddy-lite-wb.mjs", "codebuddy.mjs", "index.mjs"] {
+        let cand = dist_dir.join(name);
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+/// 在单个 WorkBuddy / CodeBuddy 安装目录内查找 CLI 入口脚本：
+/// 1. 优先读取 `activation.record` / `versions/current` 指向的当前激活版本；
+/// 2. 其次扫描 `versions/*` 按语义版本号从高到低匹配；
+/// 3. 兼容旧版扁平结构 `resources/app.asar.unpacked/cli/dist/...` 以及用户直接填入子目录的场景。
+fn find_workbuddy_cli_in_root(root: &Path) -> Option<PathBuf> {
+    if !root.is_dir() {
+        return None;
+    }
+    let versions_dir = root.join("versions");
+    if versions_dir.is_dir() {
+        if let Ok(raw) = std::fs::read_to_string(root.join("activation.record")) {
+            if let Some(active_ver) = parse_workbuddy_activation_version(&raw) {
+                if let Some(found) =
+                    find_cli_script_in_resources(&versions_dir.join(active_ver).join("resources"))
+                {
+                    return Some(found);
+                }
+            }
+        }
+        if let Ok(cur) = std::fs::read_to_string(versions_dir.join("current")) {
+            let ver = cur.trim();
+            if !ver.is_empty() {
+                if let Some(found) =
+                    find_cli_script_in_resources(&versions_dir.join(ver).join("resources"))
+                {
+                    return Some(found);
+                }
+            }
+        }
+        if let Ok(rd) = std::fs::read_dir(&versions_dir) {
+            let mut dirs: Vec<(String, PathBuf)> = rd
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.is_dir())
+                .filter_map(|p| {
+                    let name = p.file_name()?.to_string_lossy().to_string();
+                    Some((name, p))
+                })
+                .collect();
+            dirs.sort_by(|a, b| compare_version_names_desc(&a.0, &b.0));
+            for (_, dir) in dirs {
+                if let Some(found) = find_cli_script_in_resources(&dir.join("resources")) {
+                    return Some(found);
+                }
+            }
+        }
+    }
+
+    if let Some(found) = find_cli_script_in_resources(&root.join("resources")) {
+        return Some(found);
+    }
+    // 兼容用户把 `resources/`、`cli/` 或 `dist/` 目录直接填进 CLI 路径
+    if let Some(found) = find_cli_script_in_resources(root) {
+        return Some(found);
+    }
+    for sub in [
+        root.join("dist").join("codebuddy-lite-wb.mjs"),
+        root.join("codebuddy-lite-wb.mjs"),
+        root.join("dist").join("codebuddy.mjs"),
+        root.join("codebuddy.mjs"),
+    ] {
+        if sub.is_file() {
+            return Some(sub);
+        }
+    }
+    None
+}
+
+fn find_exe_in_path(names: &[&str]) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        for name in names {
+            let cand = dir.join(name);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
 fn resolve_node_exe() -> String {
     if let Some(home) = std::env::var_os("USERPROFILE") {
-        let versions = PathBuf::from(home)
+        let versions = PathBuf::from(&home)
             .join(".workbuddy")
             .join("binaries")
             .join("node")
@@ -2787,10 +3008,17 @@ fn resolve_node_exe() -> String {
             }
         }
         if let Ok(rd) = std::fs::read_dir(&versions) {
-            let mut dirs: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
-            dirs.sort();
-            dirs.reverse();
-            for d in dirs {
+            let mut dirs: Vec<(String, PathBuf)> = rd
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.is_dir())
+                .filter_map(|p| {
+                    let name = p.file_name()?.to_string_lossy().to_string();
+                    Some((name, p))
+                })
+                .collect();
+            dirs.sort_by(|a, b| compare_version_names_desc(&a.0, &b.0));
+            for (_, d) in dirs {
                 let cand = d.join("node.exe");
                 if cand.is_file() {
                     return cand.to_string_lossy().to_string();
@@ -2798,51 +3026,113 @@ fn resolve_node_exe() -> String {
             }
         }
     }
+    for env_key in ["ProgramFiles", "LOCALAPPDATA"] {
+        if let Some(base) = std::env::var_os(env_key) {
+            let base = PathBuf::from(base);
+            for cand in [
+                base.join("nodejs").join("node.exe"),
+                base.join("Programs").join("nodejs").join("node.exe"),
+            ] {
+                if cand.is_file() {
+                    return cand.to_string_lossy().to_string();
+                }
+            }
+        }
+    }
+    if let Some(p) = find_exe_in_path(&["node.exe", "node"]) {
+        return p.to_string_lossy().to_string();
+    }
     "node".into()
 }
 
-fn resolve_workbuddy_cmd(custom_bin: &str) -> Result<(String, Vec<String>), String> {
-    let custom = custom_bin.trim();
+fn resolve_workbuddy_cmd_with_roots(
+    custom_bin: &str,
+    install_roots: &[PathBuf],
+    extra_cli_bins: &[PathBuf],
+) -> Result<(String, Vec<String>), String> {
+    let custom = custom_bin.trim().trim_matches('"');
     if !custom.is_empty() {
         let p = Path::new(custom);
+        if p.is_dir() {
+            if let Some(script) = find_workbuddy_cli_in_root(p) {
+                return Ok((resolve_node_exe(), vec![script.to_string_lossy().to_string()]));
+            }
+            return Err(format!("在指定目录中未找到 WorkBuddy / CodeBuddy CLI：{custom}"));
+        }
         if p.is_file() {
-            if matches!(p.extension().and_then(|e| e.to_str()), Some("mjs" | "js" | "cjs")) {
+            if matches!(
+                p.extension().and_then(|e| e.to_str()),
+                Some("mjs" | "js" | "cjs")
+            ) {
                 return Ok((resolve_node_exe(), vec![custom.to_string()]));
             }
             return Ok((custom.to_string(), Vec::new()));
         }
+        let looks_like_path =
+            custom.contains('\\') || custom.contains('/') || custom.contains(':');
+        if looks_like_path {
+            return Err(format!("指定的 WorkBuddy CLI 路径不存在：{custom}"));
+        }
+        let names = [
+            format!("{custom}.cmd"),
+            format!("{custom}.exe"),
+            custom.to_string(),
+        ];
+        let name_refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        if let Some(found) = find_exe_in_path(&name_refs) {
+            return Ok((found.to_string_lossy().to_string(), Vec::new()));
+        }
         return Ok((custom.to_string(), Vec::new()));
     }
-    let mut scripts: Vec<PathBuf> = Vec::new();
-    if let Ok(local) = std::env::var("LOCALAPPDATA") {
-        scripts.push(
-            PathBuf::from(local)
-                .join("Programs")
-                .join("WorkBuddy")
-                .join("resources")
-                .join("app.asar.unpacked")
-                .join("cli")
-                .join("dist")
-                .join("codebuddy-lite-wb.mjs"),
-        );
-    }
-    if let Ok(pf) = std::env::var("ProgramFiles") {
-        scripts.push(
-            PathBuf::from(pf)
-                .join("WorkBuddy")
-                .join("resources")
-                .join("app.asar.unpacked")
-                .join("cli")
-                .join("dist")
-                .join("codebuddy-lite-wb.mjs"),
-        );
-    }
-    for s in scripts {
-        if s.is_file() {
-            return Ok((resolve_node_exe(), vec![s.to_string_lossy().to_string()]));
+
+    for root in install_roots {
+        if let Some(script) = find_workbuddy_cli_in_root(root) {
+            return Ok((resolve_node_exe(), vec![script.to_string_lossy().to_string()]));
         }
     }
-    Ok(("workbuddy".into(), Vec::new()))
+    for bin in extra_cli_bins {
+        if bin.is_file() {
+            return Ok((bin.to_string_lossy().to_string(), Vec::new()));
+        }
+    }
+    if let Some(found) = find_exe_in_path(&[
+        "workbuddy.cmd",
+        "workbuddy.exe",
+        "workbuddy",
+        "codebuddy.cmd",
+        "codebuddy.exe",
+        "codebuddy",
+    ]) {
+        return Ok((found.to_string_lossy().to_string(), Vec::new()));
+    }
+    Err("未找到本机 WorkBuddy / CodeBuddy CLI，请确认已安装 WorkBuddy 或在「岛仔设置 → AI 对话 → CLI 路径」中指定路径".into())
+}
+
+fn resolve_workbuddy_cmd(custom_bin: &str) -> Result<(String, Vec<String>), String> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        let l = PathBuf::from(local);
+        roots.push(l.join("Programs").join("WorkBuddy"));
+        roots.push(l.join("WorkBuddy"));
+        roots.push(l.join("Programs").join("CodeBuddy CN"));
+        roots.push(l.join("Programs").join("CodeBuddy"));
+    }
+    for env_key in ["ProgramFiles", "ProgramFiles(x86)"] {
+        if let Ok(pf) = std::env::var(env_key) {
+            let p = PathBuf::from(pf);
+            roots.push(p.join("WorkBuddy"));
+            roots.push(p.join("CodeBuddy CN"));
+            roots.push(p.join("CodeBuddy"));
+        }
+    }
+    let mut extra_bins: Vec<PathBuf> = Vec::new();
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        let npm = PathBuf::from(appdata).join("npm");
+        for name in ["workbuddy.cmd", "codebuddy.cmd"] {
+            extra_bins.push(npm.join(name));
+        }
+    }
+    resolve_workbuddy_cmd_with_roots(custom_bin, &roots, &extra_bins)
 }
 
 fn map_wb_permission(mode: &str) -> &'static str {
@@ -2871,11 +3161,27 @@ fn test_workbuddy_blocking(prof: &DshProviderProfile) -> Result<String, String> 
         cmd.creation_flags(0x0800_0000);
     }
     let out = cmd.output().map_err(|e| format!("启动 WorkBuddy CLI 失败：{e}"))?;
-    let ver = String::from_utf8_lossy(&out.stdout)
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if !out.status.success() {
+        let detail = if !stderr.trim().is_empty() {
+            stderr.trim()
+        } else {
+            stdout.trim()
+        };
+        let snippet: String = detail.chars().take(180).collect();
+        return Err(if snippet.is_empty() {
+            format!("WorkBuddy CLI 自检失败（退出码 {:?}）", out.status.code())
+        } else {
+            format!("WorkBuddy CLI 自检失败：{snippet}")
+        });
+    }
+    let ver = stdout
         .lines()
-        .next()
+        .chain(stderr.lines())
+        .map(str::trim)
+        .find(|l| !l.is_empty())
         .unwrap_or("")
-        .trim()
         .to_string();
     let user = read_workbuddy_login_user();
     match user {
@@ -3779,8 +4085,435 @@ fn pick_files_native() -> Vec<PathBuf> {
     Vec::new()
 }
 
-/// 读取本机 WorkBuddy / 桌宠隔离目录 `local_storage/*.info` 缓存的真实可用模型列表。
-fn read_cached_workbuddy_models() -> Vec<(String, String)> {
+/// 将 WorkBuddy 缓存里的 `credits`（如 `"x0.15"` / `"0x"` / `"0.50x"`）统一格式化为 `"0.15x"` 样式。
+fn format_workbuddy_credits(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let num_str = s
+        .strip_prefix(['x', 'X'])
+        .or_else(|| s.strip_suffix(['x', 'X']))
+        .unwrap_or(s)
+        .trim();
+    if let Ok(v) = num_str.parse::<f64>() {
+        if v.is_finite() && v >= 0.0 {
+            return Some(format!("{v:.2}x"));
+        }
+    }
+    Some(s.to_string())
+}
+
+fn parse_wb_badge_color(hex: &str) -> Option<Color32> {
+    let s = hex.trim().trim_start_matches('#');
+    if s.len() != 6 {
+        return None;
+    }
+    let r = u8::from_str_radix(&s[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&s[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&s[4..6], 16).ok()?;
+    // 对纯红/深绿略微提亮，确保在深色和浅色主题下都清晰易读
+    if r >= 230 && g <= 30 && b <= 30 {
+        return Some(Color32::from_rgb(239, 68, 68));
+    }
+    if r <= 30 && g >= 120 && b >= 90 && g <= 165 {
+        return Some(Color32::from_rgb(16, 185, 129));
+    }
+    Some(Color32::from_rgb(r, g, b))
+}
+
+fn parse_hhmm_minutes(s: &str) -> Option<u32> {
+    let mut parts = s.trim().split(':');
+    let h: u32 = parts.next()?.parse().ok()?;
+    let m: u32 = parts.next()?.parse().ok()?;
+    if h > 23 || m > 59 {
+        return None;
+    }
+    Some(h * 60 + m)
+}
+
+fn promotion_schedule_active(
+    schedule: Option<&serde_json::Value>,
+    now_utc: chrono::DateTime<chrono::Utc>,
+) -> bool {
+    let Some(sched) = schedule.and_then(|v| v.as_object()) else {
+        return true;
+    };
+    if let Some(vf) = sched.get("validFrom").and_then(|v| v.as_str()) {
+        if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(vf) {
+            if now_utc < dt.with_timezone(&chrono::Utc) {
+                return false;
+            }
+        }
+    }
+    if let Some(vu) = sched.get("validUntil").and_then(|v| v.as_str()) {
+        if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(vu) {
+            if now_utc >= dt.with_timezone(&chrono::Utc) {
+                return false;
+            }
+        }
+    }
+    if let Some(daily) = sched.get("daily").and_then(|v| v.as_array()) {
+        if !daily.is_empty() {
+            use chrono::Timelike;
+            let now_mins = if let Some(tz_name) = sched.get("timezone").and_then(|v| v.as_str()) {
+                if let Ok(tz) = tz_name.parse::<chrono_tz::Tz>() {
+                    let t = now_utc.with_timezone(&tz);
+                    t.hour() * 60 + t.minute()
+                } else {
+                    let t = now_utc.with_timezone(&chrono::Local);
+                    t.hour() * 60 + t.minute()
+                }
+            } else {
+                let t = now_utc.with_timezone(&chrono::Local);
+                t.hour() * 60 + t.minute()
+            };
+            let mut matched_window = false;
+            for win in daily {
+                let Some(start) = win.get("start").and_then(|v| v.as_str()).and_then(parse_hhmm_minutes) else {
+                    continue;
+                };
+                let Some(end) = win.get("end").and_then(|v| v.as_str()).and_then(parse_hhmm_minutes) else {
+                    continue;
+                };
+                let in_win = if start <= end {
+                    if end == 23 * 60 + 59 {
+                        now_mins >= start && now_mins <= end
+                    } else {
+                        now_mins >= start && now_mins < end
+                    }
+                } else {
+                    now_mins >= start || now_mins < end
+                };
+                if in_win {
+                    matched_window = true;
+                    break;
+                }
+            }
+            if !matched_window {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn is_internal_or_non_chat_wb_model(id: &str, m: &serde_json::Value) -> bool {
+    let low = id.to_ascii_lowercase();
+    if low.starts_with("completion-")
+        || low.starts_with("codewise-")
+        || low.starts_with("hy4dev")
+        || low.starts_with("hy4ctrl")
+        || low.starts_with("hy4-preview-")
+        || low.starts_with("default-")
+        || matches!(low.as_str(), "wb-lite" | "quick-answer")
+        || low.contains("completion")
+    {
+        return true;
+    }
+    if let Some(tags) = m.get("tags").and_then(|v| v.as_array()) {
+        for tag in tags.iter().filter_map(|t| t.as_str()) {
+            if matches!(
+                tag,
+                "text-to-image" | "image-to-image" | "text-to-video" | "image-to-video"
+            ) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// 解析单个 WorkBuddy `local_storage` 载荷：提取官方对话模型清单、消耗速率、活动/会员徽章及说明。
+fn parse_workbuddy_models_payload(
+    payload: &serde_json::Value,
+    now_utc: chrono::DateTime<chrono::Utc>,
+) -> Vec<WorkBuddyModel> {
+    let Some(arr) = payload.get("models").and_then(|m| m.as_array()) else {
+        return Vec::new();
+    };
+    let mut by_id: std::collections::HashMap<String, &serde_json::Value> =
+        std::collections::HashMap::new();
+    for m in arr {
+        if let Some(id) = m.get("id").and_then(|v| v.as_str()) {
+            let id_s = id.trim();
+            if !id_s.is_empty() {
+                by_id.entry(id_s.to_string()).or_insert(m);
+            }
+        }
+    }
+
+    // 1. 解析生效中的促销活动（限时免费 / 夜间折扣 / 限时折扣等）
+    struct BadgeMeta {
+        priority: i64,
+        label: String,
+        color: Color32,
+        note: String,
+        override_credits: Option<String>,
+    }
+    let mut promo_map: std::collections::HashMap<String, BadgeMeta> =
+        std::collections::HashMap::new();
+    if let Some(promos) = payload.get("modelPromotions").and_then(|v| v.as_array()) {
+        for p in promos {
+            if p.get("enabled").and_then(|v| v.as_bool()) == Some(false) {
+                continue;
+            }
+            if !promotion_schedule_active(p.get("schedule"), now_utc) {
+                continue;
+            }
+            let priority = p.get("priority").and_then(|v| v.as_i64()).unwrap_or(0);
+            let label = p
+                .pointer("/badge/label")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let color = p
+                .pointer("/badge/color")
+                .and_then(|v| v.as_str())
+                .and_then(parse_wb_badge_color)
+                .unwrap_or(Color32::from_rgb(16, 185, 129));
+            let note = p
+                .pointer("/hover/textZh")
+                .or_else(|| p.pointer("/hover/textEn"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let override_credits = p
+                .pointer("/discount/discountedCredits")
+                .and_then(|v| v.as_str())
+                .and_then(format_workbuddy_credits);
+            if let Some(ids) = p.get("modelIds").and_then(|v| v.as_array()) {
+                for mid in ids.iter().filter_map(|v| v.as_str()) {
+                    let replace = promo_map
+                        .get(mid)
+                        .is_none_or(|cur| priority > cur.priority);
+                    if replace {
+                        promo_map.insert(
+                            mid.to_string(),
+                            BadgeMeta {
+                                priority,
+                                label: label.clone(),
+                                color,
+                                note: note.clone(),
+                                override_credits: override_credits.clone(),
+                            },
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. 解析模型调度等级徽章（如 订阅优先）
+    let mut tier_map: std::collections::HashMap<String, BadgeMeta> =
+        std::collections::HashMap::new();
+    if let Some(tiers) = payload.get("modelTiers").and_then(|v| v.as_array()) {
+        for t in tiers {
+            if t.get("enabled").and_then(|v| v.as_bool()) == Some(false) {
+                continue;
+            }
+            let priority = t.get("priority").and_then(|v| v.as_i64()).unwrap_or(0);
+            let label = t
+                .pointer("/badge/label")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let note = t
+                .pointer("/hover/textZh")
+                .or_else(|| t.pointer("/hover/textEn"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if label.is_empty() {
+                continue;
+            }
+            if let Some(ids) = t.get("modelIds").and_then(|v| v.as_array()) {
+                for mid in ids.iter().filter_map(|v| v.as_str()) {
+                    let replace = tier_map
+                        .get(mid)
+                        .is_none_or(|cur| priority > cur.priority);
+                    if replace {
+                        tier_map.insert(
+                            mid.to_string(),
+                            BadgeMeta {
+                                priority,
+                                label: label.clone(),
+                                color: Color32::from_rgb(217, 155, 58),
+                                note: note.clone(),
+                                override_credits: None,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. 构造有序候选模型 ID：
+    //    先放智能档位（快速 / 均衡 / 极致），再按官方 cli agent 的 models 顺序排具体对话模型，
+    //    过滤补全、生图、生视频、内部实验模型。
+    let smart_ids = ["fast-model", "balanced-model", "deep-model"];
+    let mut ordered_ids: Vec<(String, bool)> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    for sid in smart_ids {
+        if by_id.contains_key(sid) && seen.insert(sid.to_string()) {
+            ordered_ids.push((sid.to_string(), true));
+        }
+    }
+
+    let agent_model_ids: Option<Vec<String>> = payload
+        .get("agents")
+        .and_then(|v| v.as_array())
+        .and_then(|agents| {
+            agents
+                .iter()
+                .find(|a| a.get("name").and_then(|n| n.as_str()) == Some("cli"))
+                .or_else(|| agents.first())
+                .and_then(|a| a.get("models"))
+                .and_then(|m| m.as_array())
+                .map(|list| {
+                    list.iter()
+                        .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
+                        .filter(|s| !s.is_empty())
+                        .collect::<Vec<_>>()
+                })
+        })
+        .filter(|v| !v.is_empty());
+
+    let mut include_auto_at_end = false;
+    if let Some(agent_ids) = agent_model_ids {
+        for mid in agent_ids {
+            if mid == "auto" {
+                include_auto_at_end = true;
+                continue;
+            }
+            if by_id.contains_key(&mid) && seen.insert(mid.clone()) {
+                ordered_ids.push((mid, false));
+            }
+        }
+    } else {
+        for m in arr {
+            let Some(id) = m.get("id").and_then(|v| v.as_str()).map(str::trim) else {
+                continue;
+            };
+            if id.is_empty() || id == "auto" || is_internal_or_non_chat_wb_model(id, m) {
+                if id == "auto" {
+                    include_auto_at_end = true;
+                }
+                continue;
+            }
+            let has_credits = m
+                .get("credits")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| !s.trim().is_empty());
+            if has_credits && seen.insert(id.to_string()) {
+                ordered_ids.push((id.to_string(), false));
+            }
+        }
+    }
+    if include_auto_at_end && seen.insert("auto".to_string()) {
+        ordered_ids.push(("auto".to_string(), false));
+    }
+
+    let mut out = Vec::new();
+    for (id_s, is_smart_tier) in ordered_ids {
+        let Some(&m) = by_id.get(&id_s) else {
+            if id_s == "auto" {
+                out.push(WorkBuddyModel {
+                    id: "auto".into(),
+                    name: "自动选择".into(),
+                    credits: String::new(),
+                    badge_label: None,
+                    badge_color: None,
+                    is_smart_tier: false,
+                    tooltip: "auto · 由 WorkBuddy 自动选择合适的模型".into(),
+                });
+            }
+            continue;
+        };
+        let raw_name = m
+            .get("name")
+            .or_else(|| m.get("displayName"))
+            .and_then(|v| v.as_str())
+            .unwrap_or(&id_s)
+            .trim();
+        let name_s = if id_s == "auto" && raw_name.eq_ignore_ascii_case("auto") {
+            "自动选择".to_string()
+        } else if raw_name.is_empty() {
+            id_s.clone()
+        } else {
+            raw_name.to_string()
+        };
+
+        let base_credits = m
+            .get("credits")
+            .and_then(|v| v.as_str())
+            .and_then(format_workbuddy_credits);
+        let promo = promo_map.get(&id_s);
+        let tier = tier_map.get(&id_s);
+
+        let credits = promo
+            .and_then(|p| p.override_credits.clone())
+            .or_else(|| base_credits.clone())
+            .unwrap_or_default();
+
+        let (badge_label, badge_color) = if let Some(p) = promo.filter(|p| !p.label.is_empty()) {
+            (Some(p.label.clone()), Some(p.color))
+        } else if let Some(t) = tier.filter(|t| !t.label.is_empty()) {
+            (Some(t.label.clone()), Some(t.color))
+        } else {
+            (None, None)
+        };
+
+        let mut tip_lines: Vec<String> = Vec::new();
+        if credits.is_empty() {
+            tip_lines.push(format!("{name_s} ({id_s})"));
+        } else {
+            tip_lines.push(format!("{name_s} ({id_s}) · 消耗速率 {credits}"));
+        }
+        if let (Some(base), Some(p)) = (&base_credits, promo) {
+            if let Some(disc) = &p.override_credits {
+                if disc != base {
+                    tip_lines.push(format!("原消耗速率 {base} → 当前优惠 {disc}"));
+                }
+            }
+        }
+        if let Some(desc) = m
+            .get("descriptionZh")
+            .or_else(|| m.get("descriptionEn"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            tip_lines.push(desc.to_string());
+        }
+        if let Some(p) = promo.filter(|p| !p.note.is_empty()) {
+            tip_lines.push(format!("{}：{}", p.label, p.note));
+        }
+        if let Some(t) = tier.filter(|t| !t.note.is_empty()) {
+            tip_lines.push(format!("{}：{}", t.label, t.note));
+        }
+
+        out.push(WorkBuddyModel {
+            id: id_s,
+            name: name_s,
+            credits,
+            badge_label,
+            badge_color,
+            is_smart_tier,
+            tooltip: tip_lines.join("\n"),
+        });
+    }
+    out
+}
+
+/// 读取本机 WorkBuddy / 桌宠隔离目录 `local_storage/*.info` 缓存的真实可用模型列表（含消耗速率与优惠徽章）。
+fn read_cached_workbuddy_models() -> Vec<WorkBuddyModel> {
     let mut roots: Vec<PathBuf> = Vec::new();
     if let Some(wb) = workbuddy_home_dir() {
         roots.push(wb);
@@ -3788,8 +4521,9 @@ fn read_cached_workbuddy_models() -> Vec<(String, String)> {
     if let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) {
         roots.push(PathBuf::from(home).join(".workbuddy"));
     }
+    let now_utc = chrono::Utc::now();
     let mut best_ts: f64 = -1.0;
-    let mut best_models: Vec<(String, String)> = Vec::new();
+    let mut best_models: Vec<WorkBuddyModel> = Vec::new();
     for root in roots {
         let ls = root.join("local_storage");
         let Ok(rd) = std::fs::read_dir(&ls) else { continue };
@@ -3833,33 +4567,10 @@ fn read_cached_workbuddy_models() -> Vec<(String, String)> {
 
             for (ts, payload) in cands {
                 if ts > best_ts {
-                    if let Some(arr) = payload.get("models").and_then(|m| m.as_array()) {
-                        let mut parsed = Vec::new();
-                        for m in arr {
-                            if let Some(id) = m.get("id").and_then(|v| v.as_str()) {
-                                let id_s = id.trim().to_string();
-                                if id_s.is_empty() {
-                                    continue;
-                                }
-                                let name_s = m
-                                    .get("name")
-                                    .or_else(|| m.get("displayName"))
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or(&id_s)
-                                    .trim()
-                                    .to_string();
-                                if !parsed.iter().any(|(x, _)| x == &id_s) {
-                                    parsed.push((id_s, name_s));
-                                }
-                            }
-                        }
-                        if !parsed.is_empty() {
-                            if !parsed.iter().any(|(id, _)| id == "auto") {
-                                parsed.insert(0, ("auto".into(), "自动选择".into()));
-                            }
-                            best_ts = ts;
-                            best_models = parsed;
-                        }
+                    let parsed = parse_workbuddy_models_payload(payload, now_utc);
+                    if !parsed.is_empty() {
+                        best_ts = ts;
+                        best_models = parsed;
                     }
                 }
             }
@@ -4092,40 +4803,195 @@ fn draw_popup_option(
     dark: bool,
     text_primary: Color32,
 ) -> bool {
+    let width = ui.available_width().max(120.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 28.0), egui::Sense::click());
     let bg = if selected {
         if dark {
             Color32::from_rgb(36, 46, 68)
         } else {
             Color32::from_rgb(238, 244, 255)
         }
+    } else if resp.hovered() {
+        if dark {
+            Color32::from_rgb(38, 43, 54)
+        } else {
+            Color32::from_rgb(243, 245, 250)
+        }
     } else {
         Color32::TRANSPARENT
     };
-    let resp = egui::Frame::new()
-        .fill(bg)
-        .corner_radius(7.0)
-        .inner_margin(egui::Margin::symmetric(8, 5))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new(label).size(12.0).color(text_primary));
-                if selected {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(
-                            egui::RichText::new("✓")
-                                .size(12.0)
-                                .strong()
-                                .color(Color32::from_rgb(59, 130, 246)),
-                        );
-                    });
-                }
-            });
-        })
-        .response
-        .interact(egui::Sense::click())
-        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    let p = ui.painter();
+    if bg != Color32::TRANSPARENT {
+        p.rect_filled(rect, 7.0, bg);
+    }
+    let text_g = p.layout_no_wrap(
+        label.to_string(),
+        egui::FontId::proportional(12.0),
+        text_primary,
+    );
+    let cy = rect.center().y;
+    p.galley(
+        Pos2::new(rect.left() + 8.0, cy - text_g.size().y * 0.5),
+        text_g,
+        text_primary,
+    );
+    if selected {
+        let chk_col = Color32::from_rgb(59, 130, 246);
+        let chk = p.layout_no_wrap("✓".to_string(), egui::FontId::proportional(12.0), chk_col);
+        p.galley(
+            Pos2::new(rect.right() - 8.0 - chk.size().x, cy - chk.size().y * 0.5),
+            chk,
+            chk_col,
+        );
+    }
     ui.add_space(2.0);
-    resp.clicked()
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+}
+
+/// WorkBuddy 模型下拉选项行：左侧名称 + 优惠/等级徽章，右侧固定对齐消耗速率（如 `0.11x`）与选中勾选。
+fn draw_workbuddy_model_option(
+    ui: &mut egui::Ui,
+    model: &WorkBuddyModel,
+    selected: bool,
+    dark: bool,
+    text_primary: Color32,
+    text_secondary: Color32,
+) -> bool {
+    let width = ui.available_width().max(240.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 30.0), egui::Sense::click());
+    let hovered = resp.hovered();
+    let bg = if selected {
+        if dark {
+            Color32::from_rgb(44, 49, 60)
+        } else {
+            Color32::from_rgb(236, 242, 255)
+        }
+    } else if hovered {
+        if dark {
+            Color32::from_rgb(38, 42, 52)
+        } else {
+            Color32::from_rgb(243, 245, 250)
+        }
+    } else {
+        Color32::TRANSPARENT
+    };
+    let p = ui.painter();
+    if bg != Color32::TRANSPARENT {
+        p.rect_filled(rect, 7.5, bg);
+    }
+
+    let cy = rect.center().y;
+
+    // 右侧固定对齐列：最右 18px 留给勾选符号 ✓，紧邻左侧为消耗速率（如 0.15x / 0.00x / 0.69x）
+    let check_right = rect.right() - 8.0;
+    let rate_right = rect.right() - 26.0;
+    if selected {
+        let chk_col = Color32::from_rgb(16, 185, 129);
+        let chk = p.layout_no_wrap("✓".to_string(), egui::FontId::proportional(12.5), chk_col);
+        p.galley(
+            Pos2::new(check_right - chk.size().x, cy - chk.size().y * 0.5),
+            chk,
+            chk_col,
+        );
+    }
+
+    let mut left_max_x = rate_right - 8.0;
+    if !model.credits.is_empty() {
+        let is_free = model.credits == "0.00x";
+        let rate_col = if is_free {
+            Color32::from_rgb(16, 185, 129)
+        } else if selected {
+            text_primary
+        } else {
+            text_secondary
+        };
+        let rate_g = p.layout_no_wrap(
+            model.credits.clone(),
+            egui::FontId::monospace(11.5),
+            rate_col,
+        );
+        let rate_x = rate_right - rate_g.size().x;
+        p.galley(
+            Pos2::new(rate_x, cy - rate_g.size().y * 0.5),
+            rate_g,
+            rate_col,
+        );
+        left_max_x = (rate_x - 8.0).max(rect.left() + 60.0);
+    }
+
+    // 左侧：模型名称 + 可选徽章胶囊（限时免费 / 夜间折扣 / 订阅优先）
+    let mut cursor_x = rect.left() + 9.0;
+    let badge_reserve = if let Some(lbl) = &model.badge_label {
+        let g = p.layout_no_wrap(lbl.clone(), egui::FontId::proportional(10.0), Color32::WHITE);
+        g.size().x + 18.0
+    } else {
+        0.0
+    };
+    let name_max_w = (left_max_x - cursor_x - badge_reserve).max(48.0);
+    let name_g = p.layout_no_wrap(
+        model.name.clone(),
+        egui::FontId::proportional(12.5),
+        text_primary,
+    );
+    let name_w = name_g.size().x;
+    let name_h = name_g.size().y;
+    let name_clip = Rect::from_min_max(
+        Pos2::new(cursor_x, rect.top()),
+        Pos2::new((cursor_x + name_max_w).min(left_max_x), rect.bottom()),
+    );
+    p.with_clip_rect(name_clip).galley(
+        Pos2::new(cursor_x, cy - name_h * 0.5),
+        name_g,
+        text_primary,
+    );
+    cursor_x += name_w.min(name_max_w) + 6.0;
+
+    if let Some(lbl) = &model.badge_label {
+        let accent = model
+            .badge_color
+            .unwrap_or(Color32::from_rgb(16, 185, 129));
+        let badge_g = p.layout_no_wrap(lbl.clone(), egui::FontId::proportional(10.0), accent);
+        let bw = badge_g.size().x + 10.0;
+        let bh = 17.0;
+        if cursor_x + bw <= left_max_x + 2.0 {
+            let b_rect = Rect::from_min_size(Pos2::new(cursor_x, cy - bh * 0.5), Vec2::new(bw, bh));
+            let fill = Color32::from_rgba_unmultiplied(
+                accent.r(),
+                accent.g(),
+                accent.b(),
+                if dark { 34 } else { 26 },
+            );
+            let stroke = Color32::from_rgba_unmultiplied(
+                accent.r(),
+                accent.g(),
+                accent.b(),
+                if dark { 125 } else { 140 },
+            );
+            p.rect_filled(b_rect, 8.5, fill);
+            p.rect_stroke(
+                b_rect,
+                8.5,
+                egui::Stroke::new(0.9_f32, stroke),
+                egui::StrokeKind::Inside,
+            );
+            p.galley(
+                Pos2::new(
+                    b_rect.center().x - badge_g.size().x * 0.5,
+                    b_rect.center().y - badge_g.size().y * 0.5,
+                ),
+                badge_g,
+                accent,
+            );
+        }
+    }
+
+    ui.add_space(2.0);
+    let resp = if model.tooltip.is_empty() {
+        resp
+    } else {
+        resp.on_hover_text(&model.tooltip)
+    };
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
 }
 
 /// 仿 Codex 输入框右下角圆形声波语音通话按钮（全矢量绘制，无缺字方块风险）。
@@ -4349,5 +5215,215 @@ mod dsh_tests {
         if let Some(ws) = resolve_dsh_workspace("") {
             assert!(!path_contains_temp_dir(&ws, &std::env::temp_dir()));
         }
+    }
+
+    #[test]
+    fn workbuddy_version_sorting_and_activation_record_parsing() {
+        assert_eq!(
+            parse_workbuddy_activation_version("WB-ACTIVATION-1\n1\nhealthy\n5.12.3\n-\n0\n"),
+            Some("5.12.3".to_string())
+        );
+        assert_eq!(parse_workbuddy_activation_version("no-version-here"), None);
+
+        let mut vers = vec!["5.9.1", "5.12.3", "5.10.0", "10.0.1"];
+        vers.sort_by(|a, b| compare_version_names_desc(a, b));
+        assert_eq!(vers, vec!["10.0.1", "5.12.3", "5.10.0", "5.9.1"]);
+
+        let mut node_vers = vec!["22.9.0-1", "22.23.4-6", "20.18.0"];
+        node_vers.sort_by(|a, b| compare_version_names_desc(a, b));
+        assert_eq!(node_vers, vec!["22.23.4-6", "22.9.0-1", "20.18.0"]);
+    }
+
+    #[test]
+    fn resolve_workbuddy_cli_supports_versioned_and_legacy_layouts() {
+        struct TempDirGuard(PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let unique = format!(
+            "daozai-wb-resolve-test-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        );
+        let base = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(&base).unwrap();
+        let _guard = TempDirGuard(base.clone());
+
+        let write_cli = |root: &Path| {
+            let p = root
+                .join("resources")
+                .join("app.asar.unpacked")
+                .join("cli")
+                .join("dist")
+                .join("codebuddy-lite-wb.mjs");
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, "// mock cli").unwrap();
+            p
+        };
+
+        // 1. 旧版扁平布局
+        let legacy_root = base.join("legacy-wb");
+        let legacy_cli = write_cli(&legacy_root);
+        assert_eq!(find_workbuddy_cli_in_root(&legacy_root), Some(legacy_cli.clone()));
+
+        // 2. 新版 versions/<ver>/ 布局：按语义版本号选最高版本（5.12.3 > 5.9.1）
+        let versioned_root = base.join("versioned-wb");
+        let v_old = write_cli(&versioned_root.join("versions").join("5.9.1"));
+        let v_new = write_cli(&versioned_root.join("versions").join("5.12.3"));
+        assert_eq!(find_workbuddy_cli_in_root(&versioned_root), Some(v_new.clone()));
+
+        // 3. activation.record 指定活跃版本时优先命中活跃版本
+        std::fs::write(
+            versioned_root.join("activation.record"),
+            "WB-ACTIVATION-1\n1\nhealthy\n5.9.1\n-\n0\n",
+        )
+        .unwrap();
+        assert_eq!(find_workbuddy_cli_in_root(&versioned_root), Some(v_old.clone()));
+
+        // 4. 自动探测传 roots、自定义引号路径、目录路径与无效路径报错
+        let (_, args) =
+            resolve_workbuddy_cmd_with_roots("", &[versioned_root.clone()], &[]).unwrap();
+        assert_eq!(args, vec![v_old.to_string_lossy().to_string()]);
+
+        let quoted_dir = format!("\"{}\"", legacy_root.display());
+        let (_, args2) = resolve_workbuddy_cmd_with_roots(&quoted_dir, &[], &[]).unwrap();
+        assert_eq!(args2, vec![legacy_cli.to_string_lossy().to_string()]);
+
+        let missing = base.join("non-existent").join("codebuddy-lite-wb.mjs");
+        assert!(resolve_workbuddy_cmd_with_roots(&missing.to_string_lossy(), &[], &[]).is_err());
+    }
+
+    #[test]
+    fn installed_workbuddy_cli_auto_detects_and_passes_self_test() {
+        let Ok((_, args)) = resolve_workbuddy_cmd("") else {
+            return;
+        };
+        if let Some(script) = args.first() {
+            assert!(Path::new(script).is_file(), "resolved script should exist: {script}");
+        }
+        let prof = DshProviderProfile::default();
+        let msg = test_workbuddy_blocking(&prof).expect("installed WorkBuddy CLI self-test should succeed");
+        assert!(msg.contains("WorkBuddy"), "unexpected self-test output: {msg}");
+    }
+
+    #[test]
+    fn workbuddy_credits_formatting_and_model_payload_parsing() {
+        assert_eq!(format_workbuddy_credits("x0.15"), Some("0.15x".into()));
+        assert_eq!(format_workbuddy_credits("x0.00"), Some("0.00x".into()));
+        assert_eq!(format_workbuddy_credits("0x"), Some("0.00x".into()));
+        assert_eq!(format_workbuddy_credits("0.50x"), Some("0.50x".into()));
+        assert_eq!(format_workbuddy_credits("x1.62"), Some("1.62x".into()));
+        assert_eq!(format_workbuddy_credits(""), None);
+
+        let payload = serde_json::json!({
+            "agents": [{
+                "name": "cli",
+                "models": ["auto", "hy4std", "hy4flash-free", "deepseek-v4.1-flash", "glm-5.4"]
+            }],
+            "models": [
+                { "id": "auto", "name": "Auto" },
+                { "id": "hy4std", "name": "Hy4", "credits": "x0.29", "descriptionZh": "最新旗舰" },
+                { "id": "hy4flash-free", "name": "Hy4 flash", "credits": "x0.00" },
+                { "id": "deepseek-v4.1-flash", "name": "DeepSeek-V4.1-Flash", "credits": "x0.11" },
+                { "id": "glm-5.4", "name": "GLM-5.4", "credits": "x0.69" },
+                { "id": "fast-model", "name": "快速", "credits": "x0.15" },
+                { "id": "balanced-model", "name": "均衡", "credits": "x0.50" },
+                { "id": "deep-model", "name": "极致", "credits": "x1.00" },
+                { "id": "completion-gf", "name": "completion-gf" },
+                { "id": "kling-video-v3", "name": "Kling-Video-V3", "tags": ["text-to-video"] }
+            ],
+            "modelPromotions": [
+                {
+                    "id": "expired-free",
+                    "enabled": true,
+                    "priority": 200,
+                    "modelIds": ["hy4flash-free"],
+                    "badge": { "label": "已过期", "color": "#009273" },
+                    "schedule": { "validFrom": "2026-11-01T00:00:00+08:00", "validUntil": "2026-12-01T00:00:00+08:00" }
+                },
+                {
+                    "id": "active-free",
+                    "enabled": true,
+                    "priority": 200,
+                    "modelIds": ["hy4flash-free"],
+                    "badge": { "label": "限时免费", "color": "#FF0000" },
+                    "discount": { "discountedCredits": "0x", "displayMode": "replace" },
+                    "schedule": { "validFrom": "2026-12-01T00:00:00+08:00", "validUntil": "2027-01-01T00:00:00+08:00" }
+                },
+                {
+                    "id": "ds-night",
+                    "enabled": true,
+                    "priority": 50,
+                    "modelIds": ["deepseek-v4.1-flash"],
+                    "badge": { "label": "夜间折扣", "color": "#009273" },
+                    "schedule": { "timezone": "Asia/Shanghai", "daily": [{ "start": "0:00", "end": "23:59" }] }
+                }
+            ],
+            "modelTiers": [
+                {
+                    "id": "tier-standard",
+                    "enabled": true,
+                    "priority": 20,
+                    "modelIds": ["glm-5.4"],
+                    "badge": { "label": "订阅优先" }
+                }
+            ]
+        });
+
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-10T17:30:00+08:00")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let parsed = parse_workbuddy_models_payload(&payload, now);
+
+        let ids: Vec<&str> = parsed.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "fast-model",
+                "balanced-model",
+                "deep-model",
+                "hy4std",
+                "hy4flash-free",
+                "deepseek-v4.1-flash",
+                "glm-5.4",
+                "auto"
+            ]
+        );
+        // 内部补全与视频模型必须被过滤
+        assert!(!ids.contains(&"completion-gf"));
+        assert!(!ids.contains(&"kling-video-v3"));
+
+        assert!(parsed[0].is_smart_tier);
+        assert_eq!(parsed[0].credits, "0.15x");
+        assert_eq!(parsed[2].credits, "1.00x");
+
+        let hy4_free = parsed.iter().find(|m| m.id == "hy4flash-free").unwrap();
+        assert_eq!(hy4_free.credits, "0.00x");
+        assert_eq!(hy4_free.badge_label.as_deref(), Some("限时免费"));
+
+        let ds = parsed.iter().find(|m| m.id == "deepseek-v4.1-flash").unwrap();
+        assert_eq!(ds.credits, "0.11x");
+        assert_eq!(ds.badge_label.as_deref(), Some("夜间折扣"));
+
+        let glm = parsed.iter().find(|m| m.id == "glm-5.4").unwrap();
+        assert_eq!(glm.credits, "0.69x");
+        assert_eq!(glm.badge_label.as_deref(), Some("订阅优先"));
+    }
+
+    #[test]
+    fn cached_workbuddy_models_include_rates_and_filter_non_chat_entries() {
+        let models = read_cached_workbuddy_models();
+        if models.is_empty() {
+            return;
+        }
+        assert!(
+            !models.iter().any(|m| m.id == "completion-gf" || m.id == "kling-video-v3"),
+            "非对话模型不应出现在下拉列表中"
+        );
+        let rated_count = models.iter().filter(|m| m.credits.ends_with('x')).count();
+        assert!(rated_count >= 5, "应提取出真实消耗速率，实际仅 {rated_count} 项");
     }
 }

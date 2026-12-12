@@ -6,6 +6,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, Pos2, Rect, TextureHandle, Vec2};
@@ -15,12 +16,16 @@ const CANVAS_W: f32 = 640.0;
 const CANVAS_H: f32 = 360.0;
 const DEFAULT_SCALE: f32 = 0.72; // 640 * 0.72 = 460.8px, 360 * 0.72 = 259.2px
 const DEFAULT_BODY_BOX: [f32; 4] = [212.0, 60.0, 428.0, 330.0];
+// 像素级命中阈值：过滤纯透明背景与 WebP 压缩边缘噪点，仅对真实可见角色像素响应交互
+const ALPHA_HIT_THRESHOLD: u8 = 24;
 // 左右屏边碰撞内收（逻辑 640×360 画布像素），让衣摆/发梢真正贴到屏边再反弹
 const WALL_EDGE_INSET: f32 = 16.0;
-// 自动贴边吸附阈值（逻辑 640×360 画布像素）与左右探头角度/内收比例
+// 自动贴边吸附阈值（逻辑 640×360 画布像素）与贴边隐藏/探头比例
 const EDGE_SNAP_MARGIN: f32 = 56.0;
 const EDGE_PEEK_ANGLE_DEG: f32 = 45.0;
-const EDGE_PEEK_TUCK_RATIO: f32 = 0.24;
+const EDGE_PEEK_TUCK_RATIO: f32 = 0.48;
+const EDGE_TOP_TUCK_RATIO: f32 = 0.50;
+const EDGE_PEEK_HOLD_SECS: f32 = 2.0;
 
 // ---- 1:1 对齐 pet/physics.py 物理常量 ----
 const GRAVITY: f32 = 1400.0;
@@ -102,13 +107,90 @@ impl DockedEdge {
     }
 }
 
+/// 位压缩的逐像素不透明掩码（1 bit / pixel），用于桌宠透明区域精准穿透与实体命中判定。
+#[derive(Clone, Debug)]
+struct AlphaMask {
+    width: u32,
+    height: u32,
+    bits: Vec<u8>,
+}
+
+impl AlphaMask {
+    fn from_rgba(rgba: &image::RgbaImage, threshold: u8) -> Self {
+        let width = rgba.width();
+        let height = rgba.height();
+        let total = (width as usize).saturating_mul(height as usize);
+        let mut bits = vec![0u8; total.div_ceil(8)];
+        for (idx, px) in rgba.pixels().enumerate() {
+            if px[3] >= threshold {
+                bits[idx >> 3] |= 1u8 << (idx & 7);
+            }
+        }
+        Self {
+            width,
+            height,
+            bits,
+        }
+    }
+
+    fn is_opaque(&self, x: u32, y: u32) -> bool {
+        if x >= self.width || y >= self.height {
+            return false;
+        }
+        let idx = (y as usize) * (self.width as usize) + (x as usize);
+        (self.bits[idx >> 3] & (1u8 << (idx & 7))) != 0
+    }
+
+    /// 将窗口局部逻辑坐标 `local_pos` 按旋转、缩放与水平翻转反算回原图像素，判断是否落在可见角色像素上。
+    fn hit_test(
+        &self,
+        local_pos: Pos2,
+        draw_rect: Rect,
+        rot_pivot: Pos2,
+        angle_rad: f32,
+        flip_x: bool,
+    ) -> bool {
+        if self.width == 0
+            || self.height == 0
+            || draw_rect.width() <= 0.0
+            || draw_rect.height() <= 0.0
+            || !local_pos.x.is_finite()
+            || !local_pos.y.is_finite()
+        {
+            return false;
+        }
+        let unrotated = if angle_rad.abs() > 1e-4 {
+            rotate_point_around(local_pos, rot_pivot, -angle_rad)
+        } else {
+            local_pos
+        };
+        if !draw_rect.contains(unrotated) {
+            return false;
+        }
+        let mut u = ((unrotated.x - draw_rect.left()) / draw_rect.width()).clamp(0.0, 1.0);
+        let v = ((unrotated.y - draw_rect.top()) / draw_rect.height()).clamp(0.0, 1.0);
+        if flip_x {
+            u = 1.0 - u;
+        }
+        let px = ((u * self.width as f32).floor() as i32).clamp(0, self.width as i32 - 1) as u32;
+        let py = ((v * self.height as f32).floor() as i32).clamp(0, self.height as i32 - 1) as u32;
+        self.is_opaque(px, py)
+    }
+}
+
+#[derive(Clone)]
+struct FrameAsset {
+    tex: TextureHandle,
+    alpha: Arc<AlphaMask>,
+}
+
 struct ActiveClip {
     category: String,
     frames: Vec<PathBuf>,
     frame_idx: usize,
     frame_acc: f32,
     looping: bool,
-    cache: HashMap<usize, TextureHandle>,
+    cache: HashMap<usize, FrameAsset>,
 }
 
 impl ActiveClip {
@@ -123,18 +205,19 @@ impl ActiveClip {
         }
     }
 
-    fn current_texture(&mut self, ctx: &egui::Context, char_id: &str) -> Option<TextureHandle> {
+    fn current_asset(&mut self, ctx: &egui::Context, char_id: &str) -> Option<FrameAsset> {
         if self.frames.is_empty() {
             return None;
         }
         let idx = self.frame_idx % self.frames.len();
-        if let Some(tex) = self.cache.get(&idx) {
-            return Some(tex.clone());
+        if let Some(asset) = self.cache.get(&idx) {
+            return Some(asset.clone());
         }
         let path = &self.frames[idx];
         let bytes = std::fs::read(path).ok()?;
         let img = image::load_from_memory(&bytes).ok()?;
         let rgba = img.to_rgba8();
+        let alpha = Arc::new(AlphaMask::from_rgba(&rgba, ALPHA_HIT_THRESHOLD));
         let size = [rgba.width() as usize, rgba.height() as usize];
         let color_img = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
         let tex = ctx.load_texture(
@@ -142,6 +225,7 @@ impl ActiveClip {
             color_img,
             egui::TextureOptions::LINEAR,
         );
+        let asset = FrameAsset { tex, alpha };
         // 仅保留当前帧前后少量滑窗纹理（最多 8 帧），避免 200+ 帧全量常驻导致 200MB+ 显存飙升与批量释放卡顿
         if self.cache.len() >= 8 {
             let total = self.frames.len();
@@ -153,8 +237,8 @@ impl ActiveClip {
                 self.cache.clear();
             }
         }
-        self.cache.insert(idx, tex.clone());
-        Some(tex)
+        self.cache.insert(idx, asset.clone());
+        Some(asset)
     }
 
     /// 推进帧动画；非循环动画播完返回 true。
@@ -202,25 +286,33 @@ pub struct DesktopPet {
     pub characters: Vec<CharacterMeta>,
     pub chars_dir: Option<PathBuf>,
     pub costumes: Vec<CostumeMeta>,
-    costume_tex_cache: HashMap<(String, String), TextureHandle>,
+    costume_tex_cache: HashMap<(String, String), FrameAsset>,
     active_costume: Option<ActiveCostume>,
     chat_was_busy: bool,
     dialogue_mode: String, // "whale_maid" | "legacy"
     active_char_id: String,
     clip: Option<ActiveClip>,
     mode: PetMode,
-    // 2D 物理状态（屏幕坐标：窗口左上角）
+    // 2D 物理状态（物理虚拟屏坐标：窗口左上角，多屏与混 DPI 统一连续坐标）
     pos: Pos2,
     vel: Vec2,
-    dragging_offset: Vec2,
+    dragging_offset_logical: Vec2,
     drag_trail: VecDeque<(Instant, Pos2)>,
-    // 弹弓蓄力状态（1:1 对齐 sprite_slingshot.py）
+    // 弹弓蓄力状态（物理虚拟屏坐标，1:1 对齐 sprite_slingshot.py）
     sling_anchor_pos: Pos2,
     sling_anchor_cursor: Pos2,
     sling_cursor: Pos2,
     sling_pull: Vec2,
+    lbtn_was_down: bool,
     rbtn_was_down: bool,
     esc_was_down: bool,
+    // 透明区动态鼠标穿透状态
+    mouse_passthrough: bool,
+    last_cmd_passthrough: Option<bool>,
+    foreign_pointer_down: bool,
+    pointer_pressed_on_pet: bool,
+    context_menu_open: bool,
+    pet_hwnd: Option<isize>,
     // 行为机
     wander_dir: f32,
     wander_until: Option<Instant>,
@@ -228,10 +320,11 @@ pub struct DesktopPet {
     // 碰撞 / 弹弓挤压形变
     squish_x: f32,
     squish_y: f32,
-    // 自动贴边状态（贴上边旋转 180°，贴左右边 ±45° 探头，贴下边站立）
+    // 自动贴边状态（贴上边旋转 180° 藏入顶边，贴左右边 ±45° 藏边探头，悬停/点击滑出）
     docked_edge: Option<DockedEdge>,
     dock_angle_deg: f32,
     dock_target_pos: Option<Pos2>,
+    dock_peek_out_until: Option<Instant>,
     dock_save_pending: bool,
     // 气泡与状态联动
     bubble_text: String,
@@ -242,6 +335,9 @@ pub struct DesktopPet {
     rng_counter: usize,
     placed: bool,
     last_win_size: Vec2,
+    last_vp_ppp: f32,
+    overlay_last_bounds: Option<Rect>,
+    overlay_last_ppp: f32,
     pub observed_pos: Option<[f32; 2]>,
 }
 
@@ -273,14 +369,21 @@ impl DesktopPet {
             mode: PetMode::Idle,
             pos: Pos2::new(1120.0, 520.0),
             vel: Vec2::ZERO,
-            dragging_offset: Vec2::ZERO,
+            dragging_offset_logical: Vec2::ZERO,
             drag_trail: VecDeque::with_capacity(32),
             sling_anchor_pos: Pos2::ZERO,
             sling_anchor_cursor: Pos2::ZERO,
             sling_cursor: Pos2::ZERO,
             sling_pull: Vec2::ZERO,
+            lbtn_was_down: false,
             rbtn_was_down: false,
             esc_was_down: false,
+            mouse_passthrough: true,
+            last_cmd_passthrough: None,
+            foreign_pointer_down: false,
+            pointer_pressed_on_pet: false,
+            context_menu_open: false,
+            pet_hwnd: None,
             wander_dir: 1.0,
             wander_until: None,
             next_behavior_at: now + Duration::from_secs(12),
@@ -289,6 +392,7 @@ impl DesktopPet {
             docked_edge: None,
             dock_angle_deg: 0.0,
             dock_target_pos: None,
+            dock_peek_out_until: None,
             dock_save_pending: false,
             bubble_text: String::new(),
             bubble_until: None,
@@ -298,6 +402,9 @@ impl DesktopPet {
             rng_counter: 0,
             placed: false,
             last_win_size: Vec2::ZERO,
+            last_vp_ppp: 0.0,
+            overlay_last_bounds: None,
+            overlay_last_ppp: 0.0,
             observed_pos: None,
         }
     }
@@ -518,15 +625,15 @@ impl DesktopPet {
         Some(lines[idx].clone())
     }
 
-    fn load_costume_texture(
+    fn load_costume_asset(
         &mut self,
         ctx: &egui::Context,
         char_id: &str,
         pose: &str,
-    ) -> Option<TextureHandle> {
+    ) -> Option<FrameAsset> {
         let key = (char_id.to_string(), pose.to_string());
-        if let Some(tex) = self.costume_tex_cache.get(&key) {
-            return Some(tex.clone());
+        if let Some(asset) = self.costume_tex_cache.get(&key) {
+            return Some(asset.clone());
         }
         let meta = self.costumes.iter().find(|c| c.id == char_id)?;
         let mut chain: Vec<String> = vec![pose.to_string()];
@@ -560,6 +667,7 @@ impl DesktopPet {
                     continue;
                 };
                 let rgba = img.to_rgba8();
+                let alpha = Arc::new(AlphaMask::from_rgba(&rgba, ALPHA_HIT_THRESHOLD));
                 let size = [rgba.width() as usize, rgba.height() as usize];
                 let color_img = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
                 let tex = ctx.load_texture(
@@ -567,8 +675,9 @@ impl DesktopPet {
                     color_img,
                     egui::TextureOptions::LINEAR,
                 );
-                self.costume_tex_cache.insert(key, tex.clone());
-                return Some(tex);
+                let asset = FrameAsset { tex, alpha };
+                self.costume_tex_cache.insert(key, asset.clone());
+                return Some(asset);
             }
         }
         None
@@ -649,7 +758,7 @@ impl DesktopPet {
         }
     }
 
-    fn estimate_release_velocity(&self) -> Vec2 {
+    fn estimate_release_velocity(&self, dpi_scale: f32) -> Vec2 {
         let now = Instant::now();
         let Some((last_t, last_p)) = self.drag_trail.back().copied() else {
             return Vec2::ZERO;
@@ -670,33 +779,35 @@ impl DesktopPet {
         if dt < 0.015 {
             return Vec2::ZERO;
         }
+        let scale = sanitize_ppp(dpi_scale);
         let raw = (last_p - first_p) / dt;
         let speed = raw.length();
-        if speed < DEAD_ZONE_SPEED {
+        if speed < DEAD_ZONE_SPEED * scale {
             return Vec2::ZERO;
         }
-        let clamped = soft_clamp_speed(speed, MAX_THROW_SPEED);
+        let clamped = soft_clamp_speed(speed, MAX_THROW_SPEED * scale);
         raw * (clamped / speed)
     }
 
-    // ---- 弹弓蓄力会话控制（1:1 对齐 sprite_slingshot.py） ----
-    fn enter_slingshot(&mut self, cursor: Pos2) {
+    // ---- 弹弓蓄力会话控制（1:1 对齐 sprite_slingshot.py，统一物理虚拟屏坐标） ----
+    fn enter_slingshot(&mut self, cursor_phys: Pos2) {
         self.mode = PetMode::SlingshotAim;
         self.vel = Vec2::ZERO;
         self.docked_edge = None;
         self.dock_target_pos = None;
+        self.dock_peek_out_until = None;
         self.sling_anchor_pos = self.pos;
-        self.sling_anchor_cursor = cursor;
-        self.sling_cursor = cursor;
+        self.sling_anchor_cursor = cursor_phys;
+        self.sling_cursor = cursor_phys;
         self.sling_pull = Vec2::ZERO;
         self.drag_trail.clear();
         self.say("弹弓蓄力中… 松左键发射 / 右键或Esc取消", 3);
     }
 
-    fn update_slingshot(&mut self, cursor: Pos2, eff_scale: f32) {
-        self.sling_cursor = cursor;
-        let mut pull = self.sling_anchor_cursor - cursor;
-        let max_d = SLINGSHOT_MAX_DISTANCE * eff_scale;
+    fn update_slingshot(&mut self, cursor_phys: Pos2, eff_scale: f32, dpi_scale: f32) {
+        self.sling_cursor = cursor_phys;
+        let mut pull = self.sling_anchor_cursor - cursor_phys;
+        let max_d = SLINGSHOT_MAX_DISTANCE * eff_scale * sanitize_ppp(dpi_scale);
         let len = pull.length();
         if len > max_d && len > 1e-6 {
             pull *= max_d / len;
@@ -709,14 +820,14 @@ impl DesktopPet {
         self.pos = self.sling_anchor_pos;
     }
 
-    fn cancel_slingshot(&mut self, resume_drag: bool, cursor: Pos2) {
+    fn cancel_slingshot(&mut self, resume_drag: bool, cursor_phys: Pos2, vp_ppp: f32) {
         let had_pull = self.sling_pull.length() > 2.0;
         self.pos = self.sling_anchor_pos;
         self.vel = Vec2::ZERO;
         self.sling_pull = Vec2::ZERO;
         if resume_drag {
             self.mode = PetMode::Dragging;
-            self.dragging_offset = cursor - self.pos;
+            self.dragging_offset_logical = (cursor_phys - self.pos) / sanitize_ppp(vp_ppp);
             self.drag_trail.clear();
             self.drag_trail.push_back((Instant::now(), self.pos));
             self.say("取消蓄力，继续拖拽", 2);
@@ -731,15 +842,22 @@ impl DesktopPet {
         }
     }
 
-    fn fire_slingshot(&mut self, eff_scale: f32) -> bool {
+    fn fire_slingshot(&mut self, eff_scale: f32, dpi_scale: f32) -> bool {
+        let scale = sanitize_ppp(dpi_scale);
         let dist = self.sling_pull.length();
-        let min_d = SLINGSHOT_MIN_DISTANCE * eff_scale;
-        let max_d = SLINGSHOT_MAX_DISTANCE * eff_scale;
+        let min_d = SLINGSHOT_MIN_DISTANCE * eff_scale * scale;
+        let max_d = SLINGSHOT_MAX_DISTANCE * eff_scale * scale;
         if dist < min_d {
-            self.cancel_slingshot(false, self.sling_cursor);
+            self.cancel_slingshot(false, self.sling_cursor, scale);
             return false;
         }
-        let speed = slingshot_speed(dist, min_d, max_d, MAX_THROW_SPEED);
+        let speed = slingshot_speed_scaled(
+            dist,
+            min_d,
+            max_d,
+            SLINGSHOT_BASE_SPEED * scale,
+            MAX_THROW_SPEED * scale,
+        );
         let dir = self.sling_pull / dist.max(1e-6);
         self.pos = self.sling_anchor_pos;
         self.vel = dir * speed;
@@ -760,7 +878,8 @@ impl DesktopPet {
         eff_scale: f32,
         body_box: [f32; 4],
         island_rect: Option<Rect>,
-        ppp: f32,
+        monitors: &[MonitorArea],
+        vp_ppp: f32,
     ) {
         // 非弹弓蓄力期：挤压形变弹性回弹
         if self.mode != PetMode::SlingshotAim {
@@ -768,8 +887,22 @@ impl DesktopPet {
             self.squish_y += (1.0 - self.squish_y) * (12.0 * dt).min(1.0);
         }
 
-        // 自动贴边姿态角平滑过渡（贴上边旋转 180°，贴左右边 ±45° 探头，脱边回 0°）
-        let target_angle = self.docked_edge.map_or(0.0, DockedEdge::target_angle_deg);
+        let vp_scale = sanitize_ppp(vp_ppp);
+        let approx_body = body_rect_phys(self.pos, body_box, eff_scale * vp_scale);
+        let cur_mon = monitor_for_point(monitors, approx_body.center());
+        let dock_peeking_out = self
+            .dock_peek_out_until
+            .is_some_and(|u| Instant::now() < u);
+        if !dock_peeking_out {
+            self.dock_peek_out_until = None;
+        }
+
+        // 自动贴边姿态角平滑过渡（贴上边旋转 180°，贴左右边藏边 ±45° / 悬停滑出回 0°，脱边回 0°）
+        let target_angle = match self.docked_edge {
+            Some(DockedEdge::Left | DockedEdge::Right) if dock_peeking_out => 0.0,
+            Some(e) => e.target_angle_deg(),
+            None => 0.0,
+        };
         let angle_diff = target_angle - self.dock_angle_deg;
         if angle_diff.abs() < 0.25 {
             self.dock_angle_deg = target_angle;
@@ -777,56 +910,105 @@ impl DesktopPet {
             self.dock_angle_deg += angle_diff * (14.0 * dt).min(1.0);
         }
 
-        // 自动贴边磁吸平滑滑入目标位
-        if let Some(target) = self.dock_target_pos {
-            if matches!(
-                self.mode,
-                PetMode::Idle | PetMode::ClickReact | PetMode::RandomAct
-            ) {
+        // 自动贴边磁吸与贴边隐藏/悬停滑出平滑过渡（按当前所在显示器工作区与 DPI 计算）
+        if matches!(
+            self.mode,
+            PetMode::Idle | PetMode::ClickReact | PetMode::RandomAct
+        ) {
+            if let Some(edge @ (DockedEdge::Top | DockedEdge::Left | DockedEdge::Right)) =
+                self.docked_edge
+            {
+                let mon_body = body_rect_phys(self.pos, body_box, eff_scale * cur_mon.scale);
+                if edge_is_shared_for_dock(monitors, &cur_mon, edge, mon_body) {
+                    // 若新接入了相邻显示器导致该边变为屏幕拼接共享边，自动脱边以免卡在屏缝里
+                    self.docked_edge = None;
+                    self.dock_target_pos = None;
+                    self.dock_peek_out_until = None;
+                } else {
+                    let tucked = !dock_peeking_out;
+                    let desired = snap_target_pos_with_tuck(
+                        edge,
+                        self.pos,
+                        cur_mon.work,
+                        body_box,
+                        eff_scale,
+                        cur_mon.scale,
+                        tucked,
+                    );
+                    if (desired - self.pos).length_sq() > 1.0 {
+                        self.dock_target_pos = Some(desired);
+                    }
+                }
+            }
+            if let Some(target) = self.dock_target_pos {
                 let delta = target - self.pos;
-                if delta.length_sq() <= 0.36 {
+                if delta.length_sq() <= 1.0 {
                     self.pos = target;
                     self.dock_target_pos = None;
-                    self.dock_save_pending = true;
+                    if !dock_peeking_out {
+                        self.dock_save_pending = true;
+                    }
                 } else {
-                    self.pos += delta * (16.0 * dt).min(1.0);
+                    self.pos += delta * (14.0 * dt).min(1.0);
                 }
-            } else {
-                self.dock_target_pos = None;
+            } else if self.docked_edge.is_none()
+                && monitor_containing_point(monitors, approx_body.center()).is_none()
+            {
+                // 若所在外接显示器被拔掉，自动拉回最近可用显示器的可见工作区内
+                self.pos = clamp_initial_pos(
+                    self.pos,
+                    cur_mon.work,
+                    body_box,
+                    eff_scale * cur_mon.scale,
+                );
+                self.dock_save_pending = true;
             }
+        } else {
+            self.dock_target_pos = None;
         }
-
-        let area = work_area_rect(ppp);
-        let body_l = body_box[0] * eff_scale;
-        let body_t = body_box[1] * eff_scale;
-        let body_r = body_box[2] * eff_scale;
-        let body_b = body_box[3] * eff_scale;
-        let wall_inset = WALL_EDGE_INSET * eff_scale;
-
-        // 按 body_box 约束，让脚底精准贴任务栏、身体左右精准贴屏边反弹
-        let min_x = area.min.x - (body_l + wall_inset);
-        let max_x = (area.max.x - (body_r - wall_inset)).max(min_x);
-        let min_y = area.min.y - body_t;
-        let max_y = (area.max.y - body_b).max(min_y);
 
         match self.mode {
             PetMode::Thrown => {
-                self.vel.y += GRAVITY * dt;
+                let phys_scale = eff_scale * vp_scale;
+                let body_l = body_box[0] * phys_scale;
+                let body_t = body_box[1] * phys_scale;
+                let body_r = body_box[2] * phys_scale;
+                let body_b = body_box[3] * phys_scale;
+                let wall_inset = WALL_EDGE_INSET * phys_scale;
+
+                let prev_center = body_rect_phys(self.pos, body_box, phys_scale).center();
+                let prev_mon = monitor_for_point(monitors, prev_center);
+
+                self.vel.y += GRAVITY * vp_scale * dt;
                 self.pos += self.vel * dt;
 
-                // 左右屏边碰撞反弹
-                if self.pos.x <= min_x {
+                let new_center = body_rect_phys(self.pos, body_box, phys_scale).center();
+                // 只有真正进入某块显示器范围才切屏；飞出外屏边或进入异形屏空白死区时按原屏反弹
+                let active_mon = monitor_containing_point(monitors, new_center).unwrap_or(prev_mon);
+                let area = active_mon.work;
+                let min_x = area.min.x - (body_l + wall_inset);
+                let max_x = (area.max.x - (body_r - wall_inset)).max(min_x);
+                let min_y = area.min.y - body_t;
+                let max_y = (area.max.y - body_b).max(min_y);
+
+                let open_left = has_open_passage(monitors, &active_mon, DockedEdge::Left, new_center);
+                let open_right =
+                    has_open_passage(monitors, &active_mon, DockedEdge::Right, new_center);
+                let open_top = has_open_passage(monitors, &active_mon, DockedEdge::Top, new_center);
+
+                // 左右屏边碰撞反弹（与相邻显示器相通的共享边允许直接飞越跨屏）
+                if !open_left && self.pos.x <= min_x {
                     self.pos.x = min_x;
-                    if self.vel.x.abs() < WALL_BOUNCE_STOP_VX {
+                    if self.vel.x.abs() < WALL_BOUNCE_STOP_VX * vp_scale {
                         self.vel.x = 0.0;
                     } else {
                         self.vel.x = self.vel.x.abs() * RESTITUTION;
                         self.squish_x = 0.80;
                         self.squish_y = 1.22;
                     }
-                } else if self.pos.x >= max_x {
+                } else if !open_right && self.pos.x >= max_x {
                     self.pos.x = max_x;
-                    if self.vel.x.abs() < WALL_BOUNCE_STOP_VX {
+                    if self.vel.x.abs() < WALL_BOUNCE_STOP_VX * vp_scale {
                         self.vel.x = 0.0;
                     } else {
                         self.vel.x = -self.vel.x.abs() * RESTITUTION;
@@ -835,15 +1017,15 @@ impl DesktopPet {
                     }
                 }
 
-                // 顶部屏边碰撞反弹
-                if self.pos.y <= min_y {
+                // 顶部屏边碰撞反弹（上方拼接显示器时允许向上飞越）
+                if !open_top && self.pos.y <= min_y {
                     self.pos.y = min_y;
                     self.vel.y = self.vel.y.abs() * RESTITUTION;
                     self.squish_x = 1.22;
                     self.squish_y = 0.80;
                 }
 
-                // 岛仔灵动岛果冻墙碰撞（按 body_box 实体框判定）
+                // 岛仔灵动岛果冻墙碰撞（按物理 body_box 实体框判定）
                 if let Some(isl) = island_rect {
                     let pet_body = Rect::from_min_max(
                         Pos2::new(self.pos.x + body_l, self.pos.y + body_t),
@@ -859,17 +1041,18 @@ impl DesktopPet {
                     }
                 }
 
-                // 底部地面碰撞与摩擦减速
-                if self.pos.y >= max_y {
+                // 底部地面碰撞与摩擦减速（仅在下落/水平移动时触发，允许从下方屏向上飞入上方屏）
+                if self.vel.y >= 0.0 && self.pos.y >= max_y {
                     self.pos.y = max_y;
-                    if self.vel.y.abs() < GROUND_BOUNCE_STOP_VY {
+                    if self.vel.y.abs() < GROUND_BOUNCE_STOP_VY * vp_scale {
                         self.vel.y = 0.0;
                         let damp = (-GROUND_FRICTION * dt).exp();
                         self.vel.x *= damp;
-                        if self.vel.x.abs() < REST_VX {
+                        if self.vel.x.abs() < REST_VX * vp_scale {
                             self.vel = Vec2::ZERO;
                             self.mode = PetMode::Idle;
                             self.docked_edge = Some(DockedEdge::Bottom);
+                            self.dock_save_pending = true;
                             let id = self.active_char_id.clone();
                             self.pick_clip(&id, "idle", true);
                         }
@@ -882,7 +1065,15 @@ impl DesktopPet {
                 }
             }
             PetMode::Wandering => {
-                self.pos.x += self.wander_dir * 78.0 * dt;
+                // 自主巡游保持在当前所在显示器内，避免自动走到别的屏幕或从异形屏底边踩空
+                let phys_scale = eff_scale * cur_mon.scale;
+                let body_l = body_box[0] * phys_scale;
+                let body_r = body_box[2] * phys_scale;
+                let wall_inset = WALL_EDGE_INSET * phys_scale;
+                let min_x = cur_mon.work.min.x - (body_l + wall_inset);
+                let max_x = (cur_mon.work.max.x - (body_r - wall_inset)).max(min_x);
+
+                self.pos.x += self.wander_dir * 78.0 * cur_mon.scale * dt;
                 if self.pos.x <= min_x {
                     self.pos.x = min_x;
                     self.wander_dir = 1.0;
@@ -929,9 +1120,19 @@ impl DesktopPet {
         settings: &mut crate::model::Settings,
         proxy_connected: bool,
         island_rect: Option<Rect>,
+        displays: &[crate::display_layout::Display],
     ) -> PetAction {
         if !settings.desktop_pet_enabled {
             self.placed = false;
+            self.last_vp_ppp = 0.0;
+            self.overlay_last_bounds = None;
+            self.overlay_last_ppp = 0.0;
+            self.mouse_passthrough = true;
+            self.last_cmd_passthrough = None;
+            self.foreign_pointer_down = false;
+            self.pointer_pressed_on_pet = false;
+            self.context_menu_open = false;
+            self.pet_hwnd = None;
             return PetAction::None;
         }
         let char_id = settings.desktop_pet_character.clone();
@@ -949,8 +1150,6 @@ impl DesktopPet {
         let dt = self.last_frame.elapsed().as_secs_f32().clamp(0.001, 0.05);
         self.last_frame = Instant::now();
 
-        let ppp = sanitize_ppp(ctx.pixels_per_point());
-
         // 1:1 原始尺寸：640×360 × DEFAULT_SCALE(0.72) × 用户缩放百分比
         let user_mult = (settings.desktop_pet_scale.clamp(50, 200) as f32) / 100.0;
         let eff_scale = DEFAULT_SCALE * user_mult;
@@ -959,119 +1158,16 @@ impl DesktopPet {
         let win_size = Vec2::new(win_w, win_h);
         let body_box = self.current_body_box(&char_id);
 
-        if !self.placed {
-            let saved_pos = Pos2::new(settings.desktop_pet_x, settings.desktop_pet_y);
-            // 首次落位时保证桌宠身体在当前逻辑工作区内（自动修正高 DPI 旧配置遗留的越界坐标）
-            let area = work_area_rect(ppp);
-            if let Some(edge) = detect_restored_edge(saved_pos, area, body_box, eff_scale) {
-                self.docked_edge = Some(edge);
-                self.dock_angle_deg = edge.target_angle_deg();
-                self.pos = snap_target_pos(edge, saved_pos, area, body_box, eff_scale);
-            } else {
-                self.pos = clamp_initial_pos(saved_pos, area, body_box, eff_scale);
-            }
-            if (self.pos - saved_pos).length_sq() > 0.25 {
-                settings.desktop_pet_x = self.pos.x;
-                settings.desktop_pet_y = self.pos.y;
-                settings.save();
-            }
-        }
-
-        // 全局鼠标按键轮询：支撑跨窗拖拽与弹弓拉拽蓄力（光标移出桌宠窗口外依然流畅）
+        // 全局鼠标按键轮询：支撑跨屏/跨窗拖拽、弹弓蓄力以及透明区穿透与外部拖拽保护
         let lbtn_down = is_vk_down(0x01); // VK_LBUTTON
         let rbtn_down = is_vk_down(0x02); // VK_RBUTTON
         let esc_down = is_vk_down(0x1B); // VK_ESCAPE
+        let lbtn_just_pressed = lbtn_down && !self.lbtn_was_down;
         let rbtn_just_pressed = rbtn_down && !self.rbtn_was_down;
         let esc_just_pressed = esc_down && !self.esc_was_down;
+        self.lbtn_was_down = lbtn_down;
         self.rbtn_was_down = rbtn_down;
         self.esc_was_down = esc_down;
-
-        if self.mode == PetMode::Dragging {
-            if let Some(cur) = global_cursor_pos(ppp) {
-                if rbtn_just_pressed {
-                    // 拖拽中按下右键 -> 进入弹弓蓄力瞄准（1:1 原版手势）
-                    self.enter_slingshot(cur);
-                } else if !lbtn_down {
-                    // 左键在窗口外松开 -> 触发物理抛掷
-                    let release_v = self.estimate_release_velocity();
-                    if release_v.length() >= DEAD_ZONE_SPEED {
-                        self.vel = release_v;
-                        self.mode = PetMode::Thrown;
-                        let id = self.active_char_id.clone();
-                        let line = self.next_line(&id, "throw");
-                        self.say(line, 2);
-                    } else {
-                        self.mode = PetMode::Idle;
-                        let id = self.active_char_id.clone();
-                        self.pick_clip(&id, "idle", true);
-                        let area = work_area_rect(ppp);
-                        if let Some(edge) = detect_edge_snap(
-                            self.pos,
-                            area,
-                            body_box,
-                            eff_scale,
-                            EDGE_SNAP_MARGIN * eff_scale,
-                        ) {
-                            self.docked_edge = Some(edge);
-                            self.dock_target_pos =
-                                Some(snap_target_pos(edge, self.pos, area, body_box, eff_scale));
-                            if edge == DockedEdge::Top {
-                                self.say("倒挂在屏幕顶边啦～", 2);
-                            }
-                        } else {
-                            self.docked_edge = None;
-                            self.dock_target_pos = None;
-                            settings.save();
-                        }
-                    }
-                } else {
-                    self.pos = cur - self.dragging_offset;
-                    self.drag_trail.push_back((Instant::now(), self.pos));
-                    while self.drag_trail.len() > 24 {
-                        self.drag_trail.pop_front();
-                    }
-                }
-            }
-        } else if self.mode == PetMode::SlingshotAim {
-            let cur = global_cursor_pos(ppp).unwrap_or(self.sling_cursor);
-            if esc_just_pressed {
-                self.cancel_slingshot(false, cur);
-            } else if rbtn_just_pressed {
-                // 蓄力中再点右键 -> 取消蓄力并无缝恢复拖拽
-                self.cancel_slingshot(true, cur);
-            } else if !lbtn_down {
-                // 松开左键 -> 发射！
-                self.fire_slingshot(eff_scale);
-            } else {
-                self.update_slingshot(cur, eff_scale);
-            }
-        }
-
-        // 推进 2D 物理与碰撞
-        let prev_pos = self.pos;
-        self.step_physics(dt, eff_scale, body_box, island_rect, ppp);
-        let moved_by_physics = (self.pos - prev_pos).length_sq() > 0.05;
-        if self.dock_save_pending {
-            self.dock_save_pending = false;
-            settings.desktop_pet_x = self.pos.x;
-            settings.desktop_pet_y = self.pos.y;
-            settings.save();
-        }
-
-        // 推进帧序列动画（抛掷飞行期按速度加速播放）
-        let speed_mult = if self.mode == PetMode::Thrown {
-            1.0 + (self.vel.length() / 1400.0).min(1.0) * 0.75
-        } else {
-            1.0
-        };
-        if let Some(clip) = self.clip.as_mut() {
-            let done = clip.advance(dt, speed_mult);
-            if done && matches!(self.mode, PetMode::ClickReact | PetMode::RandomAct) {
-                self.mode = PetMode::Idle;
-                let id = self.active_char_id.clone();
-                self.pick_clip(&id, "idle", true);
-            }
-        }
 
         if self.bubble_until.is_some_and(|u| Instant::now() >= u) {
             self.bubble_until = None;
@@ -1079,6 +1175,8 @@ impl DesktopPet {
         }
 
         let mut action = PetAction::None;
+        let mut cursor_in_pet_window = false;
+        let mut overlay_monitors: Vec<MonitorArea> = Vec::new();
         let vp_id = egui::ViewportId::from_hash_of("daozai-desktop-pet");
         let builder = egui::ViewportBuilder::default()
             .with_title("桌宠")
@@ -1096,19 +1194,204 @@ impl DesktopPet {
         }
 
         ctx.show_viewport_immediate(vp_id, builder, |vp_ctx, _| {
-            if size_changed {
+            let vp_ppp = sanitize_ppp(vp_ctx.pixels_per_point());
+            let prev_vp_ppp = if self.last_vp_ppp > 0.0 {
+                self.last_vp_ppp
+            } else {
+                vp_ppp
+            };
+            let dpi_changed = self.placed && (vp_ppp - prev_vp_ppp).abs() > 1e-3;
+            let monitors = build_monitor_areas(displays, vp_ctx.zoom_factor(), vp_ppp);
+
+            let was_unplaced = !self.placed;
+            let mut initial_target_scale = vp_ppp;
+            if was_unplaced {
+                let saved_pos = Pos2::new(settings.desktop_pet_x, settings.desktop_pet_y);
+                let (restored_pos, restored_edge, target_mon) =
+                    restore_initial_pos(saved_pos, &monitors, body_box, eff_scale);
+                self.pos = restored_pos;
+                self.docked_edge = restored_edge;
+                self.dock_angle_deg = restored_edge.map_or(0.0, DockedEdge::target_angle_deg);
+                initial_target_scale = target_mon.scale;
+                if (self.pos - saved_pos).length_sq() > 0.25 {
+                    settings.desktop_pet_x = self.pos.x;
+                    settings.desktop_pet_y = self.pos.y;
+                    settings.save();
+                }
+            }
+
+            if dpi_changed && self.mode == PetMode::Thrown {
+                // 飞行中跨越不同 DPI 显示器时，围绕身体中心缩放，保证视觉轨迹连续不跳变
+                let body_center_logical = Vec2::new(
+                    (body_box[0] + body_box[2]) * 0.5 * eff_scale,
+                    (body_box[1] + body_box[3]) * 0.5 * eff_scale,
+                );
+                self.pos += body_center_logical * (prev_vp_ppp - vp_ppp);
+            }
+
+            let mut released_this_frame = false;
+            if self.mode == PetMode::Dragging {
+                if let Some(cur_phys) = global_cursor_pos_phys() {
+                    let cur_mon = monitor_for_point(&monitors, cur_phys);
+                    if rbtn_just_pressed {
+                        // 拖拽中按下右键 -> 进入弹弓蓄力瞄准（1:1 原版手势）
+                        self.enter_slingshot(cur_phys);
+                    } else if !lbtn_down {
+                        released_this_frame = true;
+                        // 左键松开 -> 达到阈值触发物理抛掷，否则按当前屏外边缘自动贴边吸附
+                        let release_v = self.estimate_release_velocity(cur_mon.scale);
+                        if release_v.length() >= DEAD_ZONE_SPEED * cur_mon.scale {
+                            self.vel = release_v;
+                            self.mode = PetMode::Thrown;
+                            let id = self.active_char_id.clone();
+                            let line = self.next_line(&id, "throw");
+                            self.say(line, 2);
+                        } else {
+                            self.mode = PetMode::Idle;
+                            let id = self.active_char_id.clone();
+                            self.pick_clip(&id, "idle", true);
+                            let pet_mon = monitor_for_point(
+                                &monitors,
+                                body_rect_phys(self.pos, body_box, eff_scale * vp_ppp).center(),
+                            );
+                            if (pet_mon.scale - vp_ppp).abs() > 1e-3 {
+                                // 若松手瞬间刚跨过混 DPI 屏缝尚未收到 WM_DPICHANGED，先按新屏倍率保持身体中心对齐
+                                let body_center_logical = Vec2::new(
+                                    (body_box[0] + body_box[2]) * 0.5 * eff_scale,
+                                    (body_box[1] + body_box[3]) * 0.5 * eff_scale,
+                                );
+                                self.pos += body_center_logical * (vp_ppp - pet_mon.scale);
+                            }
+                            if let Some(edge) = detect_edge_snap_multi(
+                                self.pos,
+                                &pet_mon,
+                                &monitors,
+                                body_box,
+                                eff_scale,
+                                EDGE_SNAP_MARGIN * eff_scale * pet_mon.scale,
+                            ) {
+                                self.docked_edge = Some(edge);
+                                self.dock_peek_out_until = None;
+                                self.dock_target_pos = Some(snap_target_pos_with_tuck(
+                                    edge,
+                                    self.pos,
+                                    pet_mon.work,
+                                    body_box,
+                                    eff_scale,
+                                    pet_mon.scale,
+                                    true,
+                                ));
+                                if edge == DockedEdge::Top {
+                                    self.say("倒挂藏在屏幕顶边啦～", 2);
+                                }
+                            } else {
+                                self.docked_edge = None;
+                                self.dock_target_pos = None;
+                                self.dock_peek_out_until = None;
+                                self.pos = clamp_outer_edges(
+                                    self.pos,
+                                    &pet_mon,
+                                    &monitors,
+                                    body_box,
+                                    eff_scale,
+                                );
+                                settings.desktop_pet_x = self.pos.x;
+                                settings.desktop_pet_y = self.pos.y;
+                                settings.save();
+                            }
+                        }
+                    } else {
+                        let mut new_pos = cur_phys - self.dragging_offset_logical * vp_ppp;
+                        if dpi_changed {
+                            // 跨混 DPI 屏缝时清掉旧轨迹防止误触发高速抛掷，并避免偏心抓点导致 DPI 往返抖动
+                            self.drag_trail.clear();
+                            let (stabilized_pos, stabilized_offset) =
+                                stabilize_drag_across_dpi(
+                                    cur_phys,
+                                    new_pos,
+                                    self.dragging_offset_logical,
+                                    win_size,
+                                    vp_ppp,
+                                    &monitors,
+                                );
+                            new_pos = stabilized_pos;
+                            self.dragging_offset_logical = stabilized_offset;
+                        }
+                        self.pos = new_pos;
+                        self.drag_trail.push_back((Instant::now(), self.pos));
+                        while self.drag_trail.len() > 24 {
+                            self.drag_trail.pop_front();
+                        }
+                    }
+                }
+            } else if self.mode == PetMode::SlingshotAim {
+                let cur_phys = global_cursor_pos_phys().unwrap_or(self.sling_cursor);
+                let anchor_mon = monitor_for_point(
+                    &monitors,
+                    body_rect_phys(self.sling_anchor_pos, body_box, eff_scale * vp_ppp).center(),
+                );
+                if esc_just_pressed {
+                    self.cancel_slingshot(false, cur_phys, vp_ppp);
+                } else if rbtn_just_pressed {
+                    // 蓄力中再点右键 -> 取消蓄力并无缝恢复拖拽
+                    self.cancel_slingshot(true, cur_phys, vp_ppp);
+                } else if !lbtn_down {
+                    // 松开左键 -> 发射！
+                    self.fire_slingshot(eff_scale, anchor_mon.scale);
+                } else {
+                    self.update_slingshot(cur_phys, eff_scale, anchor_mon.scale);
+                }
+            }
+
+            // 推进 2D 物理与多屏碰撞（首帧恢复阶段直接使用目标屏 DPI，避免搬屏前旧 DPI 误判）
+            let prev_pos = self.pos;
+            if !was_unplaced {
+                self.step_physics(dt, eff_scale, body_box, island_rect, &monitors, vp_ppp);
+            }
+            let moved_by_physics = (self.pos - prev_pos).length_sq() > 0.05;
+            if self.dock_save_pending {
+                self.dock_save_pending = false;
+                settings.desktop_pet_x = self.pos.x;
+                settings.desktop_pet_y = self.pos.y;
+                settings.save();
+            }
+
+            // 推进帧序列动画（抛掷飞行期按速度加速播放）
+            let speed_mult = if self.mode == PetMode::Thrown {
+                1.0 + (self.vel.length() / (1400.0 * vp_ppp)).min(1.0) * 0.75
+            } else {
+                1.0
+            };
+            if let Some(clip) = self.clip.as_mut() {
+                let done = clip.advance(dt, speed_mult);
+                if done && matches!(self.mode, PetMode::ClickReact | PetMode::RandomAct) {
+                    self.mode = PetMode::Idle;
+                    let id = self.active_char_id.clone();
+                    self.pick_clip(&id, "idle", true);
+                }
+            }
+
+            if was_unplaced {
+                let ratio = (initial_target_scale / vp_ppp).clamp(0.25, 4.0);
+                vp_ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(win_size * ratio));
+            } else if size_changed || dpi_changed {
                 vp_ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(win_size));
             }
-            if !self.placed
+            if was_unplaced
+                || dpi_changed
                 || moved_by_physics
+                || released_this_frame
                 || matches!(self.mode, PetMode::Dragging | PetMode::SlingshotAim)
             {
                 self.placed = true;
-                vp_ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(self.pos));
+                vp_ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(
+                    physical_pos_to_logical(self.pos, vp_ppp),
+                ));
                 settings.desktop_pet_x = self.pos.x;
                 settings.desktop_pet_y = self.pos.y;
                 self.observed_pos = Some([self.pos.x, self.pos.y]);
             }
+            self.last_vp_ppp = vp_ppp;
 
             let active_costume_info = self.active_costume.as_ref().and_then(|ac| {
                 if !settings.desktop_pet_ai_costume && !ac.manual {
@@ -1122,23 +1405,43 @@ impl DesktopPet {
                     meta.accent,
                 ))
             });
-            let costume_tex = active_costume_info
+            let costume_asset = active_costume_info
                 .as_ref()
-                .and_then(|(cid, pose, _, _)| self.load_costume_texture(vp_ctx, cid, pose));
-            let tex = if costume_tex.is_some() {
+                .and_then(|(cid, pose, _, _)| self.load_costume_asset(vp_ctx, cid, pose));
+            let sprite_asset = if costume_asset.is_some() {
                 None
             } else {
                 self.clip
                     .as_mut()
-                    .and_then(|c| c.current_texture(vp_ctx, &self.active_char_id))
+                    .and_then(|c| c.current_asset(vp_ctx, &self.active_char_id))
             };
+
+            if self.pet_hwnd.is_none_or(|h| !is_valid_window(h)) {
+                self.pet_hwnd = find_pet_window_hwnd();
+            }
+            let cur_phys = global_cursor_pos_phys();
+            let win_rect_phys = self
+                .pet_hwnd
+                .and_then(window_rect_phys)
+                .unwrap_or_else(|| Rect::from_min_size(self.pos, win_size * vp_ppp));
+            let cursor_in_window_phys = cur_phys.is_some_and(|p| win_rect_phys.contains(p));
+            let cursor_local_global = cur_phys.map(|p| {
+                Pos2::new(
+                    (p.x - win_rect_phys.min.x) / vp_ppp,
+                    (p.y - win_rect_phys.min.y) / vp_ppp,
+                )
+            });
+
+            let mut pixel_hit = false;
+            let mut cursor_in_window = cursor_in_window_phys;
+            let mut context_menu_open = false;
 
             egui::CentralPanel::default()
                 .frame(egui::Frame::NONE.fill(Color32::TRANSPARENT))
                 .show(vp_ctx, |ui| {
                     let full = ui.max_rect();
 
-                    // 1. 全身帧序列动画绘制（严格保持原始 16:9 纵横比 + 围绕脚底中心做弹性形变 + 贴边旋转）
+                    // 1. 全身帧序列动画几何（严格保持原始 16:9 纵横比 + 围绕脚底中心做弹性形变 + 贴边旋转）
                     let draw_w = win_w * self.squish_x;
                     let draw_h = win_h * self.squish_y;
                     let feet_anchor_y = full.top() + body_box[3] * eff_scale;
@@ -1151,42 +1454,85 @@ impl DesktopPet {
                     let dock_angle_rad = self.dock_angle_deg.to_radians();
                     let upside_down = self.dock_angle_deg.abs() > 90.0;
                     let rot_pivot = full.center();
+                    let flip_x = self.mode == PetMode::Wandering && self.wander_dir > 0.0;
+                    let costume_rect = costume_asset.as_ref().map(|asset| {
+                        costume_draw_rect(
+                            asset.tex.size_vec2(),
+                            full,
+                            body_box,
+                            eff_scale,
+                            feet_anchor_y,
+                            self.squish_x,
+                            self.squish_y,
+                        )
+                    });
 
-                    // 交互热区按 body_box 略微外扩，避免透明空白区域误吞点击（倒挂时镜像到底部对应区）
-                    let (hit_l, hit_t, hit_r, hit_b) = if upside_down {
-                        (
-                            full.left() + (CANVAS_W - body_box[2]) * eff_scale - 14.0,
-                            full.top() + (CANVAS_H - body_box[3]) * eff_scale - 8.0,
-                            full.left() + (CANVAS_W - body_box[0]) * eff_scale + 14.0,
-                            full.top() + (CANVAS_H - body_box[1]) * eff_scale + 10.0,
-                        )
-                    } else {
-                        (
-                            full.left() + body_box[0] * eff_scale - 14.0,
-                            full.top() + body_box[1] * eff_scale - 10.0,
-                            full.left() + body_box[2] * eff_scale + 14.0,
-                            full.top() + body_box[3] * eff_scale + 8.0,
-                        )
-                    };
-                    let hit_rect = Rect::from_min_max(
-                        Pos2::new(hit_l.max(full.left()), hit_t.max(full.top())),
-                        Pos2::new(hit_r.min(full.right()), hit_b.min(full.bottom())),
+                    // 像素级透明命中测试：按当前旋转角/缩放/水平翻转反算原图 Alpha 通道，透明空白区与对话气泡全部让出点击
+                    let cursor_local =
+                        cursor_local_global.or_else(|| vp_ctx.input(|i| i.pointer.hover_pos()));
+                    if cur_phys.is_none() {
+                        cursor_in_window = cursor_local.is_some_and(|p| full.contains(p));
+                    }
+                    pixel_hit = cursor_local.is_some_and(|pt| {
+                        if !full.contains(pt) {
+                            return false;
+                        }
+                        if let (Some(asset), Some(c_rect)) = (&costume_asset, costume_rect) {
+                            asset
+                                .alpha
+                                .hit_test(pt, c_rect, rot_pivot, dock_angle_rad, flip_x)
+                        } else if let Some(asset) = &sprite_asset {
+                            asset
+                                .alpha
+                                .hit_test(pt, sprite_rect, rot_pivot, dock_angle_rad, flip_x)
+                        } else {
+                            body_box_hit_test(
+                                pt,
+                                full,
+                                body_box,
+                                eff_scale,
+                                rot_pivot,
+                                dock_angle_rad,
+                            )
+                        }
+                    });
+
+                    let menu_open_before = self.context_menu_open;
+                    let any_btn_down = lbtn_down || rbtn_down;
+                    let any_btn_just_pressed = lbtn_just_pressed || rbtn_just_pressed;
+                    let was_pressed_on_pet = self.pointer_pressed_on_pet;
+                    if !any_btn_down {
+                        self.foreign_pointer_down = false;
+                        self.pointer_pressed_on_pet = false;
+                    } else if any_btn_just_pressed {
+                        if self.mouse_passthrough || !cursor_in_window {
+                            // 鼠标在穿透状态或窗外按下（操作下层文件/窗口），松开前全程保持穿透
+                            self.foreign_pointer_down = true;
+                            self.pointer_pressed_on_pet = false;
+                        } else if pixel_hit && !menu_open_before {
+                            self.pointer_pressed_on_pet = true;
+                        }
+                    }
+
+                    let surface_interactive = !self.foreign_pointer_down
+                        && (pixel_hit
+                            || self.pointer_pressed_on_pet
+                            || was_pressed_on_pet
+                            || matches!(self.mode, PetMode::Dragging | PetMode::SlingshotAim));
+                    let resp = ui.interact(
+                        full,
+                        egui::Id::new("daozai-pet-surface"),
+                        if surface_interactive {
+                            egui::Sense::click_and_drag()
+                        } else {
+                            egui::Sense::hover()
+                        },
                     );
-                    let resp = ui.allocate_rect(hit_rect, egui::Sense::click_and_drag());
 
-                    if let Some(ctex) = costume_tex {
+                    if let (Some(asset), Some(c_rect)) = (&costume_asset, costume_rect) {
                         // CrossPet AI 换装立绘：严格按原图宽高比等比缩放，脚底与 body_box 对齐，保留弹性形变与贴边旋转
-                        let sz = ctex.size_vec2();
-                        let aspect = (sz.x / sz.y.max(1.0)).clamp(0.4, 2.5);
-                        let base_h = (body_box[3] - body_box[1]) * eff_scale * 1.06;
-                        let draw_ch = base_h * self.squish_y;
-                        let draw_cw = base_h * aspect * self.squish_x;
                         let body_cx = full.left() + (body_box[0] + body_box[2]) * 0.5 * eff_scale;
-                        let c_rect = Rect::from_min_size(
-                            Pos2::new(body_cx - draw_cw * 0.5, feet_anchor_y - draw_ch),
-                            Vec2::new(draw_cw, draw_ch),
-                        );
-                        let uv = if self.mode == PetMode::Wandering && self.wander_dir > 0.0 {
+                        let uv = if flip_x {
                             Rect::from_min_max(Pos2::new(1.0, 0.0), Pos2::new(0.0, 1.0))
                         } else {
                             Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0))
@@ -1194,7 +1540,7 @@ impl DesktopPet {
                         if self.dock_angle_deg.abs() > 0.1 {
                             paint_rotated_image(
                                 ui.painter(),
-                                ctex.id(),
+                                asset.tex.id(),
                                 c_rect,
                                 uv,
                                 rot_pivot,
@@ -1202,7 +1548,7 @@ impl DesktopPet {
                                 Color32::WHITE,
                             );
                         } else {
-                            ui.painter().image(ctex.id(), c_rect, uv, Color32::WHITE);
+                            ui.painter().image(asset.tex.id(), c_rect, uv, Color32::WHITE);
                         }
 
                         // 脚下精致 AI 换装名牌（● Claude · 思考中）
@@ -1241,8 +1587,8 @@ impl DesktopPet {
                             );
                             ui.painter().galley(tpos, galley, Color32::WHITE);
                         }
-                    } else if let Some(tex) = tex {
-                        let uv = if self.mode == PetMode::Wandering && self.wander_dir > 0.0 {
+                    } else if let Some(asset) = &sprite_asset {
+                        let uv = if flip_x {
                             Rect::from_min_max(Pos2::new(1.0, 0.0), Pos2::new(0.0, 1.0))
                         } else {
                             Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0))
@@ -1250,7 +1596,7 @@ impl DesktopPet {
                         if self.dock_angle_deg.abs() > 0.1 {
                             paint_rotated_image(
                                 ui.painter(),
-                                tex.id(),
+                                asset.tex.id(),
                                 sprite_rect,
                                 uv,
                                 rot_pivot,
@@ -1258,7 +1604,7 @@ impl DesktopPet {
                                 Color32::WHITE,
                             );
                         } else {
-                            ui.painter().image(tex.id(), sprite_rect, uv, Color32::WHITE);
+                            ui.painter().image(asset.tex.id(), sprite_rect, uv, Color32::WHITE);
                         }
                     }
 
@@ -1354,22 +1700,36 @@ impl DesktopPet {
                         painter.galley(text_pos, galley, fg);
                     }
 
+                    // 贴边隐藏状态下，仅当鼠标真正落到可见角色像素上时平滑探出，透明区划过不误触探头
+                    let hover_opaque = pixel_hit && !self.foreign_pointer_down;
+                    if matches!(
+                        self.docked_edge,
+                        Some(DockedEdge::Top | DockedEdge::Left | DockedEdge::Right)
+                    ) && !matches!(self.mode, PetMode::Dragging | PetMode::SlingshotAim)
+                        && (hover_opaque || ((pixel_hit || was_pressed_on_pet) && resp.clicked()))
+                    {
+                        self.dock_peek_out_until =
+                            Some(Instant::now() + Duration::from_secs_f32(EDGE_PEEK_HOLD_SECS));
+                    }
+
                     // 3. 左键拖拽起点（Shift+左键拖直接进弹弓；普通左键拖可按右键切入弹弓）
-                    if resp.drag_started_by(egui::PointerButton::Primary) {
-                        let vp_ppp = sanitize_ppp(vp_ctx.pixels_per_point());
-                        if let Some(cur) = global_cursor_pos(vp_ppp) {
+                    let can_interact_pet =
+                        !self.foreign_pointer_down && (pixel_hit || self.pointer_pressed_on_pet || was_pressed_on_pet);
+                    if can_interact_pet && resp.drag_started_by(egui::PointerButton::Primary) {
+                        if let Some(cur_phys) = cur_phys {
                             let shift = vp_ctx.input(|i| i.modifiers.shift);
                             if shift {
                                 let id = self.active_char_id.clone();
                                 self.pick_clip(&id, "drag", true);
-                                self.enter_slingshot(cur);
+                                self.enter_slingshot(cur_phys);
                             } else {
                                 self.mode = PetMode::Dragging;
                                 self.vel = Vec2::ZERO;
                                 self.docked_edge = None;
                                 self.dock_target_pos = None;
+                                self.dock_peek_out_until = None;
                                 self.drag_trail.clear();
-                                self.dragging_offset = cur - self.pos;
+                                self.dragging_offset_logical = (cur_phys - self.pos) / vp_ppp;
                                 self.drag_trail.push_back((Instant::now(), self.pos));
                                 let id = self.active_char_id.clone();
                                 self.pick_clip(&id, "drag", true);
@@ -1377,9 +1737,11 @@ impl DesktopPet {
                         }
                     }
 
-                    if resp.double_clicked() && self.mode != PetMode::SlingshotAim {
+                    if can_interact_pet && resp.double_clicked() && self.mode != PetMode::SlingshotAim {
                         action = PetAction::OpenChat;
-                    } else if resp.clicked()
+                    } else if can_interact_pet
+                        && !menu_open_before
+                        && resp.clicked()
                         && !matches!(self.mode, PetMode::Dragging | PetMode::SlingshotAim)
                     {
                         self.mode = PetMode::ClickReact;
@@ -1391,9 +1753,12 @@ impl DesktopPet {
                         self.say(line, 4);
                     }
 
-                    // 4. 右键菜单（拖拽或弹弓蓄力时不弹出菜单）
+                    // 4. 右键菜单（拖拽或弹弓蓄力时不弹出菜单；点到桌宠窗外或按 Esc 时自动收起）
                     if !matches!(self.mode, PetMode::Dragging | PetMode::SlingshotAim) {
                         resp.context_menu(|ui| {
+                            if (any_btn_just_pressed && !cursor_in_window) || esc_just_pressed {
+                                ui.close_menu();
+                            }
                             if ui.button("💬 打开 AI 对话").clicked() {
                                 action = PetAction::OpenChat;
                                 ui.close_menu();
@@ -1420,15 +1785,42 @@ impl DesktopPet {
                                 ui.close_menu();
                             }
                         });
+                        context_menu_open = resp.context_menu_opened();
                     }
                 });
 
-            let dock_animating = self.dock_target_pos.is_some()
-                || (self.dock_angle_deg
-                    - self.docked_edge.map_or(0.0, DockedEdge::target_angle_deg))
-                .abs()
-                    > 0.25;
+            self.context_menu_open = context_menu_open;
+            cursor_in_pet_window = cursor_in_window;
+
+            // 透明区域动态鼠标穿透：只有光标命中可见角色像素、或正在拖拽/蓄力/右键菜单打开时才接收输入
+            let want_passthrough = should_passthrough_mouse(
+                pixel_hit,
+                self.mode,
+                context_menu_open,
+                lbtn_down || rbtn_down,
+                self.foreign_pointer_down,
+            );
+            self.mouse_passthrough = want_passthrough;
+            let applied_native = self
+                .pet_hwnd
+                .is_some_and(|h| apply_pet_window_passthrough(h, want_passthrough));
+            if !applied_native && self.last_cmd_passthrough != Some(want_passthrough) {
+                vp_ctx.send_viewport_cmd(egui::ViewportCommand::MousePassthrough(want_passthrough));
+                self.last_cmd_passthrough = Some(want_passthrough);
+            }
+
+            let dock_peeking = self
+                .dock_peek_out_until
+                .is_some_and(|u| Instant::now() < u);
+            let target_angle = match self.docked_edge {
+                Some(DockedEdge::Left | DockedEdge::Right) if dock_peeking => 0.0,
+                Some(e) => e.target_angle_deg(),
+                None => 0.0,
+            };
+            let dock_animating =
+                self.dock_target_pos.is_some() || (self.dock_angle_deg - target_angle).abs() > 0.25;
             let delay = if dock_animating
+                || cursor_in_window
                 || matches!(
                     self.mode,
                     PetMode::Thrown | PetMode::Dragging | PetMode::SlingshotAim | PetMode::Wandering
@@ -1437,16 +1829,25 @@ impl DesktopPet {
             } else {
                 Duration::from_millis(33)
             };
+            if self.mode == PetMode::SlingshotAim {
+                overlay_monitors = monitors;
+            }
             vp_ctx.request_repaint_after(delay);
         });
 
-        // 驱动主上下文在飞行/拖拽/蓄力/巡游/贴边动画期间保持 60 FPS，避免低帧率导致单帧跳过屏边
-        let dock_animating = self.dock_target_pos.is_some()
-            || (self.dock_angle_deg
-                - self.docked_edge.map_or(0.0, DockedEdge::target_angle_deg))
-            .abs()
-                > 0.25;
+        // 驱动主上下文在飞行/拖拽/蓄力/巡游/贴边动画以及光标经过桌宠窗时保持 60 FPS，确保像素穿透切换无延迟
+        let dock_peeking = self
+            .dock_peek_out_until
+            .is_some_and(|u| Instant::now() < u);
+        let target_angle = match self.docked_edge {
+            Some(DockedEdge::Left | DockedEdge::Right) if dock_peeking => 0.0,
+            Some(e) => e.target_angle_deg(),
+            None => 0.0,
+        };
+        let dock_animating =
+            self.dock_target_pos.is_some() || (self.dock_angle_deg - target_angle).abs() > 0.25;
         let root_delay = if dock_animating
+            || cursor_in_pet_window
             || matches!(
                 self.mode,
                 PetMode::Thrown | PetMode::Dragging | PetMode::SlingshotAim | PetMode::Wandering
@@ -1457,28 +1858,40 @@ impl DesktopPet {
         };
         ctx.request_repaint_after(root_delay);
 
-        // 5. 弹弓蓄力全屏透明穿透叠加层：绘制橡皮带 + 12 点抛物线预测轨迹
+        // 5. 弹弓蓄力全屏透明穿透叠加层：按桌宠当前所在显示器定位，绘制橡皮带 + 12 点抛物线预测轨迹
         if self.mode == PetMode::SlingshotAim {
-            self.show_slingshot_overlay(ctx, eff_scale, body_box, ppp);
+            self.show_slingshot_overlay(ctx, eff_scale, body_box, &overlay_monitors);
+        } else {
+            self.overlay_last_bounds = None;
+            self.overlay_last_ppp = 0.0;
         }
 
         action
     }
 
-    /// 弹弓蓄力期间的全屏鼠标穿透绘制层（1:1 对齐 sprite_slingshot.py paint）。
+    /// 弹弓蓄力期间的全屏鼠标穿透绘制层（按当前所在显示器覆盖，兼容多屏与混 DPI）。
     fn show_slingshot_overlay(
-        &self,
+        &mut self,
         ctx: &egui::Context,
         eff_scale: f32,
         body_box: [f32; 4],
-        ppp: f32,
+        monitors: &[MonitorArea],
     ) {
-        let area = work_area_rect(ppp);
+        let pet_ppp = if self.last_vp_ppp > 0.0 {
+            self.last_vp_ppp
+        } else {
+            1.0
+        };
+        let anchor_center =
+            body_rect_phys(self.sling_anchor_pos, body_box, eff_scale * pet_ppp).center();
+        let mon = monitor_for_point(monitors, anchor_center);
+        let area_phys = mon.bounds;
+        let init_scale = sanitize_ppp(mon.scale);
         let vp_id = egui::ViewportId::from_hash_of("daozai-pet-slingshot-overlay");
         let builder = egui::ViewportBuilder::default()
             .with_title("弹弓瞄准")
-            .with_position(area.min)
-            .with_inner_size(area.size())
+            .with_position(physical_pos_to_logical(area_phys.min, init_scale))
+            .with_inner_size(area_phys.size() / init_scale)
             .with_decorations(false)
             .with_transparent(true)
             .with_resizable(false)
@@ -1487,19 +1900,30 @@ impl DesktopPet {
             .with_mouse_passthrough(true)
             .with_visible(true);
 
-        let body_screen = Rect::from_min_max(
-            Pos2::new(
-                self.sling_anchor_pos.x + body_box[0] * eff_scale,
-                self.sling_anchor_pos.y + body_box[1] * eff_scale,
-            ),
-            Pos2::new(
-                self.sling_anchor_pos.x + body_box[2] * eff_scale,
-                self.sling_anchor_pos.y + body_box[3] * eff_scale,
-            ),
-        );
-        let to_local = |p: Pos2| Pos2::new(p.x - area.min.x, p.y - area.min.y);
+        let phys_scale = eff_scale * init_scale;
+        let body_screen = body_rect_phys(self.sling_anchor_pos, body_box, phys_scale);
 
         ctx.show_viewport_immediate(vp_id, builder, |vp_ctx, _| {
+            let ov_ppp = sanitize_ppp(vp_ctx.pixels_per_point());
+            let bounds_changed = self.overlay_last_bounds != Some(area_phys)
+                || (self.overlay_last_ppp - ov_ppp).abs() > 1e-3;
+            if bounds_changed {
+                self.overlay_last_bounds = Some(area_phys);
+                self.overlay_last_ppp = ov_ppp;
+                vp_ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(
+                    physical_pos_to_logical(area_phys.min, ov_ppp),
+                ));
+                vp_ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(
+                    area_phys.size() / ov_ppp,
+                ));
+            }
+            let to_local = |p: Pos2| {
+                Pos2::new(
+                    (p.x - area_phys.min.x) / ov_ppp,
+                    (p.y - area_phys.min.y) / ov_ppp,
+                )
+            };
+
             egui::CentralPanel::default()
                 .frame(egui::Frame::NONE.fill(Color32::TRANSPARENT))
                 .show(vp_ctx, |ui| {
@@ -1514,8 +1938,8 @@ impl DesktopPet {
                             -self.sling_pull
                         },
                     );
-                    let max_d = SLINGSHOT_MAX_DISTANCE * eff_scale;
-                    let min_d = SLINGSHOT_MIN_DISTANCE * eff_scale;
+                    let max_d = SLINGSHOT_MAX_DISTANCE * phys_scale;
+                    let min_d = SLINGSHOT_MIN_DISTANCE * phys_scale;
                     let pull_len = self.sling_pull.length();
                     let progress = (pull_len / max_d.max(1.0)).clamp(0.0, 1.0);
 
@@ -1534,10 +1958,17 @@ impl DesktopPet {
 
                     // 12 点抛物线预测轨迹
                     if pull_len >= min_d {
-                        let speed = slingshot_speed(pull_len, min_d, max_d, MAX_THROW_SPEED);
+                        let speed = slingshot_speed_scaled(
+                            pull_len,
+                            min_d,
+                            max_d,
+                            SLINGSHOT_BASE_SPEED * init_scale,
+                            MAX_THROW_SPEED * init_scale,
+                        );
                         let dir = self.sling_pull / pull_len.max(1e-6);
                         let vx = dir.x * speed;
                         let vy = dir.y * speed;
+                        let gravity = GRAVITY * init_scale;
                         let anchor = trajectory_anchor(body_screen, self.sling_pull);
                         let step = SLINGSHOT_TRAJ_DURATION / ((SLINGSHOT_TRAJ_POINTS - 1) as f32);
                         let last = (SLINGSHOT_TRAJ_POINTS - 1).max(1) as f32;
@@ -1545,7 +1976,7 @@ impl DesktopPet {
                             let t = (i as f32) * step;
                             let pt = Pos2::new(
                                 anchor.x + vx * t,
-                                anchor.y + vy * t + 0.5 * GRAVITY * t * t,
+                                anchor.y + vy * t + 0.5 * gravity * t * t,
                             );
                             let fade = 1.0 - (i as f32) / last;
                             let radius = (TRAJECTORY_RADIUS
@@ -1561,7 +1992,10 @@ impl DesktopPet {
 
                         // 蓄力百分比胶囊提示
                         let pct = (progress * 100.0).round() as i32;
-                        let badge_pos = to_local(Pos2::new(self.sling_cursor.x, self.sling_cursor.y + 22.0));
+                        let badge_pos = to_local(Pos2::new(
+                            self.sling_cursor.x,
+                            self.sling_cursor.y + 22.0 * ov_ppp,
+                        ));
                         let badge_rect = Rect::from_center_size(badge_pos, Vec2::new(72.0, 22.0));
                         painter.rect_filled(
                             badge_rect,
@@ -1591,13 +2025,19 @@ fn soft_clamp_speed(speed: f32, cap: f32) -> f32 {
     cap * (1.0 - (-speed / cap).exp())
 }
 
-fn slingshot_speed(distance: f32, minimum: f32, maximum: f32, cap: f32) -> f32 {
+fn slingshot_speed_scaled(
+    distance: f32,
+    minimum: f32,
+    maximum: f32,
+    base_speed: f32,
+    cap: f32,
+) -> f32 {
     if distance < minimum || maximum <= minimum || cap <= 0.0 {
         return 0.0;
     }
     let u = ((distance - minimum) / (maximum - minimum)).clamp(0.0, 1.0);
     let eased = 1.0 - (1.0 - u) * (1.0 - u);
-    let raw = SLINGSHOT_BASE_SPEED + (3.0 * cap - SLINGSHOT_BASE_SPEED) * eased;
+    let raw = base_speed + (3.0 * cap - base_speed) * eased;
     soft_clamp_speed(raw, cap)
 }
 
@@ -1797,6 +2237,7 @@ fn physical_pos_to_logical(pos: Pos2, ppp: f32) -> Pos2 {
     Pos2::new(pos.x / scale, pos.y / scale)
 }
 
+#[cfg(test)]
 fn physical_rect_to_logical(rect: Rect, ppp: f32) -> Rect {
     let scale = sanitize_ppp(ppp);
     Rect::from_min_max(
@@ -1805,11 +2246,225 @@ fn physical_rect_to_logical(rect: Rect, ppp: f32) -> Rect {
     )
 }
 
-fn clamp_initial_pos(pos: Pos2, area: Rect, body_box: [f32; 4], eff_scale: f32) -> Pos2 {
-    let min_x = area.min.x - body_box[0] * eff_scale;
-    let max_x = (area.max.x - body_box[2] * eff_scale).max(min_x);
-    let min_y = area.min.y - body_box[1] * eff_scale;
-    let max_y = (area.max.y - body_box[3] * eff_scale).max(min_y);
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct MonitorArea {
+    bounds: Rect,
+    work: Rect,
+    scale: f32,
+    primary: bool,
+}
+
+const MONITOR_SEAM_EPS: f32 = 4.0;
+
+fn default_monitor_area(fallback_ppp: f32) -> MonitorArea {
+    let work = primary_work_area_phys();
+    MonitorArea {
+        bounds: work,
+        work,
+        scale: sanitize_ppp(fallback_ppp),
+        primary: true,
+    }
+}
+
+fn build_monitor_areas(
+    displays: &[crate::display_layout::Display],
+    zoom_factor: f32,
+    fallback_ppp: f32,
+) -> Vec<MonitorArea> {
+    let zoom = sanitize_ppp(zoom_factor);
+    let mut out: Vec<MonitorArea> = displays
+        .iter()
+        .filter(|d| d.bounds.right > d.bounds.left && d.bounds.bottom > d.bounds.top)
+        .map(|d| {
+            let bounds = Rect::from_min_max(
+                Pos2::new(d.bounds.left as f32, d.bounds.top as f32),
+                Pos2::new(d.bounds.right as f32, d.bounds.bottom as f32),
+            );
+            let work = if d.work.right > d.work.left && d.work.bottom > d.work.top {
+                Rect::from_min_max(
+                    Pos2::new(d.work.left as f32, d.work.top as f32),
+                    Pos2::new(d.work.right as f32, d.work.bottom as f32),
+                )
+            } else {
+                bounds
+            };
+            let dpi_scale = if d.dpi > 0 { d.dpi as f32 / 96.0 } else { 1.0 };
+            MonitorArea {
+                bounds,
+                work,
+                scale: sanitize_ppp(dpi_scale * zoom),
+                primary: d.primary,
+            }
+        })
+        .collect();
+    if out.is_empty() {
+        out = enumerate_monitor_areas_win32(zoom);
+    }
+    if out.is_empty() {
+        out.push(default_monitor_area(fallback_ppp));
+    }
+    out
+}
+
+fn body_rect_phys(pos: Pos2, body_box: [f32; 4], phys_scale: f32) -> Rect {
+    Rect::from_min_max(
+        Pos2::new(pos.x + body_box[0] * phys_scale, pos.y + body_box[1] * phys_scale),
+        Pos2::new(pos.x + body_box[2] * phys_scale, pos.y + body_box[3] * phys_scale),
+    )
+}
+
+fn bounds_contains_half_open(rect: Rect, pt: Pos2) -> bool {
+    pt.x.is_finite()
+        && pt.y.is_finite()
+        && pt.x >= rect.min.x
+        && pt.x < rect.max.x
+        && pt.y >= rect.min.y
+        && pt.y < rect.max.y
+}
+
+fn rect_dist_sq(rect: Rect, pt: Pos2) -> f32 {
+    let cx = pt.x.clamp(rect.min.x, rect.max.x);
+    let cy = pt.y.clamp(rect.min.y, rect.max.y);
+    let dx = pt.x - cx;
+    let dy = pt.y - cy;
+    dx * dx + dy * dy
+}
+
+fn monitor_containing_point(monitors: &[MonitorArea], pt: Pos2) -> Option<MonitorArea> {
+    monitors
+        .iter()
+        .copied()
+        .find(|m| bounds_contains_half_open(m.bounds, pt))
+}
+
+fn monitor_for_point(monitors: &[MonitorArea], pt: Pos2) -> MonitorArea {
+    if let Some(m) = monitor_containing_point(monitors, pt) {
+        return m;
+    }
+    if !pt.x.is_finite() || !pt.y.is_finite() {
+        return monitors
+            .iter()
+            .copied()
+            .find(|m| m.primary)
+            .or_else(|| monitors.first().copied())
+            .unwrap_or_else(|| default_monitor_area(1.0));
+    }
+    monitors
+        .iter()
+        .copied()
+        .min_by(|a, b| {
+            let da = rect_dist_sq(a.bounds, pt);
+            let db = rect_dist_sq(b.bounds, pt);
+            da.total_cmp(&db).then_with(|| b.primary.cmp(&a.primary))
+        })
+        .unwrap_or_else(|| default_monitor_area(1.0))
+}
+
+/// 抛掷飞行时，判断当前显示器某条边在 `pt` 处是否与相邻显示器连通（连通则允许直接飞越跨屏）。
+fn has_open_passage(
+    monitors: &[MonitorArea],
+    cur: &MonitorArea,
+    edge: DockedEdge,
+    pt: Pos2,
+) -> bool {
+    monitors.iter().any(|m| {
+        if m.bounds == cur.bounds {
+            return false;
+        }
+        match edge {
+            DockedEdge::Left => {
+                (m.bounds.max.x - cur.bounds.min.x).abs() <= MONITOR_SEAM_EPS
+                    && m.bounds.min.x < cur.bounds.min.x
+                    && pt.y >= m.work.min.y
+                    && pt.y <= m.work.max.y
+            }
+            DockedEdge::Right => {
+                (m.bounds.min.x - cur.bounds.max.x).abs() <= MONITOR_SEAM_EPS
+                    && m.bounds.max.x > cur.bounds.max.x
+                    && pt.y >= m.work.min.y
+                    && pt.y <= m.work.max.y
+            }
+            DockedEdge::Top => {
+                (m.bounds.max.y - cur.bounds.min.y).abs() <= MONITOR_SEAM_EPS
+                    && m.bounds.min.y < cur.bounds.min.y
+                    && pt.x >= m.work.min.x
+                    && pt.x <= m.work.max.x
+            }
+            DockedEdge::Bottom => false,
+        }
+    })
+}
+
+/// 自动贴边藏边时，判断某条边在桌宠身体范围内是否属于两块显示器的内部拼接边。
+/// 内部拼接边不做藏边吸附，避免桌宠被误吸在双屏中缝、半个身子探进副屏。
+fn edge_is_shared_for_dock(
+    monitors: &[MonitorArea],
+    cur: &MonitorArea,
+    edge: DockedEdge,
+    body: Rect,
+) -> bool {
+    monitors.iter().any(|m| {
+        if m.bounds == cur.bounds {
+            return false;
+        }
+        match edge {
+            DockedEdge::Left => {
+                (m.bounds.max.x - cur.bounds.min.x).abs() <= MONITOR_SEAM_EPS
+                    && m.bounds.min.x < cur.bounds.min.x
+                    && m.bounds.min.y < body.max.y
+                    && m.bounds.max.y > body.min.y
+            }
+            DockedEdge::Right => {
+                (m.bounds.min.x - cur.bounds.max.x).abs() <= MONITOR_SEAM_EPS
+                    && m.bounds.max.x > cur.bounds.max.x
+                    && m.bounds.min.y < body.max.y
+                    && m.bounds.max.y > body.min.y
+            }
+            DockedEdge::Top => {
+                (m.bounds.max.y - cur.bounds.min.y).abs() <= MONITOR_SEAM_EPS
+                    && m.bounds.min.y < cur.bounds.min.y
+                    && m.bounds.min.x < body.max.x
+                    && m.bounds.max.x > body.min.x
+            }
+            DockedEdge::Bottom => false,
+        }
+    })
+}
+
+/// 跨混 DPI 显示器拖拽触发 DPI 切换时，确保窗口中心留在光标所在显示器内，
+/// 防止偏心抓点导致窗口在两屏之间反复触发 WM_DPICHANGED 震荡。
+fn stabilize_drag_across_dpi(
+    cur_phys: Pos2,
+    new_pos: Pos2,
+    offset_logical: Vec2,
+    win_size: Vec2,
+    vp_ppp: f32,
+    monitors: &[MonitorArea],
+) -> (Pos2, Vec2) {
+    let scale = sanitize_ppp(vp_ppp);
+    let cur_mon = monitor_for_point(monitors, cur_phys);
+    let win_phys = win_size * scale;
+    let new_center = new_pos + win_phys * 0.5;
+    if monitor_for_point(monitors, new_center).bounds == cur_mon.bounds {
+        return (new_pos, offset_logical);
+    }
+    let pad = 24.0 * scale;
+    let min_cx = (cur_mon.bounds.min.x + pad).min(cur_mon.bounds.center().x);
+    let max_cx = (cur_mon.bounds.max.x - pad).max(cur_mon.bounds.center().x);
+    let min_cy = (cur_mon.bounds.min.y + pad).min(cur_mon.bounds.center().y);
+    let max_cy = (cur_mon.bounds.max.y - pad).max(cur_mon.bounds.center().y);
+    let cx = new_center.x.clamp(min_cx, max_cx);
+    let cy = new_center.y.clamp(min_cy, max_cy);
+    let adjusted_pos = Pos2::new(cx - win_phys.x * 0.5, cy - win_phys.y * 0.5);
+    let adjusted_offset = (cur_phys - adjusted_pos) / scale;
+    (adjusted_pos, adjusted_offset)
+}
+
+fn clamp_initial_pos(pos: Pos2, area: Rect, body_box: [f32; 4], phys_scale: f32) -> Pos2 {
+    let min_x = area.min.x - body_box[0] * phys_scale;
+    let max_x = (area.max.x - body_box[2] * phys_scale).max(min_x);
+    let min_y = area.min.y - body_box[1] * phys_scale;
+    let max_y = (area.max.y - body_box[3] * phys_scale).max(min_y);
     let x = if pos.x.is_finite() {
         pos.x.clamp(min_x, max_x)
     } else {
@@ -1823,20 +2478,57 @@ fn clamp_initial_pos(pos: Pos2, area: Rect, body_box: [f32; 4], eff_scale: f32) 
     Pos2::new(x, y)
 }
 
-fn snap_target_pos(
+/// 仅对非共享外边界与任务栏底边做安全约束，允许桌宠自然停留在双屏拼接处而不被弹走。
+fn clamp_outer_edges(
+    pos: Pos2,
+    cur: &MonitorArea,
+    monitors: &[MonitorArea],
+    body_box: [f32; 4],
+    eff_scale: f32,
+) -> Pos2 {
+    let phys_scale = eff_scale * sanitize_ppp(cur.scale);
+    let body = body_rect_phys(pos, body_box, phys_scale);
+    let min_x = cur.work.min.x - body_box[0] * phys_scale;
+    let max_x = (cur.work.max.x - body_box[2] * phys_scale).max(min_x);
+    let min_y = cur.work.min.y - body_box[1] * phys_scale;
+    let max_y = (cur.work.max.y - body_box[3] * phys_scale).max(min_y);
+
+    let mut x = if pos.x.is_finite() { pos.x } else { max_x };
+    let mut y = if pos.y.is_finite() { pos.y } else { max_y };
+    if !edge_is_shared_for_dock(monitors, cur, DockedEdge::Left, body) && x < min_x {
+        x = min_x;
+    }
+    if !edge_is_shared_for_dock(monitors, cur, DockedEdge::Right, body) && x > max_x {
+        x = max_x;
+    }
+    if !edge_is_shared_for_dock(monitors, cur, DockedEdge::Top, body) && y < min_y {
+        y = min_y;
+    }
+    if y > max_y {
+        y = max_y;
+    }
+    Pos2::new(x, y)
+}
+
+fn snap_target_pos_with_tuck(
     edge: DockedEdge,
     pos: Pos2,
     area: Rect,
     body_box: [f32; 4],
     eff_scale: f32,
+    dpi_scale: f32,
+    tucked: bool,
 ) -> Pos2 {
-    let win_h = (CANVAS_H * eff_scale).round();
-    let body_l = body_box[0] * eff_scale;
-    let body_t = body_box[1] * eff_scale;
-    let body_r = body_box[2] * eff_scale;
-    let body_b = body_box[3] * eff_scale;
+    let scale = sanitize_ppp(dpi_scale);
+    let phys_scale = eff_scale * scale;
+    let win_h = (CANVAS_H * eff_scale).round() * scale;
+    let body_l = body_box[0] * phys_scale;
+    let body_t = body_box[1] * phys_scale;
+    let body_r = body_box[2] * phys_scale;
+    let body_b = body_box[3] * phys_scale;
     let body_w = (body_r - body_l).max(1.0);
-    let wall_inset = WALL_EDGE_INSET * eff_scale;
+    let body_h = (body_b - body_t).max(1.0);
+    let wall_inset = WALL_EDGE_INSET * phys_scale;
 
     let min_x = area.min.x - (body_l + wall_inset);
     let max_x = (area.max.x - (body_r - wall_inset)).max(min_x);
@@ -1845,25 +2537,37 @@ fn snap_target_pos(
 
     match edge {
         DockedEdge::Top => {
-            // 旋转 180° 后脚底位于画布顶部 (win_h - body_b) 处，对齐工作区顶边
-            let top_y = area.min.y - (win_h - body_b);
+            // 旋转 180° 后脚底位于画布顶部 (win_h - body_b)；贴边隐藏时藏入顶边只露倒挂头部
+            let tuck = if tucked { body_h * EDGE_TOP_TUCK_RATIO } else { 0.0 };
+            let top_y = area.min.y - (win_h - body_b) - tuck;
             Pos2::new(pos.x.clamp(min_x, max_x), top_y)
         }
         DockedEdge::Bottom => Pos2::new(pos.x.clamp(min_x, max_x), max_y),
         DockedEdge::Left => {
-            let left_x = area.min.x - body_l - body_w * EDGE_PEEK_TUCK_RATIO;
+            let tuck = if tucked {
+                body_w * EDGE_PEEK_TUCK_RATIO
+            } else {
+                body_w * 0.08
+            };
+            let left_x = area.min.x - body_l - tuck;
             Pos2::new(left_x, pos.y.clamp(min_y, max_y))
         }
         DockedEdge::Right => {
-            let right_x = area.max.x - body_r + body_w * EDGE_PEEK_TUCK_RATIO;
+            let tuck = if tucked {
+                body_w * EDGE_PEEK_TUCK_RATIO
+            } else {
+                body_w * 0.08
+            };
+            let right_x = area.max.x - body_r + tuck;
             Pos2::new(right_x, pos.y.clamp(min_y, max_y))
         }
     }
 }
 
-fn detect_edge_snap(
+fn detect_edge_snap_multi(
     pos: Pos2,
-    area: Rect,
+    cur: &MonitorArea,
+    monitors: &[MonitorArea],
     body_box: [f32; 4],
     eff_scale: f32,
     margin: f32,
@@ -1871,10 +2575,9 @@ fn detect_edge_snap(
     if !pos.x.is_finite() || !pos.y.is_finite() {
         return None;
     }
-    let body_l = pos.x + body_box[0] * eff_scale;
-    let body_t = pos.y + body_box[1] * eff_scale;
-    let body_r = pos.x + body_box[2] * eff_scale;
-    let body_b = pos.y + body_box[3] * eff_scale;
+    let phys_scale = eff_scale * sanitize_ppp(cur.scale);
+    let body = body_rect_phys(pos, body_box, phys_scale);
+    let area = cur.work;
 
     let mut best: Option<(DockedEdge, f32)> = None;
     let mut consider = |edge: DockedEdge, dist: f32| {
@@ -1883,63 +2586,148 @@ fn detect_edge_snap(
         }
     };
 
-    if body_t <= area.min.y + margin {
-        consider(DockedEdge::Top, (body_t - area.min.y).max(0.0));
+    if body.min.y <= area.min.y + margin
+        && !edge_is_shared_for_dock(monitors, cur, DockedEdge::Top, body)
+    {
+        consider(DockedEdge::Top, (body.min.y - area.min.y).max(0.0));
     }
-    if body_l <= area.min.x + margin {
-        consider(DockedEdge::Left, (body_l - area.min.x).max(0.0));
+    if body.min.x <= area.min.x + margin
+        && !edge_is_shared_for_dock(monitors, cur, DockedEdge::Left, body)
+    {
+        consider(DockedEdge::Left, (body.min.x - area.min.x).max(0.0));
     }
-    if body_r >= area.max.x - margin {
-        consider(DockedEdge::Right, (area.max.x - body_r).max(0.0));
+    if body.max.x >= area.max.x - margin
+        && !edge_is_shared_for_dock(monitors, cur, DockedEdge::Right, body)
+    {
+        consider(DockedEdge::Right, (area.max.x - body.max.x).max(0.0));
     }
-    if body_b >= area.max.y - margin {
-        consider(DockedEdge::Bottom, (area.max.y - body_b).max(0.0));
+    if body.max.y >= area.max.y - margin {
+        consider(DockedEdge::Bottom, (area.max.y - body.max.y).max(0.0));
     }
     best.map(|(e, _)| e)
 }
 
-fn detect_restored_edge(
+fn detect_restored_edge_on_monitor(
     saved_pos: Pos2,
-    area: Rect,
+    mon: &MonitorArea,
+    monitors: &[MonitorArea],
     body_box: [f32; 4],
     eff_scale: f32,
 ) -> Option<DockedEdge> {
     if !saved_pos.x.is_finite() || !saved_pos.y.is_finite() {
         return None;
     }
-    let tol = 6.0;
-    let body_l = body_box[0] * eff_scale;
-    let body_t = body_box[1] * eff_scale;
-    let body_r = body_box[2] * eff_scale;
-    let body_b = body_box[3] * eff_scale;
-    let wall_inset = WALL_EDGE_INSET * eff_scale;
+    let scale = sanitize_ppp(mon.scale);
+    let phys_scale = eff_scale * scale;
+    let tol = 6.0 * scale;
+    let area = mon.work;
+    let body = body_rect_phys(saved_pos, body_box, phys_scale);
+    let body_l = body_box[0] * phys_scale;
+    let body_t = body_box[1] * phys_scale;
+    let body_r = body_box[2] * phys_scale;
+    let body_b = body_box[3] * phys_scale;
+    let wall_inset = WALL_EDGE_INSET * phys_scale;
     let min_x = area.min.x - (body_l + wall_inset);
     let max_x = (area.max.x - (body_r - wall_inset)).max(min_x);
     let min_y = area.min.y - body_t;
     let max_y = (area.max.y - body_b).max(min_y);
 
-    let top_target = snap_target_pos(DockedEdge::Top, saved_pos, area, body_box, eff_scale);
+    let top_target =
+        snap_target_pos_with_tuck(DockedEdge::Top, saved_pos, area, body_box, eff_scale, scale, true);
     if (saved_pos.y - top_target.y).abs() <= tol
-        && saved_pos.x >= min_x - 60.0
-        && saved_pos.x <= max_x + 60.0
+        && saved_pos.x >= min_x - 60.0 * scale
+        && saved_pos.x <= max_x + 60.0 * scale
+        && !edge_is_shared_for_dock(monitors, mon, DockedEdge::Top, body)
     {
         return Some(DockedEdge::Top);
     }
-    let left_target = snap_target_pos(DockedEdge::Left, saved_pos, area, body_box, eff_scale);
+    let left_target = snap_target_pos_with_tuck(
+        DockedEdge::Left,
+        saved_pos,
+        area,
+        body_box,
+        eff_scale,
+        scale,
+        true,
+    );
     if (saved_pos.x - left_target.x).abs() <= tol
-        && saved_pos.y >= min_y - 20.0
-        && saved_pos.y <= max_y + 20.0
+        && saved_pos.y >= min_y - 20.0 * scale
+        && saved_pos.y <= max_y + 20.0 * scale
+        && !edge_is_shared_for_dock(monitors, mon, DockedEdge::Left, body)
     {
         return Some(DockedEdge::Left);
     }
-    let right_target = snap_target_pos(DockedEdge::Right, saved_pos, area, body_box, eff_scale);
+    let right_target = snap_target_pos_with_tuck(
+        DockedEdge::Right,
+        saved_pos,
+        area,
+        body_box,
+        eff_scale,
+        scale,
+        true,
+    );
     if (saved_pos.x - right_target.x).abs() <= tol
-        && saved_pos.y >= min_y - 20.0
-        && saved_pos.y <= max_y + 20.0
+        && saved_pos.y >= min_y - 20.0 * scale
+        && saved_pos.y <= max_y + 20.0 * scale
+        && !edge_is_shared_for_dock(monitors, mon, DockedEdge::Right, body)
     {
         return Some(DockedEdge::Right);
     }
     None
+}
+
+/// 启动首次落位：优先恢复任意已连接显示器上的贴边态或原屏站位；若原副屏已断开则回收到最近可用屏。
+fn restore_initial_pos(
+    saved_pos: Pos2,
+    monitors: &[MonitorArea],
+    body_box: [f32; 4],
+    eff_scale: f32,
+) -> (Pos2, Option<DockedEdge>, MonitorArea) {
+    if saved_pos.x.is_finite() && saved_pos.y.is_finite() {
+        for &mon in monitors {
+            if let Some(edge) =
+                detect_restored_edge_on_monitor(saved_pos, &mon, monitors, body_box, eff_scale)
+            {
+                let pos = snap_target_pos_with_tuck(
+                    edge,
+                    saved_pos,
+                    mon.work,
+                    body_box,
+                    eff_scale,
+                    mon.scale,
+                    true,
+                );
+                return (pos, Some(edge), mon);
+            }
+        }
+        for &mon in monitors {
+            let center = body_rect_phys(saved_pos, body_box, eff_scale * mon.scale).center();
+            if bounds_contains_half_open(mon.bounds, center) {
+                let pos = clamp_outer_edges(saved_pos, &mon, monitors, body_box, eff_scale);
+                return (pos, None, mon);
+            }
+        }
+    }
+    let fallback_mon = monitors
+        .iter()
+        .copied()
+        .find(|m| m.primary)
+        .or_else(|| monitors.first().copied())
+        .unwrap_or_else(|| default_monitor_area(1.0));
+    let target_mon = if saved_pos.x.is_finite() && saved_pos.y.is_finite() {
+        let approx_center =
+            body_rect_phys(saved_pos, body_box, eff_scale * fallback_mon.scale).center();
+        monitor_for_point(monitors, approx_center)
+    } else {
+        fallback_mon
+    };
+    let pos = clamp_initial_pos(
+        saved_pos,
+        target_mon.work,
+        body_box,
+        eff_scale * target_mon.scale,
+    );
+    (pos, None, target_mon)
 }
 
 fn rotate_point_around(p: Pos2, pivot: Pos2, angle_rad: f32) -> Pos2 {
@@ -1949,6 +2737,77 @@ fn rotate_point_around(p: Pos2, pivot: Pos2, angle_rad: f32) -> Pos2 {
         pivot.x + d.x * cos_a - d.y * sin_a,
         pivot.y + d.x * sin_a + d.y * cos_a,
     )
+}
+
+fn costume_draw_rect(
+    tex_size: Vec2,
+    full: Rect,
+    body_box: [f32; 4],
+    eff_scale: f32,
+    feet_anchor_y: f32,
+    squish_x: f32,
+    squish_y: f32,
+) -> Rect {
+    let aspect = (tex_size.x / tex_size.y.max(1.0)).clamp(0.4, 2.5);
+    let base_h = (body_box[3] - body_box[1]) * eff_scale * 1.06;
+    let draw_ch = base_h * squish_y;
+    let draw_cw = base_h * aspect * squish_x;
+    let body_cx = full.left() + (body_box[0] + body_box[2]) * 0.5 * eff_scale;
+    Rect::from_min_size(
+        Pos2::new(body_cx - draw_cw * 0.5, feet_anchor_y - draw_ch),
+        Vec2::new(draw_cw, draw_ch),
+    )
+}
+
+/// 无纹理兜底命中：按未外扩的真实 `body_box` 反旋转判定，避免扩大透明边缘。
+fn body_box_hit_test(
+    local_pos: Pos2,
+    full: Rect,
+    body_box: [f32; 4],
+    eff_scale: f32,
+    rot_pivot: Pos2,
+    angle_rad: f32,
+) -> bool {
+    let unrotated = if angle_rad.abs() > 1e-4 {
+        rotate_point_around(local_pos, rot_pivot, -angle_rad)
+    } else {
+        local_pos
+    };
+    let rect = Rect::from_min_max(
+        Pos2::new(
+            full.left() + body_box[0] * eff_scale,
+            full.top() + body_box[1] * eff_scale,
+        ),
+        Pos2::new(
+            full.left() + body_box[2] * eff_scale,
+            full.top() + body_box[3] * eff_scale,
+        ),
+    );
+    rect.contains(unrotated)
+}
+
+/// 决定桌宠窗口当前帧是否应开启鼠标穿透：
+/// - 拖拽/弹弓蓄力或右键菜单打开期间：保持可交互（不穿透）；
+/// - 鼠标是在穿透状态或窗外按下（正在操作下层窗口）：松开前全程保持穿透；
+/// - 鼠标是在桌宠实体上按下且尚未松开：保持可交互，防止轻点边缘抖动丢点击；
+/// - 其余悬停状态：仅当命中角色非透明像素时接收输入，透明空白区与对话气泡全部穿透。
+fn should_passthrough_mouse(
+    pixel_hit: bool,
+    mode: PetMode,
+    context_menu_open: bool,
+    any_btn_down: bool,
+    foreign_pointer_down: bool,
+) -> bool {
+    if matches!(mode, PetMode::Dragging | PetMode::SlingshotAim) || context_menu_open {
+        return false;
+    }
+    if foreign_pointer_down {
+        return true;
+    }
+    if any_btn_down {
+        return false;
+    }
+    !pixel_hit
 }
 
 fn paint_rotated_image(
@@ -1980,21 +2839,219 @@ fn paint_rotated_image(
 }
 
 #[cfg(windows)]
-fn global_cursor_pos(ppp: f32) -> Option<Pos2> {
-    use windows::Win32::Foundation::POINT;
-    use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
-    let mut pt = POINT::default();
-    unsafe { GetCursorPos(&mut pt) }.ok()?;
-    Some(physical_pos_to_logical(Pos2::new(pt.x as f32, pt.y as f32), ppp))
+fn is_valid_window(hwnd: isize) -> bool {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::IsWindow;
+    hwnd != 0 && unsafe { IsWindow(HWND(hwnd as *mut _)).as_bool() }
 }
 
 #[cfg(not(windows))]
-fn global_cursor_pos(_ppp: f32) -> Option<Pos2> {
+fn is_valid_window(_hwnd: isize) -> bool {
+    false
+}
+
+#[cfg(windows)]
+fn find_pet_window_hwnd() -> Option<isize> {
+    use windows::Win32::Foundation::{BOOL, HWND, LPARAM};
+    use windows::Win32::System::Threading::GetCurrentProcessId;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindowTextW, GetWindowThreadProcessId,
+    };
+
+    struct FindCtx {
+        target_pid: u32,
+        found: Option<isize>,
+    }
+
+    unsafe extern "system" fn visit(hwnd: HWND, data: LPARAM) -> BOOL {
+        let ctx = &mut *(data.0 as *mut FindCtx);
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid != ctx.target_pid {
+            return BOOL(1);
+        }
+        let mut buf = [0u16; 32];
+        let len = GetWindowTextW(hwnd, &mut buf);
+        if len > 0 && String::from_utf16_lossy(&buf[..len as usize]) == "桌宠" {
+            ctx.found = Some(hwnd.0 as isize);
+            return BOOL(0);
+        }
+        BOOL(1)
+    }
+
+    let mut ctx = FindCtx {
+        target_pid: unsafe { GetCurrentProcessId() },
+        found: None,
+    };
+    unsafe {
+        let _ = EnumWindows(Some(visit), LPARAM(&mut ctx as *mut FindCtx as isize));
+    }
+    ctx.found
+}
+
+#[cfg(not(windows))]
+fn find_pet_window_hwnd() -> Option<isize> {
     None
 }
 
 #[cfg(windows)]
-fn work_area_rect(ppp: f32) -> Rect {
+fn window_rect_phys(hwnd: isize) -> Option<Rect> {
+    use windows::Win32::Foundation::{HWND, RECT};
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsWindow};
+    if hwnd == 0 {
+        return None;
+    }
+    let h = HWND(hwnd as *mut _);
+    unsafe {
+        if !IsWindow(h).as_bool() {
+            return None;
+        }
+        let mut r = RECT::default();
+        GetWindowRect(h, &mut r).ok()?;
+        if r.right <= r.left || r.bottom <= r.top {
+            return None;
+        }
+        Some(Rect::from_min_max(
+            Pos2::new(r.left as f32, r.top as f32),
+            Pos2::new(r.right as f32, r.bottom as f32),
+        ))
+    }
+}
+
+#[cfg(not(windows))]
+fn window_rect_phys(_hwnd: isize) -> Option<Rect> {
+    None
+}
+
+#[cfg(windows)]
+fn apply_pet_window_passthrough(hwnd: isize, passthrough: bool) -> bool {
+    use windows::Win32::Foundation::{COLORREF, HWND};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindowLongPtrW, IsWindow, SetLayeredWindowAttributes, SetWindowLongPtrW, GWL_EXSTYLE,
+        LWA_ALPHA, WS_EX_LAYERED, WS_EX_TRANSPARENT,
+    };
+    if hwnd == 0 {
+        return false;
+    }
+    let h = HWND(hwnd as *mut _);
+    unsafe {
+        if !IsWindow(h).as_bool() {
+            return false;
+        }
+        let ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
+        let transparent = WS_EX_TRANSPARENT.0 as isize;
+        let layered = WS_EX_LAYERED.0 as isize;
+        if passthrough {
+            if (ex & (transparent | layered)) != (transparent | layered) {
+                SetWindowLongPtrW(h, GWL_EXSTYLE, ex | transparent | layered);
+                // 与 native.rs 保持一致：切入 WS_EX_LAYERED 时初始化整窗 alpha=255，避免 OpenGL 透明窗隐身
+                let _ = SetLayeredWindowAttributes(h, COLORREF(0), 255, LWA_ALPHA);
+            }
+        } else if (ex & transparent) != 0 {
+            SetWindowLongPtrW(h, GWL_EXSTYLE, ex & !(transparent | layered));
+        }
+    }
+    true
+}
+
+#[cfg(not(windows))]
+fn apply_pet_window_passthrough(_hwnd: isize, _passthrough: bool) -> bool {
+    false
+}
+
+#[cfg(windows)]
+fn global_cursor_pos_phys() -> Option<Pos2> {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+    let mut pt = POINT::default();
+    unsafe { GetCursorPos(&mut pt) }.ok()?;
+    Some(Pos2::new(pt.x as f32, pt.y as f32))
+}
+
+#[cfg(not(windows))]
+fn global_cursor_pos_phys() -> Option<Pos2> {
+    None
+}
+
+#[cfg(windows)]
+fn enumerate_monitor_areas_win32(zoom_factor: f32) -> Vec<MonitorArea> {
+    use windows::Win32::Foundation::{BOOL, LPARAM, RECT};
+    use windows::Win32::Graphics::Gdi::{
+        EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO,
+    };
+    use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+
+    struct CollectCtx {
+        zoom: f32,
+        areas: Vec<MonitorArea>,
+    }
+
+    unsafe extern "system" fn visit(
+        monitor: HMONITOR,
+        _: HDC,
+        _: *mut RECT,
+        data: LPARAM,
+    ) -> BOOL {
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(monitor, &mut info).as_bool() {
+            let b = info.rcMonitor;
+            let w = info.rcWork;
+            if b.right > b.left && b.bottom > b.top {
+                let (mut dpi_x, mut dpi_y) = (96u32, 96u32);
+                if GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y).is_err()
+                    || dpi_x == 0
+                {
+                    dpi_x = 96;
+                }
+                let ctx = &mut *(data.0 as *mut CollectCtx);
+                let bounds = Rect::from_min_max(
+                    Pos2::new(b.left as f32, b.top as f32),
+                    Pos2::new(b.right as f32, b.bottom as f32),
+                );
+                let work = if w.right > w.left && w.bottom > w.top {
+                    Rect::from_min_max(
+                        Pos2::new(w.left as f32, w.top as f32),
+                        Pos2::new(w.right as f32, w.bottom as f32),
+                    )
+                } else {
+                    bounds
+                };
+                ctx.areas.push(MonitorArea {
+                    bounds,
+                    work,
+                    scale: sanitize_ppp((dpi_x as f32 / 96.0) * ctx.zoom),
+                    primary: (info.dwFlags & 1) != 0,
+                });
+            }
+        }
+        BOOL(1)
+    }
+
+    let mut collect = CollectCtx {
+        zoom: sanitize_ppp(zoom_factor),
+        areas: Vec::new(),
+    };
+    unsafe {
+        let _ = EnumDisplayMonitors(
+            None,
+            None,
+            Some(visit),
+            LPARAM(&mut collect as *mut CollectCtx as isize),
+        );
+    }
+    collect.areas
+}
+
+#[cfg(not(windows))]
+fn enumerate_monitor_areas_win32(_zoom_factor: f32) -> Vec<MonitorArea> {
+    Vec::new()
+}
+
+#[cfg(windows)]
+fn primary_work_area_phys() -> Rect {
     use windows::Win32::Foundation::RECT;
     use windows::Win32::UI::WindowsAndMessaging::{
         SystemParametersInfoW, SPI_GETWORKAREA, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
@@ -2009,12 +3066,9 @@ fn work_area_rect(ppp: f32) -> Rect {
         )
     };
     if ok.is_ok() && r.right > r.left && r.bottom > r.top {
-        physical_rect_to_logical(
-            Rect::from_min_max(
-                Pos2::new(r.left as f32, r.top as f32),
-                Pos2::new(r.right as f32, r.bottom as f32),
-            ),
-            ppp,
+        Rect::from_min_max(
+            Pos2::new(r.left as f32, r.top as f32),
+            Pos2::new(r.right as f32, r.bottom as f32),
         )
     } else {
         Rect::from_min_max(Pos2::ZERO, Pos2::new(1920.0, 1040.0))
@@ -2022,7 +3076,7 @@ fn work_area_rect(ppp: f32) -> Rect {
 }
 
 #[cfg(not(windows))]
-fn work_area_rect(_ppp: f32) -> Rect {
+fn primary_work_area_phys() -> Rect {
     Rect::from_min_max(Pos2::ZERO, Pos2::new(1920.0, 1040.0))
 }
 
@@ -2329,6 +3383,15 @@ fn read_live_ai_state() -> Option<LiveAiSnap> {
 mod tests {
     use super::*;
 
+    fn mon(bounds: Rect, work: Rect, scale: f32, primary: bool) -> MonitorArea {
+        MonitorArea {
+            bounds,
+            work,
+            scale,
+            primary,
+        }
+    }
+
     #[test]
     fn physical_work_area_and_cursor_convert_to_logical_points() {
         let phys_area = Rect::from_min_max(Pos2::ZERO, Pos2::new(2880.0, 1704.0));
@@ -2376,27 +3439,55 @@ mod tests {
     #[test]
     fn edge_snap_detects_all_four_edges_and_rotates_top_180_degrees() {
         let area = Rect::from_min_max(Pos2::ZERO, Pos2::new(1440.0, 852.0));
+        let m = mon(area, area, 1.0, true);
+        let monitors = [m];
         let eff_scale = DEFAULT_SCALE;
         let margin = EDGE_SNAP_MARGIN * eff_scale;
         let win_h = (CANVAS_H * eff_scale).round();
 
-        // 拖近上边缘 -> 吸附 Top，目标角度 180°，脚底翻转后贴齐 area.min.y
+        // 拖近上边缘 -> 吸附 Top，目标角度 180°，藏边时隐藏上半身仅露倒挂头部，悬停探出时脚底贴齐 area.min.y
         let near_top = Pos2::new(500.0, area.min.y - DEFAULT_BODY_BOX[1] * eff_scale + 10.0);
-        let top_edge = detect_edge_snap(near_top, area, DEFAULT_BODY_BOX, eff_scale, margin);
+        let top_edge =
+            detect_edge_snap_multi(near_top, &m, &monitors, DEFAULT_BODY_BOX, eff_scale, margin);
         assert_eq!(top_edge, Some(DockedEdge::Top));
         assert_eq!(DockedEdge::Top.target_angle_deg(), 180.0);
-        let top_pos = snap_target_pos(DockedEdge::Top, near_top, area, DEFAULT_BODY_BOX, eff_scale);
-        let expected_top_y = area.min.y - (win_h - DEFAULT_BODY_BOX[3] * eff_scale);
+        let body_h = (DEFAULT_BODY_BOX[3] - DEFAULT_BODY_BOX[1]) * eff_scale;
+        let top_pos = snap_target_pos_with_tuck(
+            DockedEdge::Top,
+            near_top,
+            area,
+            DEFAULT_BODY_BOX,
+            eff_scale,
+            1.0,
+            true,
+        );
+        let expected_top_y =
+            area.min.y - (win_h - DEFAULT_BODY_BOX[3] * eff_scale) - body_h * EDGE_TOP_TUCK_RATIO;
         assert!((top_pos.y - expected_top_y).abs() < 1e-3);
+        // 藏边后头部仍在屏幕可见范围内
+        assert!(top_pos.y + (win_h - DEFAULT_BODY_BOX[1] * eff_scale) > area.min.y + 40.0);
+        let top_peek_pos = snap_target_pos_with_tuck(
+            DockedEdge::Top,
+            near_top,
+            area,
+            DEFAULT_BODY_BOX,
+            eff_scale,
+            1.0,
+            false,
+        );
+        assert!(
+            (top_peek_pos.y - (area.min.y - (win_h - DEFAULT_BODY_BOX[3] * eff_scale))).abs()
+                < 1e-3
+        );
         assert_eq!(
-            detect_restored_edge(top_pos, area, DEFAULT_BODY_BOX, eff_scale),
+            detect_restored_edge_on_monitor(top_pos, &m, &monitors, DEFAULT_BODY_BOX, eff_scale),
             Some(DockedEdge::Top)
         );
 
         // 拖近左边缘 -> 吸附 Left，+45° 探头
         let near_left = Pos2::new(area.min.x - DEFAULT_BODY_BOX[0] * eff_scale + 8.0, 300.0);
         assert_eq!(
-            detect_edge_snap(near_left, area, DEFAULT_BODY_BOX, eff_scale, margin),
+            detect_edge_snap_multi(near_left, &m, &monitors, DEFAULT_BODY_BOX, eff_scale, margin),
             Some(DockedEdge::Left)
         );
         assert_eq!(DockedEdge::Left.target_angle_deg(), EDGE_PEEK_ANGLE_DEG);
@@ -2404,7 +3495,14 @@ mod tests {
         // 拖近右边缘 -> 吸附 Right，-45° 探头
         let near_right = Pos2::new(area.max.x - DEFAULT_BODY_BOX[2] * eff_scale - 8.0, 300.0);
         assert_eq!(
-            detect_edge_snap(near_right, area, DEFAULT_BODY_BOX, eff_scale, margin),
+            detect_edge_snap_multi(
+                near_right,
+                &m,
+                &monitors,
+                DEFAULT_BODY_BOX,
+                eff_scale,
+                margin
+            ),
             Some(DockedEdge::Right)
         );
         assert_eq!(DockedEdge::Right.target_angle_deg(), -EDGE_PEEK_ANGLE_DEG);
@@ -2412,7 +3510,14 @@ mod tests {
         // 拖近下边缘 -> 吸附 Bottom，0° 站立
         let near_bottom = Pos2::new(500.0, area.max.y - DEFAULT_BODY_BOX[3] * eff_scale - 10.0);
         assert_eq!(
-            detect_edge_snap(near_bottom, area, DEFAULT_BODY_BOX, eff_scale, margin),
+            detect_edge_snap_multi(
+                near_bottom,
+                &m,
+                &monitors,
+                DEFAULT_BODY_BOX,
+                eff_scale,
+                margin
+            ),
             Some(DockedEdge::Bottom)
         );
         assert_eq!(DockedEdge::Bottom.target_angle_deg(), 0.0);
@@ -2420,7 +3525,7 @@ mod tests {
         // 屏幕正中 -> 不吸附
         let center = Pos2::new(500.0, 300.0);
         assert_eq!(
-            detect_edge_snap(center, area, DEFAULT_BODY_BOX, eff_scale, margin),
+            detect_edge_snap_multi(center, &m, &monitors, DEFAULT_BODY_BOX, eff_scale, margin),
             None
         );
 
@@ -2430,5 +3535,467 @@ mod tests {
         let rot180 = rotate_point_around(pt, pivot, std::f32::consts::PI);
         assert!((rot180.x - (2.0 * pivot.x - pt.x)).abs() < 1e-3);
         assert!((rot180.y - (2.0 * pivot.y - pt.y)).abs() < 1e-3);
+    }
+
+    #[test]
+    fn multi_monitor_shared_seam_does_not_trap_or_tuck_while_outer_edges_still_snap() {
+        // 复现双屏异高混 DPI 布局：左屏 1920x1080@100%（主屏），右屏 3840x2160@200%（副屏）
+        let left = mon(
+            Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1920.0, 1080.0)),
+            Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1920.0, 1040.0)),
+            1.0,
+            true,
+        );
+        let right = mon(
+            Rect::from_min_max(Pos2::new(1920.0, 0.0), Pos2::new(5760.0, 2160.0)),
+            Rect::from_min_max(Pos2::new(1920.0, 0.0), Pos2::new(5760.0, 2080.0)),
+            2.0,
+            false,
+        );
+        let monitors = [left, right];
+        let eff_scale = DEFAULT_SCALE;
+
+        // 1. 拖到左屏右边缘中上部（与右屏拼接共享边）-> 不触发右侧藏边吸附
+        let near_left_seam = Pos2::new(
+            left.work.max.x - DEFAULT_BODY_BOX[2] * eff_scale - 6.0,
+            400.0,
+        );
+        assert_eq!(
+            detect_edge_snap_multi(
+                near_left_seam,
+                &left,
+                &monitors,
+                DEFAULT_BODY_BOX,
+                eff_scale,
+                EDGE_SNAP_MARGIN * eff_scale * left.scale,
+            ),
+            None
+        );
+
+        // 2. 拖到右屏左边缘中上部（与左屏拼接共享边）-> 同样不触发左侧藏边吸附
+        let near_right_upper_seam = Pos2::new(
+            right.work.min.x - DEFAULT_BODY_BOX[0] * eff_scale * right.scale + 10.0,
+            400.0,
+        );
+        assert_eq!(
+            detect_edge_snap_multi(
+                near_right_upper_seam,
+                &right,
+                &monitors,
+                DEFAULT_BODY_BOX,
+                eff_scale,
+                EDGE_SNAP_MARGIN * eff_scale * right.scale,
+            ),
+            None
+        );
+
+        // 3. 拖到右屏左边缘下半区（高于左屏底部 1080 以下的外露边）-> 允许左侧吸附藏边
+        let near_right_lower_outer = Pos2::new(
+            right.work.min.x - DEFAULT_BODY_BOX[0] * eff_scale * right.scale + 10.0,
+            1350.0,
+        );
+        assert_eq!(
+            detect_edge_snap_multi(
+                near_right_lower_outer,
+                &right,
+                &monitors,
+                DEFAULT_BODY_BOX,
+                eff_scale,
+                EDGE_SNAP_MARGIN * eff_scale * right.scale,
+            ),
+            Some(DockedEdge::Left)
+        );
+
+        // 4. 拖到右屏最右外边缘 -> 允许右侧吸附藏边
+        let near_right_outer = Pos2::new(
+            right.work.max.x - DEFAULT_BODY_BOX[2] * eff_scale * right.scale - 10.0,
+            900.0,
+        );
+        assert_eq!(
+            detect_edge_snap_multi(
+                near_right_outer,
+                &right,
+                &monitors,
+                DEFAULT_BODY_BOX,
+                eff_scale,
+                EDGE_SNAP_MARGIN * eff_scale * right.scale,
+            ),
+            Some(DockedEdge::Right)
+        );
+    }
+
+    #[test]
+    fn thrown_pet_crosses_shared_seam_and_bounces_off_dead_zone_wall() {
+        let left = mon(
+            Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1920.0, 1080.0)),
+            Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1920.0, 1040.0)),
+            1.0,
+            true,
+        );
+        let right = mon(
+            Rect::from_min_max(Pos2::new(1920.0, 0.0), Pos2::new(5760.0, 2160.0)),
+            Rect::from_min_max(Pos2::new(1920.0, 0.0), Pos2::new(5760.0, 2080.0)),
+            2.0,
+            false,
+        );
+        let monitors = [left, right];
+        let eff_scale = DEFAULT_SCALE;
+
+        // 1. 从左屏向右甩飞，应穿过 x=1920 进入右屏（不被左屏右边界挡住）
+        let mut pet = DesktopPet::new("");
+        pet.mode = PetMode::Thrown;
+        pet.pos = Pos2::new(1650.0, 300.0);
+        pet.vel = Vec2::new(1800.0, -50.0);
+        for _ in 0..12 {
+            pet.step_physics(0.016, eff_scale, DEFAULT_BODY_BOX, None, &monitors, 1.0);
+        }
+        let body = body_rect_phys(pet.pos, DEFAULT_BODY_BOX, eff_scale);
+        assert!(
+            body.center().x > 1920.0,
+            "向右甩飞应直接跨进右屏，实际 center.x = {}",
+            body.center().x
+        );
+        assert!(pet.vel.x > 0.0, "穿过拼接边不应反弹反向");
+
+        // 2. 在右屏下半区（y=1500，左侧是左屏下方的无屏幕死区）向左甩飞，应在 x=1920 处反弹留在右屏内
+        let mut pet2 = DesktopPet::new("");
+        pet2.mode = PetMode::Thrown;
+        pet2.pos = Pos2::new(1920.0 - DEFAULT_BODY_BOX[0] * eff_scale * 2.0 + 30.0, 1300.0);
+        pet2.vel = Vec2::new(-1800.0, 0.0);
+        for _ in 0..8 {
+            pet2.step_physics(0.016, eff_scale, DEFAULT_BODY_BOX, None, &monitors, 2.0);
+        }
+        let body2 = body_rect_phys(pet2.pos, DEFAULT_BODY_BOX, eff_scale * 2.0);
+        assert!(
+            body2.center().x >= 1920.0,
+            "左屏下方死区应拦截反弹，实际 center.x = {}",
+            body2.center().x
+        );
+        assert!(pet2.vel.x > 0.0, "撞到死区外边界后应向右反弹");
+    }
+
+    #[test]
+    fn restore_initial_pos_preserves_secondary_monitor_and_recovers_on_disconnect() {
+        let left_neg = mon(
+            Rect::from_min_max(Pos2::new(-1920.0, 0.0), Pos2::new(0.0, 1080.0)),
+            Rect::from_min_max(Pos2::new(-1920.0, 0.0), Pos2::new(0.0, 1040.0)),
+            1.0,
+            false,
+        );
+        let right_primary = mon(
+            Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(3840.0, 2160.0)),
+            Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(3840.0, 2080.0)),
+            2.0,
+            true,
+        );
+        let both = [left_neg, right_primary];
+        let eff_scale = DEFAULT_SCALE;
+
+        // 1. 保存在负坐标左侧副屏上的站位应原样恢复
+        let saved_on_left = Pos2::new(-1200.0, 420.0);
+        let (pos, edge, chosen) =
+            restore_initial_pos(saved_on_left, &both, DEFAULT_BODY_BOX, eff_scale);
+        assert_eq!(edge, None);
+        assert_eq!(chosen.bounds, left_neg.bounds);
+        assert!((pos - saved_on_left).length() < 1e-3);
+
+        // 2. 保存在主屏最右侧（200% DPI）贴边隐藏态应精准恢复贴边
+        let docked_right = snap_target_pos_with_tuck(
+            DockedEdge::Right,
+            Pos2::new(3600.0, 900.0),
+            right_primary.work,
+            DEFAULT_BODY_BOX,
+            eff_scale,
+            right_primary.scale,
+            true,
+        );
+        let (pos2, edge2, chosen2) =
+            restore_initial_pos(docked_right, &both, DEFAULT_BODY_BOX, eff_scale);
+        assert_eq!(edge2, Some(DockedEdge::Right));
+        assert_eq!(chosen2.bounds, right_primary.bounds);
+        assert!((pos2 - docked_right).length() < 1e-3);
+
+        // 3. 左侧副屏拔掉后，原负坐标位置自动回收到主屏可见工作区内
+        let (recovered, edge3, chosen3) =
+            restore_initial_pos(saved_on_left, &[right_primary], DEFAULT_BODY_BOX, eff_scale);
+        assert_eq!(edge3, None);
+        assert_eq!(chosen3.bounds, right_primary.bounds);
+        let body = body_rect_phys(recovered, DEFAULT_BODY_BOX, eff_scale * right_primary.scale);
+        assert!(body.min.x >= right_primary.work.min.x - 1.0);
+        assert!(body.max.x <= right_primary.work.max.x + 1.0);
+    }
+
+    #[test]
+    fn mixed_dpi_drag_stabilization_prevents_boundary_oscillation() {
+        let left = mon(
+            Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1920.0, 1080.0)),
+            Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1920.0, 1040.0)),
+            1.0,
+            true,
+        );
+        let right = mon(
+            Rect::from_min_max(Pos2::new(1920.0, 0.0), Pos2::new(5760.0, 2160.0)),
+            Rect::from_min_max(Pos2::new(1920.0, 0.0), Pos2::new(5760.0, 2080.0)),
+            2.0,
+            false,
+        );
+        let monitors = [left, right];
+        let win_size = Vec2::new((CANVAS_W * DEFAULT_SCALE).round(), (CANVAS_H * DEFAULT_SCALE).round());
+        // 复现偏右侧抓点 (310, 130) 刚跨进右屏 (x=2010) 且 DPI 从 1.0 翻倍到 2.0 的瞬间
+        let cur_phys = Pos2::new(2010.0, 530.0);
+        let offset_logical = Vec2::new(310.0, 130.0);
+        let raw_pos = cur_phys - offset_logical * 2.0;
+        let (stable_pos, stable_offset) = stabilize_drag_across_dpi(
+            cur_phys,
+            raw_pos,
+            offset_logical,
+            win_size,
+            2.0,
+            &monitors,
+        );
+        let stable_center = stable_pos + win_size * 2.0 * 0.5;
+        assert!(
+            stable_center.x > right.bounds.min.x,
+            "稳定后窗口中心应留在右屏内防止 DPI 震荡，实际 center.x = {}",
+            stable_center.x
+        );
+        assert!((cur_phys - (stable_pos + stable_offset * 2.0)).length() < 1e-3);
+    }
+
+    #[test]
+    fn alpha_mask_hit_test_handles_rotation_flip_and_transparent_corners() {
+        let mut rgba = image::RgbaImage::new(640, 360);
+        // 在画布中上部绘制一块不对称实体（模拟头顶居中缩窄、右下角透明空白），并在空白角放 WebP 残余低 alpha 噪点
+        for y in 80..220 {
+            for x in 290..350 {
+                rgba.put_pixel(x, y, image::Rgba([80, 120, 220, 255]));
+            }
+        }
+        // 右侧伸出一小撮发梢，用于验证水平翻转镜像
+        for y in 150..180 {
+            for x in 360..400 {
+                rgba.put_pixel(x, y, image::Rgba([80, 120, 220, 240]));
+            }
+        }
+        // 低 alpha 噪点（低于 ALPHA_HIT_THRESHOLD）必须被忽略
+        rgba.put_pixel(230, 90, image::Rgba([80, 120, 220, 12]));
+
+        let mask = AlphaMask::from_rgba(&rgba, ALPHA_HIT_THRESHOLD);
+        let eff_scale = DEFAULT_SCALE;
+        let win_w = (CANVAS_W * eff_scale).round();
+        let win_h = (CANVAS_H * eff_scale).round();
+        let full = Rect::from_min_size(Pos2::ZERO, Vec2::new(win_w, win_h));
+        let pivot = full.center();
+
+        // 1. 正常 0°：命中实体中心，忽略低 alpha 噪点与 body_box 内透明角落
+        assert!(mask.hit_test(
+            Pos2::new(320.0 * eff_scale, 150.0 * eff_scale),
+            full,
+            pivot,
+            0.0,
+            false
+        ));
+        assert!(!mask.hit_test(
+            Pos2::new(230.0 * eff_scale, 90.0 * eff_scale),
+            full,
+            pivot,
+            0.0,
+            false
+        ));
+        assert!(!mask.hit_test(
+            Pos2::new(420.0 * eff_scale, 80.0 * eff_scale),
+            full,
+            pivot,
+            0.0,
+            false
+        ));
+
+        // 2. 水平翻转：原图右侧 x=380 的发梢翻转后应命中左侧 x=260，原右侧变为未命中
+        assert!(mask.hit_test(
+            Pos2::new(380.0 * eff_scale, 165.0 * eff_scale),
+            full,
+            pivot,
+            0.0,
+            false
+        ));
+        assert!(!mask.hit_test(
+            Pos2::new(380.0 * eff_scale, 165.0 * eff_scale),
+            full,
+            pivot,
+            0.0,
+            true
+        ));
+        assert!(mask.hit_test(
+            Pos2::new(260.0 * eff_scale, 165.0 * eff_scale),
+            full,
+            pivot,
+            0.0,
+            true
+        ));
+
+        // 3. 顶部倒挂 180°：实体中心 y=150 旋转到 y=210 应命中；倒挂后头顶右下透明角 (x=420, y=280) 必须穿透
+        let pi = std::f32::consts::PI;
+        assert!(mask.hit_test(
+            Pos2::new(320.0 * eff_scale, 210.0 * eff_scale),
+            full,
+            pivot,
+            pi,
+            false
+        ));
+        assert!(!mask.hit_test(
+            Pos2::new(420.0 * eff_scale, 280.0 * eff_scale),
+            full,
+            pivot,
+            pi,
+            false
+        ));
+
+        // 4. 贴左边 +45° 旋转：原实体点旋转 +45° 后命中，反方向对称点未命中
+        let ang = EDGE_PEEK_ANGLE_DEG.to_radians();
+        let rotated_hit = rotate_point_around(
+            Pos2::new(320.0 * eff_scale, 110.0 * eff_scale),
+            pivot,
+            ang,
+        );
+        let unrotated_miss = Pos2::new(320.0 * eff_scale, 280.0 * eff_scale);
+        assert!(mask.hit_test(rotated_hit, full, pivot, ang, false));
+        assert!(!mask.hit_test(unrotated_miss, full, pivot, ang, false));
+    }
+
+    #[test]
+    fn real_shenshen_idle_frame_rejects_upside_down_head_corner_transparent_area() {
+        let Some(dir) = find_assets_characters_dir("") else {
+            return;
+        };
+        let chars = scan_characters(&dir);
+        let Some(shenshen) = chars.iter().find(|c| c.id == "shenshen") else {
+            return;
+        };
+        let Some(first_frame) = shenshen
+            .clips
+            .get("idle")
+            .and_then(|v| v.first())
+            .and_then(|e| e.frames.first())
+        else {
+            return;
+        };
+        let bytes = std::fs::read(first_frame).expect("read shenshen idle frame");
+        let rgba = image::load_from_memory(&bytes)
+            .expect("decode shenshen idle frame")
+            .to_rgba8();
+        let mask = AlphaMask::from_rgba(&rgba, ALPHA_HIT_THRESHOLD);
+
+        let eff_scale = DEFAULT_SCALE;
+        let win_w = (CANVAS_W * eff_scale).round();
+        let win_h = (CANVAS_H * eff_scale).round();
+        let full = Rect::from_min_size(Pos2::ZERO, Vec2::new(win_w, win_h));
+        let pivot = full.center();
+        let pi = std::f32::consts::PI;
+
+        // 倒挂状态下：角色头/躯干实体中心必须命中
+        assert!(mask.hit_test(
+            Pos2::new(320.0 * eff_scale, 200.0 * eff_scale),
+            full,
+            pivot,
+            pi,
+            false
+        ));
+
+        // 复现用户截图中的红框位置：旧版外扩矩形 hit_rect 右下角（约画布 x=428+14/0.72, y=300 附近透明空白区）
+        // 像素级判定下必须为未命中，点击直接穿透给下层窗口
+        let old_bug_corner = Pos2::new(
+            (CANVAS_W - shenshen.body_box[0]) * eff_scale + 4.0,
+            (CANVAS_H - shenshen.body_box[1]) * eff_scale - 6.0,
+        );
+        assert!(
+            !mask.hit_test(old_bug_corner, full, pivot, pi, false),
+            "倒挂头顶右下透明角不应再命中桌宠"
+        );
+        // 角色两侧宽大透明留白同样必须穿透
+        assert!(!mask.hit_test(
+            Pos2::new(80.0 * eff_scale, 180.0 * eff_scale),
+            full,
+            pivot,
+            pi,
+            false
+        ));
+    }
+
+    #[test]
+    fn passthrough_policy_protects_foreign_drag_and_context_menu() {
+        // 透明区悬停 -> 穿透
+        assert!(should_passthrough_mouse(false, PetMode::Idle, false, false, false));
+        // 实体像素悬停 -> 接收鼠标
+        assert!(!should_passthrough_mouse(true, PetMode::Idle, false, false, false));
+        // 拖拽 / 弹弓蓄力期间即使光标短暂偏离像素 -> 不穿透
+        assert!(!should_passthrough_mouse(false, PetMode::Dragging, false, true, false));
+        assert!(!should_passthrough_mouse(false, PetMode::SlingshotAim, false, true, false));
+        // 右键菜单打开期间，光标移到菜单项（透明底上方）-> 不穿透
+        assert!(!should_passthrough_mouse(false, PetMode::Idle, true, false, false));
+        // 外部窗口发起拖拽/框选划过桌宠实体 -> 全程保持穿透不截胡
+        assert!(should_passthrough_mouse(true, PetMode::Idle, false, true, true));
+        // 在桌宠实体上按下后未松手前轻微滑出边缘 -> 保持不穿透防止丢点击
+        assert!(!should_passthrough_mouse(false, PetMode::Idle, false, true, false));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn pet_window_passthrough_toggles_win32_hittest() {
+        use windows::core::w;
+        use windows::Win32::Foundation::{HWND, POINT};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, GetWindowLongPtrW, WindowFromPoint, GWL_EXSTYLE,
+            WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+            WS_POPUP, WS_VISIBLE,
+        };
+
+        struct TempWin(HWND);
+        impl Drop for TempWin {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = DestroyWindow(self.0);
+                }
+            }
+        }
+
+        unsafe {
+            let create = || {
+                CreateWindowExW(
+                    WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
+                    w!("BUTTON"),
+                    w!(""),
+                    WS_POPUP | WS_VISIBLE,
+                    220,
+                    220,
+                    90,
+                    60,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap()
+            };
+            let under = TempWin(create());
+            let pet = TempWin(create());
+            let probe = || {
+                std::thread::spawn(|| WindowFromPoint(POINT { x: 260, y: 250 }).0 as usize)
+                    .join()
+                    .unwrap()
+            };
+
+            // 开启穿透：应写入 WS_EX_TRANSPARENT | WS_EX_LAYERED，且跨线程 WindowFromPoint 命中下层窗口
+            assert!(apply_pet_window_passthrough(pet.0 .0 as isize, true));
+            let ex_on = GetWindowLongPtrW(pet.0, GWL_EXSTYLE);
+            let mask = (WS_EX_TRANSPARENT | WS_EX_LAYERED).0 as isize;
+            assert_eq!(ex_on & mask, mask);
+            assert_eq!(probe(), under.0 .0 as usize, "透明区穿透时点击应落到下层窗口");
+
+            // 关闭穿透：应清除 WS_EX_TRANSPARENT | WS_EX_LAYERED，恢复由桌宠窗口接收输入
+            assert!(apply_pet_window_passthrough(pet.0 .0 as isize, false));
+            let ex_off = GetWindowLongPtrW(pet.0, GWL_EXSTYLE);
+            assert_eq!(ex_off & mask, 0);
+            assert_eq!(probe(), pet.0 .0 as usize, "命中实体像素时桌宠应恢复接收点击");
+        }
     }
 }

@@ -11,7 +11,9 @@ impl App {
         self.pet_chat.dsh.ensure_loaded();
         self.desktop_pet.set_dialogue_mode(&self.pet_chat.dsh.dialogue_mode);
         let proxy_on = self.clash.snapshot().connected;
-        // 使用灵动岛实际可见实体区域（而非整个透明大画布 outer_rect），避免桌宠向上甩时在屏幕中上部撞到空气墙
+        // 使用灵动岛实际可见实体区域（换算到物理虚拟屏坐标，与多屏/混 DPI 桌宠坐标系一致）
+        let root_ppp = ctx.pixels_per_point();
+        let root_ppp = if root_ppp.is_finite() && root_ppp > 0.1 { root_ppp } else { 1.0 };
         let island_rect = ctx.input(|i| i.viewport().outer_rect).map(|outer| {
             let win = if self.dock().is_side() {
                 outer
@@ -21,9 +23,19 @@ impl App {
                     egui::Vec2::new(crate::app::WIN_W.min(outer.width()), outer.height()),
                 )
             };
-            self.island_rect(win, self.w.pos.max(1.0), self.h.pos.max(1.0))
+            let r = self.island_rect(win, self.w.pos.max(1.0), self.h.pos.max(1.0));
+            egui::Rect::from_min_max(
+                egui::pos2(r.min.x * root_ppp, r.min.y * root_ppp),
+                egui::pos2(r.max.x * root_ppp, r.max.y * root_ppp),
+            )
         });
-        let action = self.desktop_pet.show(ctx, &mut self.settings, proxy_on, island_rect);
+        let action = self.desktop_pet.show(
+            ctx,
+            &mut self.settings,
+            proxy_on,
+            island_rect,
+            &self.displays,
+        );
         match action {
             PetAction::None => {}
             PetAction::OpenChat => {
@@ -1532,6 +1544,7 @@ impl App {
         // 2. 模型与连接卡片（分段控制器 + 清晰带边框输入框 + 预设胶囊）
         ui.add_space(10.0);
         let wb_user = self.pet_chat.dsh.workbuddy_login_user.clone();
+        let wb_models_snap = self.pet_chat.dsh.workbuddy_models.clone();
         let is_wb_active = self.pet_chat.dsh.active().is_some_and(|p| p.backend == "workbuddy");
         let mut changed = false;
         let field_w = (inner_w - 132.0).clamp(240.0, 520.0);
@@ -1610,22 +1623,54 @@ impl App {
                                 ui.add_space(5.0);
                                 ui.horizontal_wrapped(|ui| {
                                     ui.spacing_mut().item_spacing = egui::vec2(5.0, 5.0);
-                                    for &m in crate::pet_chat::WORKBUDDY_MODEL_PRESETS {
-                                        let sel = p.workbuddy_model == m;
-                                        let chip = egui::Button::new(
-                                            egui::RichText::new(m)
-                                                .size(11.0)
-                                                .color(if sel { th.accent } else { th.text_muted }),
-                                        )
-                                        .fill(if sel { th.accent_soft } else { th.sub_bg })
-                                        .stroke(egui::Stroke::new(
-                                            1.0_f32,
-                                            if sel { th.accent } else { th.sub_border },
-                                        ))
-                                        .corner_radius(999.0);
-                                        if ui.add(chip).clicked() {
-                                            p.workbuddy_model = m.to_string();
-                                            changed = true;
+                                    if !wb_models_snap.is_empty() {
+                                        for m in &wb_models_snap {
+                                            let sel = p.workbuddy_model == m.id;
+                                            let lbl = if m.credits.is_empty() {
+                                                m.name.clone()
+                                            } else {
+                                                format!("{} · {}", m.name, m.credits)
+                                            };
+                                            let chip = egui::Button::new(
+                                                egui::RichText::new(lbl)
+                                                    .size(11.0)
+                                                    .color(if sel { th.accent } else { th.text_muted }),
+                                            )
+                                            .fill(if sel { th.accent_soft } else { th.sub_bg })
+                                            .stroke(egui::Stroke::new(
+                                                1.0_f32,
+                                                if sel { th.accent } else { th.sub_border },
+                                            ))
+                                            .corner_radius(999.0);
+                                            let resp = ui.add(chip).on_hover_cursor(egui::CursorIcon::PointingHand);
+                                            let resp = if m.tooltip.is_empty() {
+                                                resp
+                                            } else {
+                                                resp.on_hover_text(&m.tooltip)
+                                            };
+                                            if resp.clicked() {
+                                                p.workbuddy_model = m.id.clone();
+                                                changed = true;
+                                            }
+                                        }
+                                    } else {
+                                        for &m in crate::pet_chat::WORKBUDDY_MODEL_PRESETS {
+                                            let sel = p.workbuddy_model == m;
+                                            let chip = egui::Button::new(
+                                                egui::RichText::new(m)
+                                                    .size(11.0)
+                                                    .color(if sel { th.accent } else { th.text_muted }),
+                                            )
+                                            .fill(if sel { th.accent_soft } else { th.sub_bg })
+                                            .stroke(egui::Stroke::new(
+                                                1.0_f32,
+                                                if sel { th.accent } else { th.sub_border },
+                                            ))
+                                            .corner_radius(999.0);
+                                            if ui.add(chip).clicked() {
+                                                p.workbuddy_model = m.to_string();
+                                                changed = true;
+                                            }
                                         }
                                     }
                                 });
