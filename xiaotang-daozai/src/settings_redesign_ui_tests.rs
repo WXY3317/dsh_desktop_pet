@@ -56,7 +56,7 @@ fn settings_old_tab_numbers_open_merged_pages(){
     assert_eq!(group(4),"待办与置物");assert_eq!(group(5),"待办与置物");
     assert_eq!(group(6),"消息提醒");assert_eq!(group(7),"邮箱");assert_eq!(group(8),"日程");
     assert_eq!(group(0),"通用");assert_eq!(group(13),"外观");assert_eq!(group(14),"位置");
-    assert_eq!(group(10),"页面管理");assert_eq!(group(9),"关于");
+    assert_eq!(group(10),"页面管理");assert_eq!(group(9),"通用");
 }
 
 /// 每个分页都能正常绘制（含功能关闭时的提示），不会因为挪动布局而崩溃。
@@ -75,9 +75,9 @@ fn settings_every_tab_renders_with_modules_on_and_off(){
     }
 }
 
-/// 设置窗口拉到最小（600×450）时，侧栏 13 项都在可见区内，「关于」不会被挤出去。
+/// 设置窗口拉到最小（600×450）时，侧栏主要项可见且「关于」已移除。
 #[test]
-fn settings_sidebar_keeps_about_visible_at_minimum_height(){
+fn settings_sidebar_omits_about_at_minimum_height(){
     let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
     let mut h=H::new();h.app.open_settings();h.ctx.set_embed_viewports(false);
     let output=std::sync::Arc::new(Mutex::new(None));let capture=output.clone();
@@ -89,9 +89,11 @@ fn settings_sidebar_keeps_about_visible_at_minimum_height(){
     });
     for _ in 0..3 {let _=h.ctx.run(Default::default(),|ctx|h.app.settings_ui(ctx,false));}
     let frame=output.lock().unwrap().take().unwrap();
-    for label in ["通用","天气","关于"] {
+    for label in ["通用","天气"] {
         let rect=frame.shapes.iter().find_map(|s|match &s.shape{egui::Shape::Text(t) if t.galley.text()==label && t.pos.x<180.0=>Some(t.visual_bounding_rect()),_=>None})
             .unwrap_or_else(||panic!("侧栏缺少 {label}"));
         assert!(rect.bottom()<=450.0,"{label} 超出窗口底部：{rect:?}");
     }
+    let has_about=frame.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t) if t.galley.text()=="关于" && t.pos.x<180.0));
+    assert!(!has_about,"侧栏不应再显示「关于」");
 }

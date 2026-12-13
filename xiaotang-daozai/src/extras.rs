@@ -48,6 +48,7 @@ pub(crate) struct Alert {
     pub bluetooth: Option<(crate::bt::DeviceKind, bool)>,
     pub meeting: Option<(crate::mail::Meeting, String)>,
     pub unread: Option<crate::app::Unread>,
+    pub mail_ref: Option<(String, u32)>,
 }
 impl Alert {
     pub(crate) fn health(&self)->Option<HealthReminder> {
@@ -209,6 +210,7 @@ fn notice_icon(c:&Card,x:f32,y:f32,a:&Alert) {
             crate::calendar_ui::source_icon(c,source,x-14.0,y-14.0,28.0);
         },
         "专注计时"=>crate::paint::stopwatch(&c.scaled(x,y,0.65),x,y,8.0,0.0,theme::RED_TOP),
+        "新邮件"=>crate::calendar_ui::source_icon(c,crate::calendar_ui::Source::Mail(""),x-11.0,y-11.0,22.0),
         _=>crate::paint::bell(&c.scaled(x,y,1.7),x,y,theme::GRAY,0.0),
     }
 }
@@ -312,6 +314,7 @@ impl App {
             bluetooth: None,
             meeting: None,
             unread: None,
+            mail_ref: None,
         };
         self.enqueue_alert(a, system);
     }
@@ -319,17 +322,33 @@ impl App {
         self.enqueue_alert(Alert {
             source: AlertSource::Internal,
             title: "会议提醒".into(), body: format!("{} · {} · {}", meeting.title, meeting.at, source),
-            page, at: self.t, duration: 12.0, bluetooth: None, meeting: Some((meeting, source)), unread: None,
+            page, at: self.t, duration: 12.0, bluetooth: None, meeting: Some((meeting, source)), unread: None, mail_ref: None,
         }, true);
     }
+    #[cfg(test)]
     pub(crate) fn new_mail_alert(&mut self, body: String) {
         self.alert("新邮件",body,crate::app::MAIL_PAGE,false);
         self.mail.bell_at=Some(self.t);
     }
+    pub(crate) fn new_mail_item_alert(&mut self, account: String, uid: u32, body: String) {
+        self.enqueue_alert(Alert {
+            source: AlertSource::Internal,
+            title: "新邮件".into(),
+            body,
+            page: crate::app::MAIL_PAGE,
+            at: self.t,
+            duration: 8.0,
+            bluetooth: None,
+            meeting: None,
+            unread: None,
+            mail_ref: Some((account, uid)),
+        }, false);
+        self.mail.bell_at = Some(self.t);
+    }
     pub(crate) fn mail_code_alert(&mut self, account: String, uid: u32, body: String) {
         self.enqueue_alert(Alert {
-            source: AlertSource::MailCode(account,uid), title: "新邮件".into(), body,
-            page: crate::app::MAIL_PAGE, at: self.t, duration: 8.0, bluetooth: None, meeting: None, unread: None,
+            source: AlertSource::MailCode(account.clone(), uid), title: "新邮件".into(), body,
+            page: crate::app::MAIL_PAGE, at: self.t, duration: 8.0, bluetooth: None, meeting: None, unread: None, mail_ref: Some((account, uid)),
         }, false);
     }
     pub(crate) fn bluetooth_alert(&mut self, device: &crate::bt::Device, connected: bool) {
@@ -346,6 +365,7 @@ impl App {
             bluetooth: Some((device.kind, connected)),
             meeting: None,
             unread: None,
+            mail_ref: None,
         };
         self.enqueue_alert(a, false);
     }
@@ -485,7 +505,7 @@ impl App {
         self.mark_messenger(client,unread.pid,unread.window);
         if pending{return;}
         self.notification_bell_at=self.t;self.notification_bell_until=self.t+4.5;
-        self.enqueue_alert(Alert{source:AlertSource::Messenger(client),title:client.name().into(),body:format!("有新消息 · 请到{}查看",client.name()),page:usize::MAX,at:self.t,duration:4.5,bluetooth:None,meeting:None,unread:Some(unread)},false);
+        self.enqueue_alert(Alert{source:AlertSource::Messenger(client),title:client.name().into(),body:format!("有新消息 · 请到{}查看",client.name()),page:usize::MAX,at:self.t,duration:4.5,bluetooth:None,meeting:None,unread:Some(unread),mail_ref:None},false);
     }
     pub fn set_messenger_status(&mut self,client:crate::app::Messenger,status:String){self.messenger_statuses.insert(client,status);}
     pub fn messenger_status(&self,client:crate::app::Messenger)->&str{self.messenger_statuses.get(&client).map(String::as_str).unwrap_or("")}
@@ -510,18 +530,32 @@ impl App {
             if let Some(code)=crate::otp::extract("",&text,&[]) {text=crate::mail_privacy::mask(&text,&code.text);}
             text
         }else{"收到新通知 · 内容已隐藏".into()};
-        self.enqueue_alert(Alert{source:AlertSource::External(id),title,body,page:usize::MAX,at:self.t,duration:4.5,bluetooth:None,meeting:None,unread},false);
+        self.enqueue_alert(Alert{source:AlertSource::External(id),title,body,page:usize::MAX,at:self.t,duration:4.5,bluetooth:None,meeting:None,unread,mail_ref:None},false);
     }
     pub fn reveal_messenger_notice(&mut self,unread:crate::app::Unread){
         if !unread.source.adapter().dismiss_unread || !self.pending_messengers.contains(&unread){return;}
         let body=if unread.pid==0{"消息账号暂无法确认"}else{"暂时无法打开对应窗口"};
         let source=if unread.source.adapter().capture==crate::messenger::Capture::Taskbar{AlertSource::Messenger(unread.source)}else{AlertSource::External(unread.source.adapter().notification_id.into())};
-        self.notice=Some(Alert{source,title:unread.source.name().into(),body:body.into(),page:usize::MAX,at:self.t,duration:4.5,bluetooth:None,meeting:None,unread:Some(unread)});
+        self.notice=Some(Alert{source,title:unread.source.name().into(),body:body.into(),page:usize::MAX,at:self.t,duration:4.5,bluetooth:None,meeting:None,unread:Some(unread),mail_ref:None});
         self.notification_bell_at=self.t;self.notification_bell_until=self.t+4.5;
     }
     pub(crate) fn tick_alerts(&mut self) {
         self.pending_messengers.retain(|u|u.source.enabled(&self.settings) && (u.source.adapter().capture!=crate::messenger::Capture::SystemToast
             || self.notification_apps.items.iter().any(|(key,_,on)|key==u.source.adapter().notification_id && *on)));
+        if !self.module_on(crate::app::MAIL_PAGE) || !self.settings.notifications {
+            self.mail.pending_mails.clear();
+            self.mail.side_popup = false;
+        } else {
+            let mail_accounts = &self.mail.accounts;
+            let recent = &self.mail.recent;
+            self.mail.pending_mails.retain(|(account, uid)| {
+                mail_accounts.iter().any(|a| a.enabled && a.email.eq_ignore_ascii_case(account))
+                    && recent.iter().any(|m| m.uid == *uid && m.account.eq_ignore_ascii_case(account))
+            });
+            if self.mail.pending_mails.is_empty() || self.fullscreen_hidden {
+                self.mail.side_popup = false;
+            }
+        }
         let allowed=|a:&Alert|match &a.source {
             AlertSource::Internal=>!self.fullscreen_hidden || a.health().is_none(),
             AlertSource::MailCode(..)=>!self.fullscreen_hidden,
@@ -678,8 +712,9 @@ impl App {
             }
         } else {
             let is_sit=a.health()==Some(HealthReminder::Sit);let is_water=a.health()==Some(HealthReminder::Water);let is_focus=a.page==1;let is_power=a.title=="电量偏低";
+            let is_mail_item=a.title=="新邮件" && a.mail_ref.is_some();
             notice_icon(&nc,22.0,22.0,a);
-            let max=if is_water||is_sit{125.0}else{195.0};
+            let max=if is_water||is_sit||is_mail_item{124.0}else{195.0};
             nc.centered_text(43.0,14.0,&nc.fit(&a.title,11.0,W::Semibold,max),11.0,W::Semibold,theme::WHITE,H::Left);
             nc.centered_text(43.0,30.0,&nc.fit(&a.body,10.5,W::Regular,max),10.5,W::Regular,theme::GRAY,H::Left);
             if is_sit {
@@ -688,6 +723,19 @@ impl App {
             }else if is_water {
                 if notice_button(&nc,181.0,12.0,62.0,"知道了","water-confirm-read"){self.confirm_health_reminder(HealthReminder::Water);}
                 if notice_button(&nc,250.0,12.0,68.0,"喝一口","water-confirm"){self.notice=None;self.drink_water();}
+            }else if let Some((account,uid))=a.mail_ref.clone().filter(|_|is_mail_item) {
+                if notice_button(&nc,172.0,12.0,46.0,"已读","mail-notice-read"){
+                    self.notice=None;
+                    self.mail_quick_action(&account,crate::mail_manage::Action::Read{uid,seen:true});
+                }
+                if notice_button(&nc,223.0,12.0,46.0,"删除","mail-notice-delete"){
+                    self.notice=None;
+                    self.mail_quick_action(&account,crate::mail_manage::Action::Move{uid});
+                }
+                if notice_button(&nc,274.0,12.0,46.0,"查看","notice-action"){
+                    self.notice=None;
+                    self.open_mail_from_reminder(&account,uid);
+                }
             }else{
                 let label=if is_focus{"开始"}else if is_power{"知道了"}else{"查看"};
                 if notice_button(&nc,257.0,12.0,60.0,label,"notice-action"){
@@ -875,9 +923,13 @@ mod tests {
 
     #[test]
     fn settings_groups_keep_every_page_reachable() {
-        let groups = ["通用", "音乐", "专注与健康", "专注与健康", "待办与置物", "待办与置物", "消息提醒", "邮箱", "日程", "关于", "页面管理", "AI 额度", "天气", "外观", "位置", "系统性能", "无线设备"];
+        let groups = ["通用", "音乐", "专注与健康", "专注与健康", "待办与置物", "待办与置物", "消息提醒", "邮箱", "日程", "", "页面管理", "AI 额度", "天气", "外观", "位置", "系统性能", "无线设备"];
         for (tab, expected) in groups.iter().enumerate() {
             let matches: Vec<_> = SETTINGS_GROUPS.iter().filter(|(_,start,end,_)| (*start..=*end).contains(&tab)).collect();
+            if expected.is_empty() {
+                assert!(matches.is_empty(), "已移除的页面 {tab} 不应再出现在侧栏分组中");
+                continue;
+            }
             assert_eq!(matches.len(), 1, "页面 {tab} 必须且只能属于一个分组");
             assert_eq!(matches[0].0, *expected);
         }
@@ -1440,131 +1492,6 @@ pub(crate) fn settings_label(ui:&mut egui::Ui,text:&str){
     ui.label(egui::RichText::new(text).size(11.5).color(settings_color(ctx,Color32::from_gray(185),Color32::from_gray(70))));
     ui.add_space(2.0);
 }
-const SUPPORT_RECENT_URI: &str = "support-recent-uri";
-const SUPPORT_WALL_URI: &str = "support-wall-uri";
-const BUNDLED_SUPPORTERS: usize = 108;
-
-fn support_author(ui:&mut egui::Ui, supporters: &mut crate::supporters::State){
-    supporters.refresh(ui.ctx());
-    let snapshot = supporters.snapshot();
-    let wall_id = egui::Id::new("support-author-wall");
-    if ui.ctx().data(|data| data.get_temp::<bool>(wall_id).unwrap_or(false)) {
-        release_support_image(ui.ctx(), SUPPORT_RECENT_URI);
-        ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("感谢墙").size(17.0).strong());
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.link("← 返回").clicked() {
-                    ui.ctx().data_mut(|data| data.insert_temp(wall_id, false));
-                }
-            });
-        });
-        ui.label(egui::RichText::new("按累计支持排序").size(11.0).weak());
-        ui.add_space(4.0);
-        let image = match snapshot {
-            Some(data) => egui::Image::from_bytes(format!("bytes://supporters/wall-{}.webp", data.version), data.wall.clone()),
-            None => egui::Image::new(egui::include_image!("../assets/support/wall.webp")),
-        }.fit_to_original_size(1.0).max_width(ui.available_width()).alt_text("岛仔感谢墙");
-        add_support_image(ui, image, SUPPORT_WALL_URI);
-        return;
-    }
-    release_support_image(ui.ctx(), SUPPORT_WALL_URI);
-    let id=egui::Id::new("support-author-open");
-    let open=ui.ctx().data(|data|data.get_temp::<bool>(id).unwrap_or(false));
-    if !open {release_support_codes(ui.ctx());}
-    let dark=ui.visuals().dark_mode;
-    ui.scope(|ui|{
-    if !open {
-    egui::Frame::new().fill(if dark{Color32::from_rgb(42,37,53)}else{Color32::from_rgb(239,233,250)})
-        .corner_radius(10.0).inner_margin(egui::Margin::symmetric(12,8)).show(ui,|ui|{
-            let image_width=120.0;
-            let text_width=(ui.available_width()-image_width-ui.spacing().item_spacing.x).max(0.0);
-            ui.horizontal(|ui|{
-                ui.allocate_ui_with_layout(egui::vec2(text_width,64.0),egui::Layout::top_down(egui::Align::Min).with_main_align(egui::Align::Center),|ui|{
-                    ui.set_max_width(text_width);
-                    ui.label(egui::RichText::new("请小唐喝杯咖啡").size(19.0).strong());
-                    ui.add(egui::Label::new("岛仔陪你认真生活，你的支持，陪小唐把它慢慢做好。").wrap());
-                });
-                ui.add(egui::Image::new(egui::include_image!("../assets/support/daozai-coffee.svg")).fit_to_exact_size(egui::vec2(image_width,62.5)));
-            });
-        });
-    } else {
-        ui.set_min_height(200.0);
-        let ctx=ui.ctx().clone();
-        // 只解码一次并裁出二维码区域，按实际显示像素缩小：原图解码后两张合计约 17MB，缩小后不到 1MB。
-        let pixels=((180.0*ctx.pixels_per_point()).ceil() as u32).clamp(180,600);
-        ui.columns(2,|columns|{
-            for (i,(name,bytes,crop,color)) in [
-                ("微信支付",include_bytes!("../assets/support/support-wechat-original.jpg").as_slice(),[330.0,370.0,600.0],Color32::from_rgb(5,160,80)),
-                ("支付宝",include_bytes!("../assets/support/support-alipay-original.jpg").as_slice(),[200.0,660.0,860.0],Color32::from_rgb(22,120,255)),
-            ].into_iter().enumerate(){
-                let texture_id=egui::Id::new(("support-author-qr",i));
-                let texture=ctx.data_mut(|data|data.get_temp::<egui::TextureHandle>(texture_id)).filter(|texture|texture.size()==[pixels as usize;2]).unwrap_or_else(||{
-                    let image=support_code_image(bytes,crop,pixels);
-                    let texture=ctx.load_texture(name,image,egui::TextureOptions::LINEAR);
-                    ctx.data_mut(|data|data.insert_temp(texture_id,texture.clone()));texture
-                });
-                let uv=egui::Rect::from_min_max(egui::pos2(0.0,0.0),egui::pos2(1.0,1.0));
-                columns[i].vertical_centered(|ui|{
-                    ui.label(egui::RichText::new(name).color(color).strong());
-                    let side=ui.available_width().min(156.0);
-                    ui.add(egui::Image::new((texture.id(),egui::vec2(side,side))).uv(uv));
-                    ui.label(egui::RichText::new(if i==0{"打开微信扫一扫"}else{"打开支付宝扫一扫"}).size(11.0));
-                });
-            }
-        });
-    }
-    });
-    let button=egui::Button::new(egui::RichText::new(if open{"返回"}else{"请喝咖啡 · 支持作者"}).color(Color32::from_rgb(33,27,51)))
-        .fill(Color32::from_rgb(182,163,245)).corner_radius(8.0);
-    if ui.add_sized([ui.available_width(),32.0],button).clicked(){
-        ui.ctx().data_mut(|data|data.insert_temp(id,!open));
-    }
-    ui.add_space(if open{4.0}else{7.0});
-    ui.label(egui::RichText::new("完全自愿 · 感谢每一份支持 · 不影响功能使用").size(11.0).color(ui.visuals().weak_text_color()));
-    if !open {
-        ui.add_space(4.0);
-        ui.separator();
-        let count = snapshot.map_or(BUNDLED_SUPPORTERS, |data| data.count);
-        ui.label(format!("已有 {count} 位朋友请岛仔喝过咖啡"));
-        ui.horizontal_wrapped(|ui| {
-            ui.label(egui::RichText::new("最近支持").size(11.0).weak());
-            let image = match snapshot {
-                Some(data) => egui::Image::from_bytes(format!("bytes://supporters/recent-{}.webp", data.version), data.recent.clone()),
-                None => egui::Image::new(egui::include_image!("../assets/support/recent.webp")),
-            }.max_size(egui::vec2(190.0, 29.0)).alt_text("最近支持的朋友");
-            add_support_image(ui, image, SUPPORT_RECENT_URI);
-            if ui.link("查看感谢墙 →").clicked() {
-                ui.ctx().data_mut(|data| data.insert_temp(wall_id, true));
-            }
-        });
-    } else {
-        release_support_image(ui.ctx(), SUPPORT_RECENT_URI);
-    }
-}
-
-fn add_support_image(ui: &mut egui::Ui, image: egui::Image<'_>, key: &str) {
-    if let Some(uri) = image.uri() {
-        let previous = ui.ctx().data_mut(|data| {
-            let slot = data.get_temp_mut_or_default::<String>(egui::Id::new(key));
-            (slot.as_str() != uri).then(|| std::mem::replace(slot, uri.to_owned()))
-        });
-        if let Some(previous) = previous.filter(|old| !old.is_empty()) {
-            ui.ctx().forget_image(&previous);
-        }
-    }
-    ui.add(image);
-}
-
-fn release_support_image(ctx: &egui::Context, key: &str) {
-    if let Some(uri) = ctx.data_mut(|data| data.remove_temp::<String>(egui::Id::new(key))) {
-        ctx.forget_image(&uri);
-    }
-}
-
-fn release_support_images(ctx: &egui::Context) {
-    let uris = ctx.data_mut(|data| [SUPPORT_RECENT_URI, SUPPORT_WALL_URI].map(|key| data.remove_temp::<String>(egui::Id::new(key))));
-    for uri in uris.into_iter().flatten() { ctx.forget_image(&uri); }
-}
 pub(crate) fn settings_control_row(ui:&mut egui::Ui,title:&str,label_width:f32,controls:impl FnOnce(&mut egui::Ui)->egui::Response)->egui::Response{
     ui.horizontal(|ui|{
         // 同一张卡片里的控件左缘对齐：标签列至少 SETTINGS_LABEL_W。
@@ -1660,16 +1587,15 @@ pub(crate) const SETTINGS_TAB_PLUGINS: usize = 17;
 #[cfg(feature="sdk-js")]
 pub(crate) const SETTINGS_TAB_PLUGIN_DETAIL: usize = 18;
 /// 侧栏：一项就是一页，不再有页内子标签。专注与健康（2、3）、待办与置物（4、5）各合成一页；
-/// 插件和关于固定在左下角，上方一条细线和功能页分开。
+/// 插件页在启用时固定在左下角，上方一条细线和功能页分开。
 /// 第四列是这一项之前的分组标题。
-const SETTINGS_GROUPS: [(&str,usize,usize,&str);19 + cfg!(feature="sdk-js") as usize] = [
+const SETTINGS_GROUPS: [(&str,usize,usize,&str);18 + cfg!(feature="sdk-js") as usize] = [
     ("通用",0,0,"岛仔"), ("外观",SETTINGS_TAB_APPEARANCE,SETTINGS_TAB_APPEARANCE,""), ("位置",SETTINGS_TAB_POSITION,SETTINGS_TAB_POSITION,""), ("页面管理",SETTINGS_TAB_PAGES,SETTINGS_TAB_PAGES,""),
     ("音乐",1,1,"功能"), ("专注与健康",2,3,""), ("待办与置物",4,5,""), ("消息提醒",6,6,""), ("邮箱",7,7,""), ("日程",8,8,""), ("AI 额度",11,11,""), ("天气",12,12,""), ("系统性能",15,15,""), ("无线设备",SETTINGS_TAB_WIRELESS,SETTINGS_TAB_WIRELESS,""),
     ("桌宠",SETTINGS_TAB_DESKTOP_PET,SETTINGS_TAB_DESKTOP_PET,"桌宠"), ("代理",SETTINGS_TAB_PROXY,SETTINGS_TAB_PROXY,""), ("AI 对话",SETTINGS_TAB_PET_CHAT,SETTINGS_TAB_PET_CHAT,""), ("快捷键",SETTINGS_TAB_HOTKEYS,SETTINGS_TAB_HOTKEYS,""),
     #[cfg(feature="sdk-js")] ("插件",SETTINGS_TAB_PLUGINS,SETTINGS_TAB_PLUGINS,""),
-    ("关于",9,9,""),
 ];
-const SETTINGS_BOTTOM_ROWS: usize = if cfg!(feature="sdk-js") { 2 } else { 1 };
+const SETTINGS_BOTTOM_ROWS: usize = if cfg!(feature="sdk-js") { 1 } else { 0 };
 /// 分页标题；合并页（3→2、5→4）显示合并后的名字。
 fn settings_tab_title(tab:usize)->&'static str{
     SETTINGS_GROUPS.iter().find(|(_,start,end,_)|(*start..=*end).contains(&tab)).map_or("通用",|g|g.0)
@@ -1750,7 +1676,7 @@ impl App {
             SETTINGS_TAB_HOTKEYS=>egui::include_image!("../assets/settings-icons/system/hotkeys.svg"),
             #[cfg(feature="sdk-js")]
             SETTINGS_TAB_PLUGINS=>egui::include_image!("../assets/settings-icons/system/shelf.svg"),
-            _=>egui::include_image!("../assets/settings-icons/system/about.svg"),
+            _=>egui::include_image!("../assets/settings-icons/system/general.svg"),
         };
         #[cfg(feature="sdk-js")]
         let icon = settings_tab_module(start).and_then(|page|self.plugins.appearance_icon(page,true)).unwrap_or(icon);
@@ -1827,8 +1753,7 @@ impl App {
         if !self.module_on(crate::app::CALENDAR_PAGE) {self.calendar.form.open=false;}
         if !self.module_on(crate::app::QUOTA_PAGE)&&self.quota.connect_open {self.quota_close_connection();}
         if !self.settings_open{
-            if self.window_layout().close(){release_support_images(ctx);}
-            release_support_codes(ctx);
+            self.window_layout().close();
             self.weather_source.close();
         }
         if !self.settings_open{return;}
@@ -1876,7 +1801,11 @@ impl App {
                 let row_h=(per-6.0).clamp(20.0,32.0);
                 let row_gap=(per-3.0-row_h).clamp(0.0,3.0);
                 let (main, bottom) = SETTINGS_GROUPS.split_at(SETTINGS_GROUPS.len()-SETTINGS_BOTTOM_ROWS);
-                let footer_height = bottom.len() as f32*(row_h+row_gap+ui.spacing().item_spacing.y)+17.0;
+                let footer_height = if bottom.is_empty() {
+                    0.0
+                } else {
+                    bottom.len() as f32*(row_h+row_gap+ui.spacing().item_spacing.y)+17.0
+                };
                 let main_height = (ui.available_height()-footer_height).max(0.0);
                 egui::ScrollArea::vertical().id_salt("settings-sidebar-scroll").max_height(main_height)
                     .auto_shrink([false,false]).show(ui, |ui| {
@@ -1909,12 +1838,14 @@ impl App {
                             self.settings_sidebar_builtin(ui, (name, start, end), row_h, row_gap);
                         }
                     });
-                ui.add_space(4.0);
-                ui.painter().hline(ui.max_rect().x_range().shrink(4.0), ui.cursor().top(), egui::Stroke::new(1.0,
-                    settings_color(ctx, Color32::from_rgb(46,46,51), Color32::from_rgb(218,222,229))));
-                ui.add_space(9.0);
-                for &(name, start, end, _) in bottom {
-                    self.settings_sidebar_builtin(ui, (name, start, end), row_h, row_gap);
+                if !bottom.is_empty() {
+                    ui.add_space(4.0);
+                    ui.painter().hline(ui.max_rect().x_range().shrink(4.0), ui.cursor().top(), egui::Stroke::new(1.0,
+                        settings_color(ctx, Color32::from_rgb(46,46,51), Color32::from_rgb(218,222,229))));
+                    ui.add_space(9.0);
+                    for &(name, start, end, _) in bottom {
+                        self.settings_sidebar_builtin(ui, (name, start, end), row_h, row_gap);
+                    }
                 }
             });
             egui::CentralPanel::default().frame(egui::Frame::new().fill(settings_color(ctx,Color32::from_rgb(25,25,27),Color32::from_rgb(246,247,249))).inner_margin(egui::Margin::symmetric(22,16))).show(ctx,|ui|{
@@ -1959,9 +1890,8 @@ impl App {
                     }
                 });
                 ui.add_space(6.0);
-                // 合并页：健康（3）并入专注（2），置物（4→5）并入待办，旧序号仍能打开对应页面。
-                let tab=match self.settings_tab {3=>2,5=>4,t=>t};
-                if tab != 9 { release_support_images(ctx); }
+                // 合并页：健康（3）并入专注（2），置物（4→5）并入待办；旧序号 9（已移除的关于页）回退到通用页（0）。
+                let tab=match self.settings_tab {3=>2,5=>4,9=>0,t=>t};
                 let scroll = egui::ScrollArea::vertical().auto_shrink([false,false]);
                 #[cfg(feature="sdk-js")]
                 let scroll = if let Some((id, _)) = plugin { scroll.id_salt(("settings-plugin-scroll", id)) }
@@ -2519,7 +2449,14 @@ impl App {
                         ui.add_enabled_ui(on,|ui|{
                         settings_label(ui,"设置");
                         settings_card(ui,|ui|{
+                            let code_only_before=self.settings.mail_code_only_notifications;
                             setting_row(ui,"仅提醒验证码邮件","所有邮箱共用。其他邮件静默收进列表，可随时查看。",&mut self.settings.mail_code_only_notifications);
+                            if code_only_before!=self.settings.mail_code_only_notifications {
+                                self.sync_pending_mails_from_inbox();
+                                if !self.settings.mail_code_only_notifications {
+                                    self.mail.manage.next_refresh = 0.0;
+                                }
+                            }
                             ui.separator();
                             setting_row(ui,"验证码高亮","识别到验证码时在岛上放大显示，点击即复制",&mut self.settings.mail_code);
                             ui.separator();
@@ -2604,10 +2541,42 @@ impl App {
                         // 添加邮箱：一次性的长表单放进弹窗，页面上只保留账号列表。
                         let form_id=egui::Id::new("settings-mail-add");
                         if add_mail {self.mail.form.open=true;}
+                        if let Some(login) = self.mail.form.oauth_login.as_ref() {
+                            ctx.request_repaint_after(std::time::Duration::from_millis(120));
+                            if let Some(outcome) = login.try_recv() {
+                                self.mail.form.oauth_login = None;
+                                match outcome {
+                                    Ok(res) => {
+                                        let account = crate::mail::Account {
+                                            email: res.email.clone(),
+                                            provider: crate::mail::Provider::Gmail,
+                                            custom: None,
+                                            enabled: true,
+                                            use_windows_proxy: res.use_windows_proxy,
+                                        };
+                                        crate::gmail_oauth::cache_access_token(&account.credential_key(), res.access_token, res.expires_in);
+                                        match crate::mail::secrets::save(&account.credential_key(), &res.secret) {
+                                            Ok(()) => {
+                                                self.mail.form.email = res.email.clone();
+                                                if let Some(slot) = self.mail.accounts.iter_mut().find(|a| a.email.eq_ignore_ascii_case(&res.email)) {
+                                                    *slot = account;
+                                                } else {
+                                                    self.mail.accounts.push(account);
+                                                }
+                                                self.mail.note = format!("{}：Google 浏览器授权成功，正在连接收信…", res.email);
+                                                self.mail_accounts_changed();
+                                            }
+                                            Err(e) => self.mail.note = e,
+                                        }
+                                    }
+                                    Err(err) => self.mail.note = err,
+                                }
+                            }
+                        }
                         if self.mail.form.open {
                             let mut close=false;
                             let modal=egui::Modal::new(form_id).frame(settings_modal_frame(ctx)).backdrop_color(Color32::from_black_alpha(110)).show(ctx,|ui|{
-                            ui.set_width(440.0);
+                            ui.set_width(460.0);
                             settings_apply_style(ui);if settings_modal_title(ui,"添加邮箱"){close=true;}
                             ui.spacing_mut().item_spacing.y=8.0;
                             settings_control_row(ui,"邮箱服务",56.0,|ui|{
@@ -2615,13 +2584,14 @@ impl App {
                                     for p in crate::mail::Provider::ALL{if ui.selectable_label(self.mail.form.provider==p,p.label()).clicked(){self.mail.form.provider=p;}}
                                 }).response
                             });
-                            ui.add_space(5.0);
+                            ui.add_space(4.0);
                             let microsoft=self.mail.form.provider==crate::mail::Provider::Microsoft;
-                            ui.label(egui::RichText::new(if microsoft{"连接微软邮箱"}else{"获取授权码或专用密码"}).size(12.5).strong());
+                            let gmail = self.mail.form.provider == crate::mail::Provider::Gmail;
+                            ui.label(egui::RichText::new(if microsoft{"连接微软邮箱"}else if gmail{"连接 Google 邮箱"}else{"获取授权码或专用密码"}).size(12.5).strong());
                             ui.add(egui::Label::new(egui::RichText::new(self.mail.form.provider.hint()).size(12.0).color(settings_color(ctx,Color32::from_gray(200),Color32::from_gray(55)))).wrap());
                             let (label,url)=self.mail.form.provider.setup_link();
                             if !url.is_empty() && ui.link(label).clicked(){self.pending.push(Cmd::OpenUrl(url.into()));}
-                            ui.add_space(8.0);
+                            ui.add_space(6.0);
                             if self.mail.form.provider==crate::mail::Provider::Custom {
                                 settings_control_row(ui,"IMAP 主机",80.0,|ui|{ui.text_edit_singleline(&mut self.mail.form.custom.host)});
                                 settings_control_row(ui,"TLS 端口",80.0,|ui|{ui.add(egui::DragValue::new(&mut self.mail.form.custom.port).range(1..=65535))});
@@ -2630,18 +2600,140 @@ impl App {
                             if !microsoft{
                             let input_width=(ui.available_width()-56.0-48.0-2.0*ui.spacing().item_spacing.x).max(100.0);
                             settings_control_row(ui,"邮箱",56.0,|ui|{
-                                ui.add_sized([input_width,30.0],egui::TextEdit::singleline(&mut self.mail.form.email).vertical_align(egui::Align::Center).hint_text("输入邮箱地址"))
+                                let hint = if gmail { "浏览器登录可留空自动识别，或填 Gmail 地址" } else { "输入邮箱地址" };
+                                ui.add_sized([input_width,30.0],egui::TextEdit::singleline(&mut self.mail.form.email).vertical_align(egui::Align::Center).hint_text(hint))
                             });
-                            let gmail = self.mail.form.provider == crate::mail::Provider::Gmail;
                             if gmail {
                                 mail_connection_choice(ui, "mail-form-connection", &mut self.mail.form.use_windows_proxy);
-                            }
+                                #[cfg(windows)]
+                                if !self.mail.form.use_windows_proxy && crate::quota::system_proxy().is_some() {
+                                    ui.label(egui::RichText::new("提示：检测到当前已开启 Windows 系统代理（如 Clash），访问 Google 建议上方选择「使用 Windows 手动代理」。").size(11.5).color(settings_color(ctx, Color32::from_rgb(130, 185, 255), Color32::from_rgb(37, 99, 235))));
+                                }
+                                if !self.mail.form.oauth_loaded {
+                                    self.mail.form.oauth_loaded = true;
+                                    if !cfg!(test) {
+                                        if let Some(saved) = crate::gmail_oauth::load_saved_client() {
+                                            self.mail.form.oauth_client_id = saved.client_id;
+                                            self.mail.form.oauth_client_secret = saved.client_secret;
+                                        }
+                                    }
+                                }
+                                let oauth_ready = !self.mail.form.oauth_client_id.trim().is_empty()
+                                    && !self.mail.form.oauth_client_secret.trim().is_empty();
+                                egui::Frame::new()
+                                    .fill(settings_color(ctx, Color32::from_rgb(38, 41, 49), Color32::from_rgb(245, 247, 251)))
+                                    .stroke(egui::Stroke::new(1.0_f32, settings_color(ctx, Color32::from_rgb(60, 65, 78), Color32::from_rgb(220, 225, 235))))
+                                    .corner_radius(10.0)
+                                    .inner_margin(12)
+                                    .show(ui, |ui| {
+                                        ui.spacing_mut().item_spacing.y = 5.0;
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.label(egui::RichText::new("Google 浏览器 OAuth 2.0 登录（类 Thunderbird）").size(12.5).strong());
+                                            if oauth_ready {
+                                                ui.label(egui::RichText::new("✓ 已配置凭证").size(11.5).color(settings_color(ctx, Color32::from_rgb(90, 210, 125), Color32::from_rgb(22, 163, 74))));
+                                            }
+                                        });
+                                        if self.mail.form.oauth_editing {
+                                            ui.add(egui::Label::new(egui::RichText::new("在 Google Cloud 创建「桌面应用」OAuth 2.0 客户端后，导入 client_secret_*.json 或粘贴下方两项（仅需配置一次）。").size(11.5).color(settings_color(ctx, Color32::from_gray(185), Color32::from_gray(75)))).wrap());
+                                            let w = (ui.available_width() - 88.0).max(120.0);
+                                            settings_control_row(ui, "Client ID", 80.0, |ui| {
+                                                let resp = ui.add_sized([w, 26.0], egui::TextEdit::singleline(&mut self.mail.form.oauth_client_id).vertical_align(egui::Align::Center).hint_text("粘贴 Client ID 或整段 client_secret JSON"));
+                                                if self.mail.form.oauth_client_id.trim_start().starts_with('{') {
+                                                    if let Ok(parsed) = crate::gmail_oauth::parse_client_json(&self.mail.form.oauth_client_id) {
+                                                        self.mail.form.oauth_client_id = parsed.client_id;
+                                                        self.mail.form.oauth_client_secret = parsed.client_secret;
+                                                        self.mail.note = "已自动识别 Google JSON 凭证，请点击「保存 OAuth 凭证」。".into();
+                                                    }
+                                                }
+                                                resp
+                                            });
+                                            settings_control_row(ui, "Client Secret", 80.0, |ui| {
+                                                ui.add_sized([w, 26.0], egui::TextEdit::singleline(&mut self.mail.form.oauth_client_secret).vertical_align(egui::Align::Center).password(true).hint_text("粘贴 Client Secret"))
+                                            });
+                                            ui.horizontal_wrapped(|ui| {
+                                                if ui.button("保存 OAuth 凭证").clicked() {
+                                                    let client = crate::gmail_oauth::OAuthClient {
+                                                        client_id: self.mail.form.oauth_client_id.clone(),
+                                                        client_secret: self.mail.form.oauth_client_secret.clone(),
+                                                    };
+                                                    match crate::gmail_oauth::save_client(&client) {
+                                                        Ok(()) => {
+                                                            self.mail.form.oauth_editing = false;
+                                                            self.mail.note = "已保存 Google OAuth 凭证，点击下方按钮在浏览器登录即可。".into();
+                                                        }
+                                                        Err(e) => self.mail.note = e,
+                                                    }
+                                                }
+                                                if ui.button("收起").clicked() {
+                                                    self.mail.form.oauth_editing = false;
+                                                }
+                                            });
+                                        }
+                                        ui.horizontal_wrapped(|ui| {
+                                            if let Some(login) = &self.mail.form.oauth_login {
+                                                ui.spinner();
+                                                ui.label(egui::RichText::new("等待浏览器完成 Google 授权…").size(12.0));
+                                                let auth_url = login.auth_url.clone();
+                                                if ui.small_button("重新打开页面").clicked() {
+                                                    self.pending.push(Cmd::OpenUrl(auth_url));
+                                                }
+                                                if ui.small_button("取消").clicked() {
+                                                    self.mail.form.oauth_login = None;
+                                                    self.mail.note = "已取消 Google 浏览器授权。".into();
+                                                }
+                                            } else {
+                                                let btn = ui.add_enabled(
+                                                    oauth_ready,
+                                                    egui::Button::new(egui::RichText::new("浏览器登录 Google 邮箱").strong()),
+                                                ).on_disabled_hover_text("请先点击右侧「导入凭证 JSON…」或「手动配置」一次性导入 Google Cloud 桌面端 OAuth 凭证");
+                                                if btn.clicked() {
+                                                    let client = crate::gmail_oauth::OAuthClient {
+                                                        client_id: self.mail.form.oauth_client_id.trim().to_string(),
+                                                        client_secret: self.mail.form.oauth_client_secret.trim().to_string(),
+                                                    };
+                                                    let hint = (!self.mail.form.email.trim().is_empty()).then(|| self.mail.form.email.trim().to_string());
+                                                    match crate::gmail_oauth::start_browser_login(client, hint, self.mail.form.use_windows_proxy) {
+                                                        Ok(login) => {
+                                                            let url = login.auth_url.clone();
+                                                            self.mail.form.oauth_login = Some(login);
+                                                            self.mail.note = "已打开系统浏览器，请在网页中登录并同意访问 Gmail…".into();
+                                                            self.pending.push(Cmd::OpenUrl(url));
+                                                        }
+                                                        Err(e) => self.mail.note = e,
+                                                    }
+                                                }
+                                                if ui.button("导入凭证 JSON…").clicked() {
+                                                    if let Some(res) = crate::gmail_oauth::pick_client_json_file() {
+                                                        match res {
+                                                            Ok(client) => {
+                                                                self.mail.form.oauth_client_id = client.client_id.clone();
+                                                                self.mail.form.oauth_client_secret = client.client_secret.clone();
+                                                                match crate::gmail_oauth::save_client(&client) {
+                                                                    Ok(()) => {
+                                                                        self.mail.form.oauth_editing = false;
+                                                                        self.mail.note = "已导入并保存 Google OAuth 桌面端凭证，现在可以点击「浏览器登录 Google 邮箱」。".into();
+                                                                    }
+                                                                    Err(e) => self.mail.note = e,
+                                                                }
+                                                            }
+                                                            Err(e) => self.mail.note = e,
+                                                        }
+                                                    }
+                                                }
+                                                if ui.button(if oauth_ready { "修改凭证" } else { "手动配置" }).clicked() {
+                                                    self.mail.form.oauth_editing = !self.mail.form.oauth_editing;
+                                                }
+                                            }
+                                        });
+                                    });
+                                ui.label(egui::RichText::new("OAuth 凭证与令牌均仅存储在 Windows 凭据管理器中。").size(12.0).color(settings_color(ctx, Color32::from_gray(180), Color32::from_gray(75))));
+                            } else {
                             let target = crate::mail::Account {
                                 custom: (self.mail.form.provider == crate::mail::Provider::Custom).then(|| self.mail.form.custom.clone()),
                                 email: self.mail.form.email.trim().to_owned(),
                                 provider: self.mail.form.provider,
                                 enabled: true,
-                                use_windows_proxy: gmail && self.mail.form.use_windows_proxy,
+                                use_windows_proxy: false,
                             };
                             let unsupported=target.endpoint().err().as_deref()==Some(crate::mail::MICROSOFT_UNSUPPORTED);
                             if unsupported{ui.add(egui::Label::new(crate::mail::MICROSOFT_UNSUPPORTED).wrap());}
@@ -2679,12 +2771,14 @@ impl App {
                             ui.label(egui::RichText::new("授权码存储在 Windows 凭据管理器中。").size(12.0).color(settings_color(ctx,Color32::from_gray(180),Color32::from_gray(75))));
                             });
                             }
+                            }
                                                     if !self.mail.note.is_empty(){ui.add_space(3.0);ui.add(egui::Label::new(egui::RichText::new(&self.mail.note).size(12.0).color(settings_color(ctx,Color32::from_gray(180),Color32::from_gray(75)))).wrap());}
                             });
                             // 保存后弹窗保持打开，结果和「测试连接」都在这里；用户自己关闭。
                             if close || modal.should_close() {
                                 self.mail.form.open = false;
                                 self.mail.form.use_windows_proxy = false;
+                                self.mail.form.oauth_login = None;
                             }
                         }
                     }
@@ -2867,26 +2961,7 @@ impl App {
                             if close || modal.should_close() {self.calendar.form.open=false;}
                         }
                     }
-                    _=>{
-                        settings_label(ui,"岛仔 Daozai");
-                        settings_card(ui,|ui|{
-                            ui.horizontal(|ui|{
-                                ui.label(egui::RichText::new(format!("版本 {}",env!("CARGO_PKG_VERSION"))).size(13.0));
-                            });
-                            ui.label(egui::RichText::new("桌面顶部的音乐、专注、提醒与日程小助手。").size(12.0).color(settings_color(ctx,Color32::from_gray(180),Color32::from_gray(75))));
-                            ui.horizontal_wrapped(|ui|{
-                                if ui.button("打开本地数据目录").clicked(){self.pending.push(Cmd::Open(crate::model::config_dir()));}
-                                if ui.button("收集诊断").clicked(){
-                                    // 另起 `daozai.exe --collect-diagnostics`：在新窗口里收集，诊断包保存到桌面并自动选中。
-                                    if crate::diagnostics_tool::launch().is_err(){self.say("无法启动诊断收集，请从开始菜单打开「收集岛仔诊断」");}
-                                }
-                                ui.label(egui::RichText::new("设备图标：Solar Icons · 480 Design").size(11.0).color(settings_color(ctx,Color32::from_gray(150),Color32::from_gray(105))));
-                                ui.hyperlink_to("CC BY 4.0", "https://creativecommons.org/licenses/by/4.0/");
-                            });
-                        });
-                        settings_label(ui,"支持作者");
-                        settings_card(ui,|ui|support_author(ui,&mut self.supporters));
-                    }
+                    _ => {}
                     }
                 });
             });
@@ -2894,42 +2969,8 @@ impl App {
             if before!=format!("{:?}",self.settings){self.settings.save();}
             ctx.set_style(original_style);
         });
-        if !self.settings_open && self.window_layout().close(){release_support_images(ctx);}
+        if !self.settings_open { self.window_layout().close(); }
         if self.settings_open&&self.module_on(crate::app::WEATHER_PAGE) {self.weather_tutorial_ui(ctx);}
         else {self.weather_source.close();}
     }
-}
-
-/// 收款码只在「支持作者」卡片展开时占用贴图；收起卡片或关闭设置窗口即释放。
-fn release_support_codes(ctx:&egui::Context){
-    ctx.data_mut(|data|for i in 0..2usize {data.remove::<egui::TextureHandle>(egui::Id::new(("support-author-qr",i)));});
-}
-
-/// 从原图裁出二维码区域 `[x, y, 边长]` 并缩放到 `pixels` 见方。
-fn support_code_image(bytes:&[u8],crop:[f32;3],pixels:u32)->egui::ColorImage {
-    let image=image::load_from_memory(bytes).expect("内置收款码图片有效");
-    let side=(crop[2] as u32).min(image.width().saturating_sub(crop[0] as u32)).min(image.height().saturating_sub(crop[1] as u32));
-    let code=image.crop_imm(crop[0] as u32,crop[1] as u32,side,side).resize_exact(pixels,pixels,image::imageops::FilterType::Lanczos3).to_rgba8();
-    egui::ColorImage::from_rgba_unmultiplied([pixels as usize,pixels as usize],code.as_raw())
-}
-
-#[test]
-fn support_codes_are_cropped_small_and_released_when_hidden(){
-    for (bytes,crop) in [(include_bytes!("../assets/support/support-wechat-original.jpg").as_slice(),[330.0,370.0,600.0]),(include_bytes!("../assets/support/support-alipay-original.jpg").as_slice(),[200.0,660.0,860.0])] {
-        let image=support_code_image(bytes,crop,360);
-        assert_eq!(image.size,[360,360]);
-        assert!(image.pixels.len()*4<=600*1024,"每张收款码贴图应小于 0.6MB");
-        // 裁剪结果应是二维码本身：同时含有大量深色与浅色像素。
-        let dark=image.pixels.iter().filter(|p|p.r()<80).count() as f32/image.pixels.len() as f32;
-        assert!((0.2..0.8).contains(&dark),"裁剪区域不像二维码：深色占比 {dark}");
-    }
-    let ctx=egui::Context::default();
-    let _=ctx.run(Default::default(),|ctx|{
-        let texture=ctx.load_texture("qr",egui::ColorImage::new([4,4],Color32::WHITE),Default::default());
-        ctx.data_mut(|data|data.insert_temp(egui::Id::new(("support-author-qr",0usize)),texture));
-    });
-    assert_eq!(ctx.tex_manager().read().allocated().filter(|(_,meta)|meta.name=="qr").count(),1);
-    release_support_codes(&ctx);
-    let _=ctx.run(Default::default(),|_|{});
-    assert_eq!(ctx.tex_manager().read().allocated().filter(|(_,meta)|meta.name=="qr").count(),0,"收起后应释放收款码贴图");
 }

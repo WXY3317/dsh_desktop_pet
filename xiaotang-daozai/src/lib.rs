@@ -9,7 +9,6 @@
 #[path="../spike/mod.rs"]
 pub mod sdk_spike;
 pub mod display_layout;
-pub mod diagnostics_tool;
 pub mod rtl_text;
 mod mail_privacy;
 #[cfg(windows)]
@@ -39,7 +38,11 @@ pub mod icons;
 pub mod input;
 pub mod lyrics;
 pub mod mail;
+pub mod gmail_oauth;
+#[cfg(windows)]
+pub mod gmail_api;
 pub mod mail_format;
+pub mod mail_send;
 mod mail_reader;
 pub mod mail_manage;
 mod mail_manage_ui;
@@ -102,7 +105,6 @@ pub mod music_volume;
 pub mod theme;
 pub mod settings_theme;
 mod updates;
-mod supporters;
 #[cfg(windows)]
 pub use updates::record_install_size;
 

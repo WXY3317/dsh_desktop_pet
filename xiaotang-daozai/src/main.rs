@@ -1504,14 +1504,6 @@ fn main() -> std::process::ExitCode {
     #[cfg(any(feature="sdk-js",feature="sdk-wasm"))]
     if let Some(code)=daozai::sdk_spike::command(){return code;}
     diagnostics::install();
-    // 收集诊断：在单实例检查、创建窗口和初始化显卡之前处理，岛仔启动即崩溃、卡死时也能用。
-    #[cfg(windows)]
-    if daozai::diagnostics_tool::requested(std::env::args()) {
-        return match daozai::diagnostics_tool::run(&daozai::model::config_dir()) {
-            Ok(_) => std::process::ExitCode::SUCCESS,
-            Err(error) => {diagnostics::report("诊断收集未完成。", &error); std::process::ExitCode::FAILURE}
-        };
-    }
     // 启动时自动请求管理员权限，以便代理模块可直接开启虚拟网卡 TUN 模式；
     // 若用户取消 UAC 授权，则降级以普通权限继续运行（可用系统代理）。
     #[cfg(windows)]

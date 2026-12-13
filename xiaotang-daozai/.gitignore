@@ -1,11 +1,10 @@
 /target/
 /.venv/
-/clash_engine/
+/.secrets/
 /assets/characters/
 /assets/voice-models/
 /characters/
 /prebuilt/
-/.secrets/
 /daozai.exe
 /dist/
 /design/

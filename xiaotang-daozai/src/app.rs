@@ -628,10 +628,40 @@ pub(crate) struct MailState {
     /// 面板里点开的邮件（账号 + uid，避免两个账号 uid 撞车）。
     pub open_uid: Option<(String, u32)>,
     pub reading: Option<mail::Item>,
+    pub reader_images: crate::mail_reader::ImageCache,
     pub reader_focus: bool,
     pub bell_at: Option<f64>,
+    /// 侧边新邮件未读提醒队列（与微信/钉钉侧边提醒类似），新的在前：(account, uid)。
+    pub pending_mails: Vec<(String, u32)>,
+    /// 本轮已点击快捷已读/删除/查看的邮件，避免在服务器回执返回前被收件箱快照重新拉回红点。
+    pub dismissed_pending: std::collections::HashSet<(String, u32)>,
+    /// 侧边新邮件快捷操作浮卡是否展开。
+    pub side_popup: bool,
+    /// 当前浮卡展示的新邮件索引（多封新邮件时支持翻页）。
+    pub side_popup_index: usize,
+    /// 侧边/横幅快捷操作排队：当收件箱 UIDVALIDITY 尚未同步时暂存，同步完成后自动执行。
+    pub queued_actions: Vec<(String, crate::mail_manage::Action)>,
+    /// 写邮件 / 回复邮件独立窗口状态。
+    pub compose: MailComposeState,
     /// 已经提醒过的会议，键是 `UID + DTSTART`（邮件和日历两条来源共用）。
     pub fired: std::collections::HashSet<String>,
+}
+
+#[derive(Default)]
+pub(crate) struct MailComposeState {
+    pub open: bool,
+    pub focus: bool,
+    pub reply_mode: bool,
+    pub from_email: String,
+    pub to: String,
+    pub cc: String,
+    pub subject: String,
+    pub body: String,
+    pub in_reply_to: Option<String>,
+    pub sending: bool,
+    pub status: String,
+    pub status_error: bool,
+    pub rx: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
 }
 
 #[derive(Default)]
@@ -644,6 +674,12 @@ pub(crate) struct MailForm {
     pub show: bool,
     /// 设置页的「添加邮箱」弹窗是否打开。
     pub open: bool,
+    /// Gmail OAuth 2.0 桌面端客户端配置与浏览器登录任务。
+    pub oauth_loaded: bool,
+    pub oauth_editing: bool,
+    pub oauth_client_id: String,
+    pub oauth_client_secret: String,
+    pub oauth_login: Option<crate::gmail_oauth::BrowserLogin>,
 }
 
 impl MailState {
@@ -958,7 +994,7 @@ pub struct App {
     pub(crate) last_drink: Option<(u32, usize)>,
     // 其它
     toast: Option<(String, f64)>,
-    toast_below: bool,
+    pub(crate) toast_below: bool,
     last_input: f64,
     system_idle: Option<f64>,
     last_cursor: Option<Pos2>,
@@ -1006,7 +1042,6 @@ pub struct App {
     /// 天气页的当前数据与后台拉取状态。
     pub(crate) weather: crate::weather::State,
     pub(crate) weather_source: crate::weather_source_ui::State,
-    pub(crate) supporters: crate::supporters::State,
     pub(crate) resident: bar::Motion,
     pub(crate) performance: crate::performance::Monitor,
     pub(crate) resident_power: (Option<u8>,bool),
@@ -1177,7 +1212,6 @@ impl App {
             quota: crate::quota_ui::State::load(),
             weather,
             weather_source,
-            supporters: crate::supporters::State::new(model::config_dir().join("supporters")),
             performance: Default::default(), resident: Default::default(), resident_power:(None,false),
         }
     }
@@ -1242,7 +1276,7 @@ impl App {
             if enabled && avoiding && self.mail.alert_code_item(&account, uid, now, hide_seconds).is_some() {
                 self.mail_code_alert(account, uid, body);
             } else {
-                self.new_mail_alert(body);
+                self.new_mail_item_alert(account, uid, body);
             }
         }
     }
@@ -1310,13 +1344,23 @@ impl App {
                 if new{self.mail.manage.next_refresh=0.0;}
                 self.mail.privacy.retain(self.mail.recent.iter().chain(&self.mail.manage.trash).chain(&self.mail.reading));
                 if notify {
-                    let item=&self.mail.recent[0];
-                    let body=format!("{} · {}",item.from,item.subject);
-                    let body=item.code.as_ref().map(|code|crate::mail_privacy::mask(&body,code)).unwrap_or(body);
-                    if item.code.is_some() && self.settings.mail_code_popup && self.settings.mail_code && self.settings.notifications {
-                        if first_new { self.mail.code_alerts.push((item.account.clone(), item.uid, body)); }
+                    let (account, uid, has_code, body) = {
+                        let item=&self.mail.recent[0];
+                        let body=format!("{} · {}",item.from,item.subject);
+                        let body=item.code.as_ref().map(|code|crate::mail_privacy::mask(&body,code)).unwrap_or(body);
+                        (item.account.clone(), item.uid, item.code.is_some(), body)
+                    };
+                    if self.settings.notifications {
+                        self.mail.dismissed_pending.remove(&(account.to_ascii_lowercase(), uid));
+                        self.mail.pending_mails.retain(|(a, id)| !(*id == uid && a.eq_ignore_ascii_case(&account)));
+                        self.mail.pending_mails.insert(0, (account.clone(), uid));
+                        self.mail.pending_mails.truncate(20);
+                        self.mail.side_popup_index = 0;
+                    }
+                    if has_code && self.settings.mail_code_popup && self.settings.mail_code && self.settings.notifications {
+                        if first_new { self.mail.code_alerts.push((account, uid, body)); }
                     } else {
-                        self.new_mail_alert(body);
+                        self.new_mail_item_alert(account, uid, body);
                     }
                 }
             }
@@ -2110,8 +2154,8 @@ impl App {
         let layout=|text:String| {
             // 维语等从右往左的歌词：先按阅读顺序分行再逐行转换，否则折行后第一行会是句子的结尾（#200）。
             let font=theme::font(11.0,W::Semibold);
-            let text=crate::rtl_text::display_wrapped(&text,LYRIC_BAR_W-80.0,|s|ctx.fonts(|fonts|fonts.layout_no_wrap(s.to_owned(),font.clone(),ink).size().x)).into_owned();
-            let mut job=egui::text::LayoutJob::simple(text,font,ink,LYRIC_BAR_W-80.0);
+            let text=crate::rtl_text::display_wrapped(&text,LYRIC_BAR_W-96.0,|s|ctx.fonts(|fonts|fonts.layout_no_wrap(s.to_owned(),font.clone(),ink).size().x)).into_owned();
+            let mut job=egui::text::LayoutJob::simple(text,font,ink,LYRIC_BAR_W-96.0);
             job.halign=egui::Align::Center;
             job.wrap.break_anywhere=true;
             if title {job.wrap.max_rows=1;}
@@ -2309,6 +2353,7 @@ impl App {
         self.sync_device(env);
         self.update_mail_code_alerts(env);
         self.tick_alerts();
+        self.mail_background_manage_tick();
         #[cfg(windows)]
         self.tick_plugin_notices(&ctx, env);
         #[cfg(windows)]
@@ -2443,14 +2488,23 @@ impl App {
             && !env.fullscreen_hidden && !env.screen_locked && env.cursor.is_some_and(|c|area.contains(c))
             && !ctx.input(|i|i.pointer.any_pressed() || i.key_pressed(egui::Key::Escape)));
         let page_hover=inside || self.page_scroll_area.is_some();
+        let canvas = ui.max_rect();
         // 展开时，穿过面板到通知图标之间的空隙也算悬停；按钮仍只在图标本身响应点击。
+        let mail_popup_hover = self.mail_side_popup_rect(canvas, badge).map(|mut r| {
+            if let Some(b) = badge {
+                r.extend_with_x(b.x_range().clamp(r.center().x));
+                r.extend_with_y(b.y_range().clamp(r.center().y));
+            }
+            r
+        });
         let on_notice=env.cursor.is_some_and(|c|badge.into_iter().chain(notice).any(|mut r|{
             if self.open {
                 r.extend_with_x(hit.x_range().clamp(r.center().x));
                 if !side {r.extend_with_y(hit.top());}
             }
             r.contains(c)
-        }) || self.notice_details_rect(notice).is_some_and(|r|r.contains(c)));
+        }) || self.notice_details_rect(notice).is_some_and(|r|r.contains(c))
+            || mail_popup_hover.is_some_and(|r|r.contains(c)));
         if !inside {
             self.hover_lock = false;
         }
@@ -2762,6 +2816,27 @@ impl App {
             self.draw_hold_open(&c);
             if !self.toast_below {self.toast_layer(&c,106.0);}
         }
+        // 侧边邮件快捷浮卡放在主面板之后绘制，保证层级永远在最上方且不与面板正文重影；
+        // 使用完整透明画布 canvas（含右侧 320px 扩展区）定位，展开态会直接落到未读胶囊外侧。
+        let mail_popup=self.mail_side_popup_rect(canvas,messenger_rect);
+        if let Some(rect)=mail_popup {
+            let radius=12.0;
+            let from=crate::skin_paint::shape_count(&ctx,layer);
+            shape::shadow(&painter,rect,0.0,0.0,radius,0.55*shadow_k);
+            painter.rect_filled(rect,radius,self.island_overlay_fill());
+            let rim = if glass_skin {
+                self.glass_rim()
+            } else if palette.is_some() {
+                Color32::from_black_alpha(26)
+            } else {
+                Color32::from_white_alpha(26)
+            };
+            painter.rect_stroke(rect,radius,egui::Stroke::new(1.0_f32,rim),egui::StrokeKind::Inside);
+            keep_colors.push((from,crate::skin_paint::shape_count(&ctx,layer)));
+            let popup_card=Card::new(ui,rect.min,rect.intersect(canvas));
+            self.draw_mail_side_popup(&ctx,layer,&popup_card,rect,palette.is_some(),&mut keep_colors);
+            if ctx.input(|i|i.pointer.any_pressed()&&i.pointer.interact_pos().is_some_and(|p|!rect.contains(p)&&!messenger_rect.is_some_and(|r|r.contains(p)))){self.mail.side_popup=false;}
+        }
         // 岛下的确认提示使用独立裁剪区域，收起时跟随岛体下沿。
         let floating_toast=if self.toast_below && self.toast.is_some() {
             // 侧边停靠：提示出现在胶囊正下方，靠边时向内挪，保证完整显示。
@@ -2806,6 +2881,7 @@ impl App {
         if let Some(r)=messenger_rect{region=region.union(r.expand(5.0));}
         if let Some(rect)=notice_shape {region=region.union(rect.expand2(Vec2::new(12.0,8.0)));}
         if let Some(rect)=notice_details {region=region.union(rect.expand(12.0));}
+        if let Some(rect)=mail_popup {region=region.union(rect.expand(12.0));}
         // 胶囊上方留空的那一小条也要在窗口区域内，阴影才不会被截断。
         if pill && bottom {region.max.y=win.bottom();} else if pill && !side {region.min.y=region.min.y.min(win.top());}
         // 浅色皮肤：把这一帧岛体内容统一换成皮肤配色。
@@ -2836,6 +2912,7 @@ impl App {
                 let radius=if self.hud_notice.as_ref().is_some_and(|a|a.meeting.is_some()){14.0}else{10.0};
                 shapes.push(GlassShape::Round(rel(r),radius));
             }
+            if let Some(r)=mail_popup {shapes.push(GlassShape::Round(rel(r),12.0));}
             if let Some(r)=floating_toast {shapes.push(GlassShape::Round(rel(r),11.0));}
             shapes.extend(tooltips.iter().map(|r|GlassShape::Round(rel(*r),6.0)));
             shapes
@@ -2929,8 +3006,8 @@ impl App {
             hit: rel(next_hit),
             page_scroll_area:self.page_scroll_area.or(canvas_scroll).map(rel),
             click_through: minimal_strip && !self.open && self.position_drag.is_none(),
-            notice_hit:notice_shape.into_iter().chain(notice_details).chain(messenger_rect).chain(self.shelf_menu_rect).reduce(|a,b|a.union(b)).map(rel),
-            top_bar_notice:top_bar_notice.into_iter().chain(notice_details.map(|r|r.intersect(ui.max_rect()))).filter(|r|r.is_positive()).reduce(|a,b|a.union(b)).map(rel),
+            notice_hit:notice_shape.into_iter().chain(notice_details).chain(messenger_rect).chain(mail_popup).chain(self.shelf_menu_rect).reduce(|a,b|a.union(b)).map(rel),
+            top_bar_notice:top_bar_notice.into_iter().chain(notice_details.map(|r|r.intersect(ui.max_rect()))).chain(mail_popup.map(|r|r.intersect(ui.max_rect()))).filter(|r|r.is_positive()).reduce(|a,b|a.union(b)).map(rel),
             file_drop_zone:self.settings.visible_pages[3].then(||rel(if side {self.island_rect(win,PW,self.expanded_height()).translate(offset)} else {orient(Rect::from_min_size(Pos2::new(cx-PW/2.0,top),Vec2::new(PW,96.0)))})),
             expanded: self.open,
             editing: self.is_editing(),
@@ -2994,8 +3071,31 @@ impl App {
     fn unread_slot(&self,height:f32)->f32 {
         if self.unread_count()>=3 {(height-4.0)/3.0} else {UNREAD_SLOT}
     }
+    pub(crate) fn pending_mail_items(&self) -> Vec<mail::Item> {
+        if !self.module_on(MAIL_PAGE) || !self.settings.notifications || self.fullscreen_hidden {
+            return Vec::new();
+        }
+        self.mail
+            .pending_mails
+            .iter()
+            .filter_map(|(account, uid)| {
+                self.mail
+                    .recent
+                    .iter()
+                    .find(|m| {
+                        m.uid == *uid
+                            && m.account.eq_ignore_ascii_case(account)
+                            && self.mail_seen(m, crate::mail_manage::Folder::Inbox) != Some(true)
+                    })
+                    .cloned()
+            })
+            .collect()
+    }
+    pub(crate) fn unread_mail_badge(&self) -> usize {
+        usize::from(!self.pending_mail_items().is_empty())
+    }
     fn unread_count(&self)->usize {
-        let count=self.pending_messengers.len()+self.health_badges().len();
+        let count=self.pending_messengers.len()+self.health_badges().len()+self.unread_mail_badge();
         #[cfg(windows)]
         let count=count+self.plugin_notice_ui.item_count();
         count
@@ -3008,7 +3108,7 @@ impl App {
     }
     /// 收起时叠放区沿胶囊方向的长度。
     fn unread_stack_len(&self,horizontal:bool)->f32 {
-        let icons=self.unread_sources().len()+self.health_badges().len();
+        let icons=self.unread_sources().len()+self.health_badges().len()+self.unread_mail_badge();
         #[cfg(windows)]
         let icons=icons+self.plugin_notice_ui.collapsed_count();
         let icons=icons as f32;
@@ -3048,6 +3148,8 @@ impl App {
         // 完整横幅已包含该来源图标。歌词模式和横幅收起后使用常驻入口。
         if !self.open && !self.compact_notices() && self.unread_count()==1 && self.pending_messengers.len()==1
             && self.notice.as_ref().and_then(|a|a.messenger())==self.pending_messengers.first().map(|u|u.source){return None;}
+        if !self.open && !self.compact_notices() && self.unread_count()==1 && self.unread_mail_badge()==1
+            && self.notice.as_ref().is_some_and(|a|a.title=="新邮件" || matches!(a.source,crate::extras::AlertSource::MailCode(..))){return None;}
         let bounds=self.screen.map_or(win,|screen|screen.intersect(win));
         let appear=self.messenger_appear();
         if appear>0.02 {
@@ -3078,6 +3180,39 @@ impl App {
             (if !self.side() || right+width<=bounds.right(){right}else{panel.left()-width},y)
         };
         Some(Rect::from_min_size(Pos2::new(x,y),Vec2::new(width,height)))
+    }
+
+    fn mail_unread_tooltip(&self, pending: &[mail::Item]) -> String {
+        if let Some(first) = pending.first() {
+            let safe = self.display_mail(first);
+            let header = if pending.len() > 1 {
+                format!("{} 封未读邮件 · 最新：{} · {}", pending.len(), safe.from, safe.subject)
+            } else {
+                format!("未读邮件 · {} · {}", safe.from, safe.subject)
+            };
+            format!("{header}\n点击展开：可快捷标为已读、删除或查看全文")
+        } else {
+            "未读邮件".into()
+        }
+    }
+
+    pub(crate) fn toggle_mail_side_popup(&mut self) {
+        if self.pending_mail_items().is_empty() {
+            self.mail.side_popup = false;
+            return;
+        }
+        self.mail.side_popup = !self.mail.side_popup;
+        if self.mail.side_popup {
+            self.mail.side_popup_index = 0;
+        }
+    }
+
+    pub(crate) fn open_mail_from_reminder(&mut self, account: &str, uid: u32) {
+        self.clear_pending_mail(account, uid);
+        self.show_page(MAIL_PAGE);
+        if let Some(item) = self.mail.recent.iter().find(|m| m.uid == uid && m.account.eq_ignore_ascii_case(account)).cloned() {
+            self.mail_open(&item);
+        }
     }
 
     /// 展开后的未读胶囊：每个账号一个图标，点击跳到对应窗口；超过三个时滚轮翻看。
@@ -3113,8 +3248,11 @@ impl App {
         }
         let health=self.health_badges();
         let health_offset=self.pending_messengers.len();
+        let pending_mails=self.pending_mail_items();
+        let mail_offset=health_offset+health.len();
+        let has_mail=!pending_mails.is_empty();
         #[cfg(windows)]
-        self.draw_plugin_notice_capsule(&inner, health_offset+health.len(), slot, height, self.messenger_scroll, UNREAD_W, cmds);
+        self.draw_plugin_notice_capsule(&inner, mail_offset+usize::from(has_mail), slot, height, self.messenger_scroll, UNREAD_W, cmds);
         for (i,kind) in health.into_iter().enumerate() {
             let cy=2.0+slot*((health_offset+i) as f32+0.5)-self.messenger_scroll;
             if cy< -slot || cy>height+slot {continue;}
@@ -3122,6 +3260,21 @@ impl App {
             inner.circle(x+10.0,cy-9.0,2.6,Color32::from_rgb(255,59,48));
             let button=crate::quota_ui::bar_tooltip(inner.hit(0.0,cy-slot/2.0,UNREAD_W,slot,kind.id().to_string()),format!("{} · 点击确认，重新计时",kind.label()));
             if button.clicked(){self.confirm_health_reminder(kind);}
+        }
+        if has_mail {
+            let cy=2.0+slot*(mail_offset as f32+0.5)-self.messenger_scroll;
+            if cy>= -slot && cy<=height+slot {
+                crate::calendar_ui::source_icon(&inner,crate::calendar_ui::Source::Mail(""),x-9.5,cy-9.5,19.0);
+                inner.circle(x+10.0,cy-9.0,2.6,Color32::from_rgb(255,59,48));
+                if pending_mails.len()>1 {
+                    let badge=if pending_mails.len()>9{"9+".to_string()}else{pending_mails.len().to_string()};
+                    inner.circle(x+10.0,cy+8.5,6.0,Color32::from_gray(238));
+                    inner.centered_text(x+10.0,cy+8.5,&badge,8.0,W::Bold,Color32::from_gray(28),H::Center);
+                }
+                let tip=self.mail_unread_tooltip(&pending_mails);
+                let button=crate::quota_ui::bar_tooltip(inner.hit(0.0,cy-slot/2.0,UNREAD_W,slot,"mail-unread-capsule"),tip);
+                if button.clicked(){self.toggle_mail_side_popup();}
+            }
         }
         if max_scroll>0.0 {
             // 还有没露出的图标：上下边缘各一条淡淡的指示。
@@ -3135,8 +3288,10 @@ impl App {
     fn draw_unread_stack(&mut self,c:&Card,horizontal:bool,cmds:&mut Vec<Cmd>){
         let sources=self.unread_sources();
         let health=self.health_badges();
+        let pending_mails=self.pending_mail_items();
+        let has_mail=!pending_mails.is_empty();
         let count=self.pending_messengers.len();
-        let icons=sources.len()+health.len();
+        let icons=sources.len()+health.len()+usize::from(has_mail);
         #[cfg(windows)]
         let icons=icons+self.plugin_notice_ui.collapsed_count();
         let step=unread_step(horizontal);
@@ -3147,8 +3302,12 @@ impl App {
             crate::extras::messenger_icon(&c.scaled(x,y,scale),x,y,sources[k]);
         }
         for (i,kind) in health.iter().enumerate(){let (x,y)=at(sources.len()+i);kind.icon(c,x,y,0.7);}
+        if has_mail {
+            let (x,y)=at(sources.len()+health.len());
+            crate::calendar_ui::source_icon(c,crate::calendar_ui::Source::Mail(""),x-8.5,y-8.5,17.0);
+        }
         // 每个来源图标右上角一个小红点，不显示数字。
-        for k in 0..sources.len()+health.len() {let (x,y)=at(k);c.circle(x+8.0,y-7.0,2.6,Color32::from_rgb(255,59,48));}
+        for k in 0..sources.len()+health.len()+usize::from(has_mail) {let (x,y)=at(k);c.circle(x+8.0,y-7.0,2.6,Color32::from_rgb(255,59,48));}
         let length=self.unread_stack_len(horizontal);
         let messenger_length=if icons==sources.len(){length}else{sources.len() as f32*step+if horizontal{5.0}else{3.0}};
         let (w,h)=if horizontal {(messenger_length,BAR_H)}else{(32.0,messenger_length)};
@@ -3160,8 +3319,9 @@ impl App {
             let button=c.hit(0.0,0.0,w,h,"messenger-stack").on_hover_text(format!("{count} 条未读 · 展开挑选"));
             if button.clicked(){self.reveal_unread();}
         }
+        let health_len=health.len();
         #[cfg(windows)]
-        self.draw_plugin_notice_stack(c,horizontal,sources.len()+health.len(),step,length,cmds);
+        self.draw_plugin_notice_stack(c,horizontal,sources.len()+health_len+usize::from(has_mail),step,length,cmds);
         for (i,kind) in health.into_iter().enumerate() {
             let k=sources.len()+i;
             let (x,y)=at(k);
@@ -3169,6 +3329,158 @@ impl App {
             let end=if k+1==icons{length}else{(if horizontal{x}else{y})+step/2.0};
             let button=if horizontal{c.hit(start,0.0,end-start,BAR_H,kind.id().to_string())}else{c.hit(0.0,start,32.0,end-start,kind.id().to_string())};
             if crate::quota_ui::bar_tooltip(button,format!("{} · 点击确认，重新计时",kind.label())).clicked(){self.confirm_health_reminder(kind);}
+        }
+        if has_mail {
+            let k=sources.len()+health_len;
+            let (x,y)=at(k);
+            let start=if k==0{0.0}else{(if horizontal{x}else{y})-step/2.0};
+            let end=if k+1==icons{length}else{(if horizontal{x}else{y})+step/2.0};
+            let button=if horizontal{c.hit(start,0.0,end-start,BAR_H,"mail-unread-stack")}else{c.hit(0.0,start,32.0,end-start,"mail-unread-stack")};
+            let tip=self.mail_unread_tooltip(&pending_mails);
+            if crate::quota_ui::bar_tooltip(button,tip).clicked(){self.toggle_mail_side_popup();}
+        }
+    }
+
+    pub(crate) fn mail_side_popup_rect(&self, canvas: Rect, badge: Option<Rect>) -> Option<Rect> {
+        if !self.mail.side_popup || self.pending_mail_items().is_empty() || self.fullscreen_hidden {
+            return None;
+        }
+        if self.browser_minimal_active && !self.open {
+            return None;
+        }
+        let badge = badge?;
+        let (width, height) = (280.0, 100.0);
+        let bounds = self.screen.map_or(canvas, |screen| screen.intersect(canvas));
+        let clamp_x = |x: f32| {
+            let lo = bounds.left() + 8.0;
+            let hi = bounds.right() - width - 8.0;
+            if lo <= hi { x.clamp(lo, hi) } else { lo }
+        };
+        let clamp_y = |y: f32| {
+            let lo = bounds.top() + 8.0;
+            let hi = bounds.bottom() - height - 8.0;
+            if lo <= hi { y.clamp(lo, hi) } else { lo }
+        };
+        if self.open {
+            // 优先放到未读胶囊外侧（右侧停靠时放到左侧），彻底避开主面板；
+            // 仅在屏幕/画布极窄放不下时放到主面板下方。
+            let prefer_left = self.dock() == model::Dock::Right;
+            let right_fits = badge.right() + 8.0 + width <= bounds.right() - 8.0;
+            let left_fits = badge.left() - 8.0 - width >= bounds.left() + 8.0;
+            if !prefer_left && right_fits {
+                return Some(Rect::from_min_size(Pos2::new(badge.right() + 8.0, clamp_y(badge.top())), Vec2::new(width, height)));
+            }
+            if prefer_left && left_fits {
+                return Some(Rect::from_min_size(Pos2::new(badge.left() - 8.0 - width, clamp_y(badge.top())), Vec2::new(width, height)));
+            }
+            if right_fits {
+                return Some(Rect::from_min_size(Pos2::new(badge.right() + 8.0, clamp_y(badge.top())), Vec2::new(width, height)));
+            }
+            return Some(Rect::from_min_size(Pos2::new(clamp_x(badge.right() - width), clamp_y(badge.bottom() + 8.0)), Vec2::new(width, height)));
+        }
+        let (x, y) = match self.dock() {
+            model::Dock::Top => (clamp_x(badge.left()), clamp_y(badge.bottom() + 6.0)),
+            model::Dock::Bottom => (clamp_x(badge.left()), clamp_y(badge.top() - height - 6.0)),
+            model::Dock::Left => (clamp_x(badge.right() + 8.0), clamp_y(badge.top())),
+            model::Dock::Right => (clamp_x(badge.left() - width - 8.0), clamp_y(badge.top())),
+        };
+        Some(Rect::from_min_size(Pos2::new(x, y), Vec2::new(width, height)))
+    }
+
+    fn draw_mail_side_popup(
+        &mut self,
+        ctx: &egui::Context,
+        layer: egui::LayerId,
+        c: &Card,
+        rect: Rect,
+        light_skin: bool,
+        keep_colors: &mut Vec<(usize, usize)>,
+    ) {
+        let items = self.pending_mail_items();
+        if items.is_empty() {
+            self.mail.side_popup = false;
+            return;
+        }
+        let total = items.len();
+        let idx = self.mail.side_popup_index.min(total - 1);
+        self.mail.side_popup_index = idx;
+        let raw = items[idx].clone();
+        let item = self.display_mail(&raw);
+        let w = rect.width();
+
+        // 顶部标题栏：邮件彩色图标 + 计数 + 切换箭头 + 关闭按钮。
+        let icon_from = crate::skin_paint::shape_count(ctx, layer);
+        crate::calendar_ui::source_icon(c, crate::calendar_ui::Source::Mail(""), 12.0, 10.0, 16.0);
+        keep_colors.push((icon_from, crate::skin_paint::shape_count(ctx, layer)));
+        let title = if total > 1 { format!("未读邮件 {}/{total}", idx + 1) } else { "未读邮件".to_string() };
+        c.centered_text(34.0, 18.0, &title, 11.0, W::Semibold, theme::WHITE, H::Left);
+
+        if total > 1 {
+            let prev = c.hit(w - 64.0, 8.0, 18.0, 18.0, "mail-side-prev").on_hover_text("上一封");
+            c.centered_text(w - 55.0, 17.0, "‹", 13.0, W::Semibold, if prev.hovered() { theme::WHITE } else { theme::GRAY }, H::Center);
+            if prev.clicked() {
+                self.mail.side_popup_index = if idx == 0 { total - 1 } else { idx - 1 };
+            }
+            let next = c.hit(w - 44.0, 8.0, 18.0, 18.0, "mail-side-next").on_hover_text("下一封");
+            c.centered_text(w - 35.0, 17.0, "›", 13.0, W::Semibold, if next.hovered() { theme::WHITE } else { theme::GRAY }, H::Center);
+            if next.clicked() {
+                self.mail.side_popup_index = (idx + 1) % total;
+            }
+        }
+        let close = c.hit(w - 26.0, 8.0, 18.0, 18.0, "mail-side-close").on_hover_text("收起提醒卡片");
+        paint::close(c, w - 17.0, 17.0, 3.2, if close.hovered() { theme::WHITE } else { theme::GRAY });
+        if close.clicked() {
+            self.mail.side_popup = false;
+            return;
+        }
+
+        // 发件人、时间与主题：点击直接打开全文。
+        let time_short = item.time.rsplit(' ').next().unwrap_or(&item.time);
+        let time_w = c.text_w(time_short, 9.5, W::Regular);
+        c.centered_text(12.0, 37.0, &c.fit(&item.from, 11.5, W::Semibold, (w - 32.0 - time_w).max(60.0)), 11.5, W::Semibold, theme::WHITE, H::Left);
+        c.centered_text(w - 12.0, 37.0, time_short, 9.5, W::Regular, theme::GRAY, H::Right);
+        c.centered_text(12.0, 54.0, &c.fit(&item.subject, 10.5, W::Regular, w - 24.0), 10.5, W::Regular, Color32::from_gray(210), H::Left);
+        let open_hit = c.hit(10.0, 28.0, w - 20.0, 36.0, ("mail-side-open", &raw.account, raw.uid))
+            .on_hover_text(format!("{}\n{}\n点击查看全文", item.from, item.subject));
+        if open_hit.clicked() {
+            self.mail.side_popup = false;
+            self.mail.manage.trash_open = false;
+            self.mail_open(&raw);
+            self.mail_open_reader(&raw);
+            return;
+        }
+
+        // 底部快捷操作：标为已读 / 删除 / 查看全文。
+        let (read_r, read_c) = paint::capsule(c, 12.0, 70.0, 78.0, 22.0, "mail-side-read", Color32::from_gray(38), Color32::from_gray(54));
+        read_c.centered_text(51.0, 81.0, "标为已读", 10.5, W::Semibold, theme::WHITE, H::Center);
+        if read_r.on_hover_text("将这封邮件标为已读").clicked() {
+            self.mail_quick_action(&raw.account, crate::mail_manage::Action::Read { uid: raw.uid, seen: true });
+            return;
+        }
+
+        let (del_r, del_c) = paint::capsule(c, 96.0, 70.0, 68.0, 22.0, "mail-side-delete", Color32::from_gray(38), Color32::from_rgb(185, 48, 48));
+        let del_from = crate::skin_paint::shape_count(ctx, layer);
+        let del_fg = if del_r.hovered() {
+            Color32::WHITE
+        } else if light_skin {
+            Color32::from_rgb(200, 42, 42)
+        } else {
+            Color32::from_rgb(255, 118, 112)
+        };
+        del_c.centered_text(130.0, 81.0, "删除", 10.5, W::Semibold, del_fg, H::Center);
+        keep_colors.push((del_from, crate::skin_paint::shape_count(ctx, layer)));
+        if del_r.on_hover_text(if self.settings.mail_sync_operations { "移到邮箱回收站" } else { "移到本机回收站" }).clicked() {
+            self.mail_quick_action(&raw.account, crate::mail_manage::Action::Move { uid: raw.uid });
+            return;
+        }
+
+        let (view_r, view_c) = paint::capsule(c, 170.0, 70.0, 98.0, 22.0, "mail-side-view", Color32::from_gray(46), Color32::from_gray(64));
+        view_c.centered_text(219.0, 81.0, "查看全文", 10.5, W::Semibold, theme::WHITE, H::Center);
+        if view_r.on_hover_text("在独立窗口阅读完整图文邮件").clicked() {
+            self.mail.side_popup = false;
+            self.mail.manage.trash_open = false;
+            self.mail_open(&raw);
+            self.mail_open_reader(&raw);
         }
     }
     /// 展开面板，让旁边的未读胶囊露出来。
@@ -3684,6 +3996,25 @@ impl App {
         }
     }
 
+    fn draw_proxy_led(&self, card: &Card, x: f32, y: f32, scale: f32) {
+        let proxy_on = self.clash.snapshot().connected;
+        let breath = 0.5_f32 + 0.5_f32 * ((self.t as f32) * 2.6).sin();
+        let (lr, lg, lb) = if proxy_on { (48u8, 215u8, 96u8) } else { (239u8, 68u8, 68u8) };
+        card.circle(
+            x,
+            y,
+            (4.2 + 2.0 * breath) * scale,
+            Color32::from_rgba_unmultiplied(lr, lg, lb, (40.0 + 62.0 * breath) as u8),
+        );
+        card.circle(
+            x,
+            y,
+            (2.5 + 0.45 * breath) * scale,
+            Color32::from_rgba_unmultiplied(lr, lg, lb, (195.0 + 60.0 * breath) as u8),
+        );
+        card.ui.ctx().request_repaint_after(std::time::Duration::from_millis(65));
+    }
+
     // ---------------------------------------------------------------
     // 顶栏：电池 + 日期 + 时钟。药丸里的电池与时钟会「飞」到顶栏位置（共享元素过渡）。
     // ---------------------------------------------------------------
@@ -3719,6 +4050,7 @@ impl App {
             let fade=1.0-(index as f32-shown).abs().min(1.0);
             let position=c.pos(left+content_width-LYRIC_BAR_W/2.0,center_y-galley.size().y/2.0+(1.0-fade)*3.0);
             c.painter.galley(position,galley,if lyric.is_some(){theme::WHITE}else{theme::GRAY});
+            self.draw_proxy_led(&c,left+content_width-38.0,center_y,1.0);
             paint::playback_bars(&c,left+content_width-21.0,center_y,self.t,self.media.playing,theme::WHITE);
             if self.pomo.running {
                 let alpha=smoothstep(0.88,1.0,(width-content_width)/self.lyric_focus_space());
@@ -3778,25 +4110,7 @@ impl App {
         let a_head = smoothstep(0.35, 0.75, m);
         if self.settings.show_clock && a_pill > 0.0 {
             // 收起态时间左侧的代理状态呼吸灯（已连接=绿色呼吸，未连接=红色呼吸）
-            let proxy_on = self.clash.snapshot().connected;
-            let breath = 0.5_f32 + 0.5_f32 * ((self.t as f32) * 2.6).sin();
-            let (lr, lg, lb) = if proxy_on { (48u8, 215u8, 96u8) } else { (239u8, 68u8, 68u8) };
-            let led_x = cpos.0 - 7.5;
-            let led_y = cpos.1 - 5.2;
-            let led_card = base.faded(a_pill);
-            led_card.circle(
-                led_x,
-                led_y,
-                4.2 + 2.0 * breath,
-                Color32::from_rgba_unmultiplied(lr, lg, lb, (40.0 + 62.0 * breath) as u8),
-            );
-            led_card.circle(
-                led_x,
-                led_y,
-                2.5 + 0.45 * breath,
-                Color32::from_rgba_unmultiplied(lr, lg, lb, (195.0 + 60.0 * breath) as u8),
-            );
-            base.ui.ctx().request_repaint_after(std::time::Duration::from_millis(65));
+            self.draw_proxy_led(&base.faded(a_pill), cpos.0 - 7.5, cpos.1 - 5.2, 1.0);
             paint::clock(&base.faded(a_pill),cpos.0,cpos.1,&clock,size::PILL_CLOCK);
         }
         if a_head > 0.0 {
@@ -3806,24 +4120,7 @@ impl App {
         if reveal > 0.0 {
             let rev_card = base.faded(reveal);
             let slide = (1.0 - reveal) * 10.0;
-            let proxy_on = self.clash.snapshot().connected;
-            let breath = 0.5_f32 + 0.5_f32 * ((self.t as f32) * 2.6).sin();
-            let (lr, lg, lb) = if proxy_on { (48u8, 215u8, 96u8) } else { (239u8, 68u8, 68u8) };
-            let lx = h_led_x + slide;
-            let ly = 18.4;
-            rev_card.circle(
-                lx,
-                ly,
-                (4.0 + 1.9 * breath) * fit,
-                Color32::from_rgba_unmultiplied(lr, lg, lb, (40.0 + 62.0 * breath) as u8),
-            );
-            rev_card.circle(
-                lx,
-                ly,
-                (2.4 + 0.45 * breath) * fit,
-                Color32::from_rgba_unmultiplied(lr, lg, lb, (195.0 + 60.0 * breath) as u8),
-            );
-            base.ui.ctx().request_repaint_after(std::time::Duration::from_millis(65));
+            self.draw_proxy_led(&rev_card, h_led_x + slide, 18.4, 0.95 * fit);
             rev_card.text(hd + slide, 22.5, &env.date, size::DATE*fit, W::Regular, Color32::from_rgb(210, 210, 214), H::Left);
         }
         if self.open && reveal>0.95 && p>0.98 && !self.is_editing() && !self.drag_hot {

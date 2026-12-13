@@ -110,7 +110,7 @@ impl Provider {
             Provider::Mail163 | Provider::Mail126 => "1. 登录对应的网易邮箱网页版，点顶部「设置」→「POP3/SMTP/IMAP」。\n2. 确认「IMAP/SMTP 服务」已开启；首次开启时按提示完成验证。\n3. 在「授权密码管理」中点「新增授权密码」，完成验证后复制到下方。填写客户端授权码，不是邮箱登录密码。",
             Provider::Exmail => "1. 登录腾讯企业邮网页版，在「设置」→「收发信设置」检查 IMAP/SMTP 服务。\n2. 常见网页版在「设置」→「邮箱绑定」→「客户端专用密码」→「生成新密码」获取密码；启用安全登录后须使用专用密码。\n3. 企业版本和管理员策略可能不同。找不到入口或服务被禁用时，请让企业管理员确认客户端接入方式，不要照搬 QQ 邮箱的路径。",
             Provider::ICloud => "1. 登录 Apple 账户页面，进入「登录和安全」→「App 专用密码」。\n2. 选择「生成 App 专用密码」，按提示填写名称并完成验证；账户需已开启双重认证。\n3. 邮箱栏填写完整的 iCloud 邮箱地址，下方填写刚生成的 App 专用密码，不是 Apple 账户密码。",
-            Provider::Gmail => "1. 登录 Google 账户，进入「安全性与登录」→「您的 Google 账号登录选项」→「开启两步验证」，按提示完成设置。\n2. 打开下方「应用专用密码」页面，输入应用名称（例如：岛仔）并创建，复制生成的 16 位应用专用密码。\n3. 邮箱栏填完整 Gmail 地址，下方填应用专用密码，不是 Google 登录密码。若没有创建入口，请检查组织账号限制、高级保护或仅使用安全密钥的验证设置。",
+            Provider::Gmail => "通过 Google 浏览器 OAuth 2.0 授权登录（走官方 Gmail HTTPS 443 API，兼容各类系统代理，无需密码）。\n1. 国内网络访问 Google 请在下方将连接方式设为「使用 Windows 手动代理」。\n2. 首次使用需在 Google Cloud 创建「桌面应用」OAuth 2.0 客户端、启用 Gmail API 并将自己加入测试用户。\n3. 导入 JSON 凭证后点击「浏览器登录 Google 邮箱」完成授权即可自动收信。",
         }
     }
 
@@ -121,7 +121,7 @@ impl Provider {
             Provider::Mail126 => ("打开 126 邮箱网页版", "https://mail.126.com/"),
             Provider::Exmail => ("打开腾讯企业邮网页版", "https://exmail.qq.com/"),
             Provider::ICloud => ("打开 Apple 账户", "https://account.apple.com/"),
-            Provider::Gmail => ("打开应用专用密码", "https://myaccount.google.com/apppasswords"),
+            Provider::Gmail => ("打开 Google Cloud 凭证页", crate::gmail_oauth::GOOGLE_CONSOLE_CREDENTIALS_URL),
             Provider::Microsoft => ("打开 Outlook 网页版", "https://outlook.live.com/mail/"),
             Provider::Custom => ("", ""),
         }
@@ -157,7 +157,7 @@ pub struct Account {
 pub struct CustomImap { pub host:String, pub port:u16, pub username:String }
 impl Default for CustomImap {fn default()->Self{Self{host:String::new(),port:993,username:String::new()}}}
 impl Account {
-    fn uses_windows_proxy(&self) -> bool {
+    pub(crate) fn uses_windows_proxy(&self) -> bool {
         self.provider == Provider::Gmail && self.use_windows_proxy
     }
 
@@ -370,6 +370,10 @@ pub enum Event {
 
 pub struct Parsed {
     pub from: String,
+    /// 可用于直接回复的发件人真实邮箱地址（优先 Reply-To，其次 From）。
+    pub reply_addr: String,
+    /// 原始邮件的 Message-ID，回复时写入 In-Reply-To / References 以串联会话。
+    pub message_id: String,
     pub subject: String,
     /// text/plain 正文（没有则空）。
     pub text: String,
@@ -380,12 +384,74 @@ pub struct Parsed {
     pub emphasized: Vec<String>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReplyMeta {
+    pub reply_addr: String,
+    pub message_id: String,
+}
+
+fn reply_meta_cache() -> &'static std::sync::Mutex<HashMap<(String, u32), ReplyMeta>> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<HashMap<(String, u32), ReplyMeta>>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+pub(crate) fn remember_reply_meta(account: &str, uid: u32, reply_addr: &str, message_id: &str) {
+    if uid == 0 || (reply_addr.is_empty() && message_id.is_empty()) {
+        return;
+    }
+    if let Ok(mut guard) = reply_meta_cache().lock() {
+        if guard.len() > 512 {
+            guard.clear();
+        }
+        guard.insert(
+            (account.trim().to_ascii_lowercase(), uid),
+            ReplyMeta {
+                reply_addr: reply_addr.trim().to_string(),
+                message_id: message_id.trim().to_string(),
+            },
+        );
+    }
+}
+
+pub fn reply_meta(account: &str, uid: u32) -> Option<ReplyMeta> {
+    reply_meta_cache()
+        .lock()
+        .ok()?
+        .get(&(account.trim().to_ascii_lowercase(), uid))
+        .cloned()
+}
+
 fn header(mail: &mailparse::ParsedMail, name: &str) -> String {
     mail.headers
         .iter()
         .find(|h| h.get_key().eq_ignore_ascii_case(name))
         .map(|h| h.get_value().trim().to_string())
         .unwrap_or_default()
+}
+
+fn extract_email_addr(raw: &str) -> String {
+    mailparse::addrparse(raw)
+        .ok()
+        .and_then(|list| {
+            list.iter().find_map(|a| match a {
+                mailparse::MailAddr::Single(s) if s.addr.contains('@') => Some(s.addr.trim().to_string()),
+                mailparse::MailAddr::Group(g) => g
+                    .addrs
+                    .iter()
+                    .find(|s| s.addr.contains('@'))
+                    .map(|s| s.addr.trim().to_string()),
+                _ => None,
+            })
+        })
+        .unwrap_or_else(|| {
+            let trimmed = raw.trim().trim_matches(|c| matches!(c, '<' | '>' | '"' | '\''));
+            if trimmed.contains('@') && !trimmed.contains(' ') {
+                trimmed.to_string()
+            } else {
+                String::new()
+            }
+        })
 }
 
 fn display_addr(raw: &str) -> String {
@@ -431,6 +497,8 @@ pub fn parse_message(raw: &[u8]) -> Parsed {
     let Ok(mail) = mailparse::parse_mail(raw) else {
         return Parsed {
             from: String::new(),
+            reply_addr: String::new(),
+            message_id: String::new(),
             subject: String::new(),
             text: String::from_utf8_lossy(raw).into_owned(),
             html: String::new(),
@@ -439,7 +507,11 @@ pub fn parse_message(raw: &[u8]) -> Parsed {
         };
     };
     let subject = header(&mail, "Subject");
-    let from = display_addr(&header(&mail, "From"));
+    let raw_from = header(&mail, "From");
+    let from = display_addr(&raw_from);
+    let reply_to = extract_email_addr(&header(&mail, "Reply-To"));
+    let reply_addr = if !reply_to.is_empty() { reply_to } else { extract_email_addr(&raw_from) };
+    let message_id = header(&mail, "Message-ID");
     let (mut plain, mut html, mut calendar) = (String::new(), String::new(), String::new());
     collect(&mail, &mut plain, &mut html, &mut calendar);
     let emphasized = if plain.trim().is_empty() {
@@ -447,7 +519,7 @@ pub fn parse_message(raw: &[u8]) -> Parsed {
     } else {
         Vec::new()
     };
-    Parsed { from, subject, text: plain, html, calendar, emphasized }
+    Parsed { from, reply_addr, message_id, subject, text: plain, html, calendar, emphasized }
 }
 
 /// 优先纯文本；HTML 原文另外保留给阅读界面排版。
@@ -646,6 +718,11 @@ pub mod secrets {
 // ---------------------------------------------------------------- 收信服务
 
 #[cfg(windows)]
+pub(crate) fn windows_proxy_url() -> Option<String> {
+    mail_proxy::windows_proxy()
+}
+
+#[cfg(windows)]
 pub(crate) mod net {
     //! TLS 连接 + 163/126 的 pre-login `ID` 握手。
     //!
@@ -727,7 +804,17 @@ pub(crate) mod net {
     }
 
     pub fn connect(account: &Account, password: &str) -> Result<imap::Session<Prefixed<Stream>>, String> {
-        let (host,port,username)=account.endpoint()?;
+        if account.provider == super::Provider::Gmail {
+            let oauth = crate::gmail_oauth::parse_oauth_secret(password).ok_or_else(|| {
+                "Gmail 已取消密码登录，请在邮箱设置中删除该账号后，使用「浏览器登录 Google 邮箱」（OAuth 2.0）重新添加".to_string()
+            })?;
+            return connect_gmail_oauth(account, &oauth);
+        }
+        connect_password(account, password)
+    }
+
+    fn open_imap_client(account: &Account) -> Result<(imap::Client<Prefixed<Stream>>, String), String> {
+        let (host, port, username) = account.endpoint()?;
         let tls = TlsConnector::builder()
             .min_protocol_version(Some(native_tls::Protocol::Tlsv12))
             .build()
@@ -781,13 +868,45 @@ pub(crate) mod net {
             }
         }
 
-        // 3) 把问候交回 imap，再正常登录
+        // 3) 把问候交回 imap
         let mut client = imap::Client::new(Prefixed::new(greeting, stream));
         client.read_greeting().map_err(|e| format!("服务器问候异常：{e}"))?;
+        Ok((client, username))
+    }
+
+    fn connect_password(account: &Account, password: &str) -> Result<imap::Session<Prefixed<Stream>>, String> {
+        let (client, username) = open_imap_client(account)?;
         let session = client
             .login(username, password)
             .map_err(|(e, _)| login_error(e))?;
         Ok(session)
+    }
+
+    fn connect_gmail_oauth(
+        account: &Account,
+        oauth: &crate::gmail_oauth::OAuthSecret,
+    ) -> Result<imap::Session<Prefixed<Stream>>, String> {
+        let key = account.credential_key();
+        let use_proxy = account.uses_windows_proxy();
+        for attempt in 0..2 {
+            let token = crate::gmail_oauth::access_token(&key, oauth, use_proxy, attempt > 0)
+                .map_err(|e| e.message().to_string())?;
+            let (client, username) = open_imap_client(account)?;
+            let auth = crate::gmail_oauth::Xoauth2 { user: username, token };
+            match client.authenticate("XOAUTH2", &auth) {
+                Ok(session) => return Ok(session),
+                Err((imap::Error::No(_) | imap::Error::Bad(_), _)) if attempt == 0 => {
+                    crate::gmail_oauth::invalidate_access_token(&key);
+                    continue;
+                }
+                Err((imap::Error::No(_) | imap::Error::Bad(_), _)) => {
+                    crate::gmail_oauth::invalidate_access_token(&key);
+                    return Err("Gmail OAuth 登录被拒绝，请确认已开启 Gmail IMAP 或重新在浏览器授权登录".into());
+                }
+                Err((e, _)) => return Err(login_error(e)),
+            }
+        }
+        Err("Gmail OAuth 登录失败，请重新授权".into())
     }
 
     pub fn login_error(e: imap::Error) -> String {
@@ -798,8 +917,11 @@ pub(crate) mod net {
         }
     }
 
-    /// 测试连接：连上、登录、选 INBOX，然后退出。
+    /// 测试连接：Gmail 走官方 HTTPS 443 REST API；其余邮箱连上 IMAP、登录、选 INBOX 后退出。
     pub fn probe(account: &Account, password: &str) -> Result<(), String> {
+        if account.provider == super::Provider::Gmail {
+            return crate::gmail_api::probe(account, password);
+        }
         let mut session = connect(account, password)?;
         session.select("INBOX").map_err(|e| format!("无法打开收件箱：{e}"))?;
         let _ = session.logout();
@@ -995,6 +1117,10 @@ mod service {
     }
 
     fn worker(account: Account, stop: Arc<AtomicBool>, interval: Arc<AtomicU64>, ev: Sender<Event>) {
+        if account.provider == Provider::Gmail {
+            crate::gmail_api::worker(account, stop, interval, ev);
+            return;
+        }
         if let Err(error)=account.endpoint(){
             let _=ev.send(Event::Status{account:account.email,status:Status::Failed(error)});return;
         }

@@ -12,6 +12,11 @@ pub struct Snapshot{pub validity:u32,pub entries:Vec<(u32,bool)>,pub items:Vec<I
 pub struct Completed{pub request:Request,pub result:Result<Snapshot,String>}
 
 #[cfg(windows)]
+pub(crate) fn find_trash<S:std::io::Read+std::io::Write>(session:&mut imap::Session<S>)->Result<String,String>{
+    protocol::trash(session)
+}
+
+#[cfg(windows)]
 mod protocol{
     use super::*;
     use std::io::{Read,Write};
@@ -20,7 +25,7 @@ mod protocol{
         format!("{context}：{detail}")
     }
     fn set(uids:&[u32])->String{uids.iter().map(u32::to_string).collect::<Vec<_>>().join(",")}
-    fn trash<S:Read+Write>(session:&mut imap::Session<S>)->Result<String,String>{
+    pub(super) fn trash<S:Read+Write>(session:&mut imap::Session<S>)->Result<String,String>{
         use imap::types::NameAttribute;
         let names=session.list(Some(""),Some("*")).map_err(|e|fail("读取回收站",e))?;
         let selectable=|n:&&imap::types::Name|!n.attributes().contains(&NameAttribute::NoSelect);
@@ -107,6 +112,9 @@ mod protocol{
         Ok(Snapshot{validity,entries,items})
     }
     pub(super) fn run(request:&Request)->Result<Snapshot,String>{
+        if request.account.provider == crate::mail::Provider::Gmail {
+            return crate::gmail_api::manage(request);
+        }
         let password=crate::mail::secrets::load(&request.account.credential_key())?;
         let mut session=crate::mail::net::connect(&request.account,&password)?;
         let result=execute(&mut session,request);let _=session.logout();result

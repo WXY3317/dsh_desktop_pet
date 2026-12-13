@@ -1762,7 +1762,9 @@ impl App {
 
                             ui.label(egui::RichText::new("API Key").size(12.5).color(th.text_muted));
                             ui.horizontal(|ui| {
-                                let hint = if !p.api_key_ref.is_empty() && p.api_key.is_empty() {
+                                let hint = if p.backend == "dsh" {
+                                    "留空自动使用 DeepSeek Harness 本机凭据（或填 sk-... 覆盖）"
+                                } else if !p.api_key_ref.is_empty() && p.api_key.is_empty() {
                                     "原版密钥已存于系统凭据库；可留空或输入覆盖"
                                 } else {
                                     "sk-..."
@@ -1778,6 +1780,9 @@ impl App {
                                         )
                                         .changed()
                                     {
+                                        if p.api_key.trim().is_empty() {
+                                            p.api_key_ref.clear();
+                                        }
                                         changed = true;
                                     }
                                 });
@@ -1953,6 +1958,125 @@ impl App {
                             .hint_text("输入场景设定…"),
                     );
                 });
+            }
+        });
+
+        // 3.5 语音通话引擎（豆包流式 2.0 / 本地 SenseVoice）卡片
+        ui.add_space(10.0);
+        if !self.pet_chat.doubao_key_loaded {
+            self.pet_chat.doubao_key_loaded = true;
+            if let Some(k) = crate::voice_call::load_doubao_api_key() {
+                self.pet_chat.doubao_key_present = true;
+                self.pet_chat.doubao_key_draft = k;
+            }
+        }
+        th.card_frame().show(ui, |ui| {
+            ui.set_width(inner_w);
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("语音通话引擎").size(13.5).strong().color(th.text_primary));
+                ui.add_space(6.0);
+                if self.settings.voice_engine == "doubao_duplex" && self.pet_chat.doubao_key_present {
+                    th.pill(ui, th.green_soft, th.green, "端到端全双工已就绪");
+                } else if self.settings.voice_engine == "doubao" && self.pet_chat.doubao_key_present {
+                    th.pill(ui, th.green_soft, th.green, "豆包 2.0 级联已就绪");
+                } else if self.settings.voice_engine != "local" {
+                    th.pill(ui, th.sub_bg, th.text_muted, "未填 Key（将自动回退本地）");
+                } else {
+                    th.pill(ui, th.sub_bg, th.text_muted, "本地离线模式");
+                }
+            });
+            ui.add_space(6.0);
+            ui.label(
+                egui::RichText::new(
+                    "端到端模式：全双工 ~440ms 自然回应、可随时插话，遇到查文件/写代码/看图自动委托 WorkBuddy / DSH 执行并语音汇报。"
+                )
+                .size(11.5)
+                .color(th.text_muted),
+            );
+            ui.add_space(10.0);
+
+            egui::Grid::new("pet-chat-voice-engine-grid")
+                .num_columns(2)
+                .spacing([14.0, 10.0])
+                .min_col_width(96.0)
+                .show(ui, |ui| {
+                    ui.label(egui::RichText::new("语音引擎").size(12.5).color(th.text_muted));
+                    th.segment_track().show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 3.0;
+                            for (k, lbl) in [
+                                ("doubao_duplex", "豆包端到端实时（推荐）"),
+                                ("doubao", "豆包 ASR+TTS 2.0"),
+                                ("local", "本地 SenseVoice"),
+                            ] {
+                                let sel = self.settings.voice_engine == k;
+                                if th.segment_btn(ui, sel, lbl).clicked() && !sel {
+                                    self.settings.voice_engine = k.to_string();
+                                    self.settings.save();
+                                }
+                            }
+                        });
+                    });
+                    ui.end_row();
+
+                    if self.settings.voice_engine != "local" {
+                        ui.label(egui::RichText::new("豆包音色").size(12.5).color(th.text_muted));
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+                            for (spk_id, spk_lbl) in crate::voice_call::DOUBAO_SPEAKERS {
+                                let sel = self.settings.doubao_tts_speaker == *spk_id;
+                                if th.segment_btn(ui, sel, spk_lbl).clicked() && !sel {
+                                    self.settings.doubao_tts_speaker = (*spk_id).to_string();
+                                    self.settings.save();
+                                }
+                            }
+                        });
+                        ui.end_row();
+
+                        ui.label(egui::RichText::new("API Key").size(12.5).color(th.text_muted));
+                        ui.horizontal(|ui| {
+                            let key_w = (ui.available_width() - 140.0).max(160.0);
+                            th.input_frame().show(ui, |ui| {
+                                ui.add_sized(
+                                    [key_w, 24.0],
+                                    egui::TextEdit::singleline(&mut self.pet_chat.doubao_key_draft)
+                                        .password(!self.pet_chat.show_doubao_key)
+                                        .frame(false)
+                                        .hint_text("填入火山引擎豆包语音 API Key（加密存于系统凭据库）"),
+                                );
+                            });
+                            let eye_lbl = if self.pet_chat.show_doubao_key { "隐藏" } else { "显示" };
+                            if ui.add(th.secondary_btn(eye_lbl)).clicked() {
+                                self.pet_chat.show_doubao_key = !self.pet_chat.show_doubao_key;
+                            }
+                            if ui.add(th.primary_btn("保存 Key")).clicked() {
+                                match crate::voice_call::save_doubao_api_key(&self.pet_chat.doubao_key_draft) {
+                                    Ok(()) => {
+                                        let has = !self.pet_chat.doubao_key_draft.trim().is_empty();
+                                        self.pet_chat.doubao_key_present = has;
+                                        self.pet_chat.doubao_key_status = if has {
+                                            "已安全保存到 Windows 凭据管理器（下次通话生效）".into()
+                                        } else {
+                                            "已清除豆包 API Key".into()
+                                        };
+                                    }
+                                    Err(e) => {
+                                        self.pet_chat.doubao_key_status = e;
+                                    }
+                                }
+                            }
+                        });
+                        ui.end_row();
+                    }
+                });
+
+            if !self.pet_chat.doubao_key_status.is_empty() {
+                ui.add_space(6.0);
+                ui.label(
+                    egui::RichText::new(&self.pet_chat.doubao_key_status)
+                        .size(11.5)
+                        .color(th.text_muted),
+                );
             }
         });
 

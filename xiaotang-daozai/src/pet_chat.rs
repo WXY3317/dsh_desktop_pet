@@ -3,14 +3,15 @@
 //! - 原生支持 3 种后端：`WorkBuddy`（直调本机 WorkBuddy / CodeBuddy CLI 流式输出）、`DSH Agent`、`OpenAI 兼容 API`；
 //! - 极简居中欢迎态（`{角色名}, 我帮你` + 右上角探头桌宠 + 悬浮圆角大输入框）+ 实时 SSE / CLI stream-json 流式对话。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, Pos2, Rect, TextureHandle, Vec2};
 
@@ -34,6 +35,19 @@ pub const WORKBUDDY_MODEL_PRESETS: &[&str] = &[
     "gemini-2.5-pro",
     "auto",
 ];
+
+pub const DSH_MODEL_PRESETS: &[(&str, &str)] = &[
+    ("deepseek-flash", "DeepSeek-V4.1-Flash · 快速"),
+    ("deepseek-v4-pro", "DeepSeek-V4-Pro · 旗舰"),
+];
+
+fn dsh_model_display_label(model_id: &str) -> String {
+    match normalize_dsh_sdk_model(model_id).as_str() {
+        "deepseek-flash" => "DeepSeek-V4.1-Flash".into(),
+        "deepseek-v4-pro" => "DeepSeek-V4-Pro".into(),
+        other => other.to_string(),
+    }
+}
 
 /// 原版深深（鲸鱼娘女仆）完整对话人格提示词。
 pub const WHALE_MAID_PERSONA_PROMPT: &str = "\
@@ -370,9 +384,7 @@ impl DshChatStore {
             m.insert("max_tokens".into(), serde_json::json!(p.max_tokens));
             m.insert("timeout".into(), serde_json::json!(p.timeout as f64));
             m.insert("verify_ssl".into(), serde_json::Value::Bool(p.verify_ssl));
-            if !p.api_key.trim().is_empty() {
-                m.insert("api_key".into(), p.api_key.trim().to_string().into());
-            }
+            apply_profile_api_key_fields(&mut m, &p.api_key, &p.api_key_ref);
             new_provs.insert(p.id.clone(), serde_json::Value::Object(m));
         }
         chat.insert("providers".into(), serde_json::Value::Object(new_provs));
@@ -406,10 +418,14 @@ pub struct ChatSession {
     pub messages: Vec<ChatMsg>,
     #[serde(default)]
     pub dsh_session_id: String,
+    #[serde(default)]
+    pub workbuddy_session_id: String,
 }
 
 enum StreamEvent {
     SessionId(String),
+    WorkBuddySessionId(String),
+    Status(String),
     Delta(String),
     Done,
     Error(String),
@@ -429,6 +445,13 @@ pub struct PetChatWindow {
     pub input: String,
     pub attachments: Vec<PathBuf>,
     stream_rx: Option<Receiver<StreamEvent>>,
+    agent_msg_idx: Option<usize>,
+    agent_status: String,
+    agent_started_at: Option<Instant>,
+    wb_worker: Arc<Mutex<Option<WorkBuddyWorker>>>,
+    dsh_worker: Arc<Mutex<Option<DshSdkWorker>>>,
+    vision_rx: Option<Receiver<Result<String, String>>>,
+    vision_msg_idx: Option<usize>,
     test_rx: Option<Receiver<Result<String, String>>>,
     pick_rx: Option<Receiver<Vec<PathBuf>>>,
     cancel_flag: Option<Arc<AtomicBool>>,
@@ -438,6 +461,16 @@ pub struct PetChatWindow {
     thumb_cache: HashMap<String, TextureHandle>,
     hovered_msg_idx: Option<usize>,
     voice: crate::voice_call::VoiceCallManager,
+    pending_duplex_tool_call: Option<String>,
+    queued_duplex_tool_call: Option<(String, String)>,
+    duplex_ai_msg_idx: Option<usize>,
+    suppress_next_duplex_ai_bubble: bool,
+    ctrl_v_was_down: bool,
+    pub doubao_key_draft: String,
+    pub doubao_key_loaded: bool,
+    pub doubao_key_present: bool,
+    pub doubao_key_status: String,
+    pub show_doubao_key: bool,
     loaded: bool,
 }
 
@@ -460,11 +493,19 @@ impl Default for PetChatWindow {
                 updated_label: "刚刚".into(),
                 messages: Vec::new(),
                 dsh_session_id: String::new(),
+                workbuddy_session_id: String::new(),
             }],
             active_idx: 0,
             input: String::new(),
             attachments: Vec::new(),
             stream_rx: None,
+            agent_msg_idx: None,
+            agent_status: String::new(),
+            agent_started_at: None,
+            wb_worker: Arc::new(Mutex::new(None)),
+            dsh_worker: Arc::new(Mutex::new(None)),
+            vision_rx: None,
+            vision_msg_idx: None,
             test_rx: None,
             pick_rx: None,
             cancel_flag: None,
@@ -474,6 +515,16 @@ impl Default for PetChatWindow {
             thumb_cache: HashMap::new(),
             hovered_msg_idx: None,
             voice: crate::voice_call::VoiceCallManager::default(),
+            pending_duplex_tool_call: None,
+            queued_duplex_tool_call: None,
+            duplex_ai_msg_idx: None,
+            suppress_next_duplex_ai_bubble: false,
+            ctrl_v_was_down: false,
+            doubao_key_draft: String::new(),
+            doubao_key_loaded: false,
+            doubao_key_present: false,
+            doubao_key_status: String::new(),
+            show_doubao_key: false,
             loaded: false,
         }
     }
@@ -618,10 +669,15 @@ impl PetChatWindow {
                 updated_label: "刚刚".into(),
                 messages: Vec::new(),
                 dsh_session_id: String::new(),
+                workbuddy_session_id: String::new(),
             },
         );
         self.active_idx = 0;
         self.hovered_msg_idx = None;
+        self.agent_msg_idx = None;
+        self.duplex_ai_msg_idx = None;
+        self.vision_rx = None;
+        self.vision_msg_idx = None;
         self.save_sessions();
     }
 
@@ -637,11 +693,19 @@ impl PetChatWindow {
             }
         }
         self.stream_rx = None;
+        self.agent_msg_idx = None;
+        self.agent_status.clear();
+        self.agent_started_at = None;
+        if self.voice.is_active() {
+            self.voice.cancel_ai_stream();
+        }
     }
 
     pub fn poll_stream(&mut self) -> Option<String> {
         let mut finished_reply = None;
         let mut ended = false;
+        let mut had_error = false;
+        let mut voice_deltas: Vec<String> = Vec::new();
         if let Some(rx) = &self.stream_rx {
             while let Ok(ev) = rx.try_recv() {
                 match ev {
@@ -650,10 +714,27 @@ impl PetChatWindow {
                             sess.dsh_session_id = sid;
                         }
                     }
-                    StreamEvent::Delta(chunk) => {
+                    StreamEvent::WorkBuddySessionId(sid) => {
                         if let Some(sess) = self.sessions.get_mut(self.active_idx) {
-                            if let Some(last) = sess.messages.last_mut().filter(|m| m.role == "assistant") {
-                                last.content.push_str(&chunk);
+                            sess.workbuddy_session_id = sid;
+                        }
+                    }
+                    StreamEvent::Status(status) => {
+                        if !status.trim().is_empty() {
+                            self.agent_status = status;
+                        }
+                    }
+                    StreamEvent::Delta(chunk) => {
+                        self.agent_status.clear();
+                        if self.voice.is_active() {
+                            voice_deltas.push(chunk.clone());
+                        }
+                        if let Some(sess) = self.sessions.get_mut(self.active_idx) {
+                            let target_idx = self.agent_msg_idx.filter(|&i| {
+                                sess.messages.get(i).is_some_and(|m| m.role == "assistant")
+                            });
+                            if let Some(idx) = target_idx {
+                                sess.messages[idx].content.push_str(&chunk);
                             } else {
                                 sess.messages.push(ChatMsg {
                                     role: "assistant".into(),
@@ -661,24 +742,40 @@ impl PetChatWindow {
                                     images: Vec::new(),
                                     created_at: chrono::Local::now().format("%m月%d日 %H:%M").to_string(),
                                 });
+                                self.agent_msg_idx = Some(sess.messages.len() - 1);
                             }
                         }
                     }
                     StreamEvent::Done => {
                         ended = true;
                         if let Some(sess) = self.sessions.get(self.active_idx) {
-                            if let Some(last) = sess.messages.last().filter(|m| m.role == "assistant") {
-                                finished_reply = Some(last.content.clone());
+                            let msg = self
+                                .agent_msg_idx
+                                .and_then(|i| sess.messages.get(i))
+                                .filter(|m| m.role == "assistant")
+                                .or_else(|| sess.messages.last().filter(|m| m.role == "assistant"));
+                            if let Some(m) = msg {
+                                finished_reply = Some(m.content.clone());
                             }
                         }
                     }
                     StreamEvent::Error(err) => {
                         ended = true;
+                        had_error = true;
                         if let Some(sess) = self.sessions.get_mut(self.active_idx) {
                             if is_dsh_session_lock_or_invalid_error(&err) {
                                 sess.dsh_session_id.clear();
                             }
-                            if sess.messages.last().is_some_and(|m| m.role == "assistant" && m.content.is_empty()) {
+                            if let Some(idx) = self.agent_msg_idx {
+                                if sess.messages.get(idx).is_some_and(|m| m.role == "assistant" && m.content.is_empty()) {
+                                    sess.messages.remove(idx);
+                                    if let Some(d_idx) = self.duplex_ai_msg_idx.as_mut() {
+                                        if *d_idx > idx {
+                                            *d_idx -= 1;
+                                        }
+                                    }
+                                }
+                            } else if sess.messages.last().is_some_and(|m| m.role == "assistant" && m.content.is_empty()) {
                                 sess.messages.pop();
                             }
                             sess.messages.push(ChatMsg {
@@ -692,21 +789,232 @@ impl PetChatWindow {
                 }
             }
         }
+        for delta in voice_deltas {
+            self.voice.push_stream_delta(&delta);
+        }
         if ended {
             self.stream_rx = None;
+            self.agent_msg_idx = None;
+            self.agent_status.clear();
+            self.agent_started_at = None;
             self.cancel_flag = None;
             self.active_child_pid = None;
+            if had_error {
+                if let Some(call_id) = self.pending_duplex_tool_call.take() {
+                    self.voice.send_tool_result(
+                        &call_id,
+                        "本机 Agent 执行遇到错误，请简短告知用户并提醒查看屏幕上的错误详情。",
+                    );
+                } else if self.voice.is_active() {
+                    self.voice.cancel_ai_stream();
+                }
+            }
             self.save_sessions();
         }
         finished_reply
     }
 
+    /// 轮询独立并行看图通道（即使后台 Agent 正在跑长任务，语音通话发图也能秒级完成分析并播报）。
+    fn poll_vision(&mut self) {
+        let res = match &self.vision_rx {
+            Some(rx) => match rx.try_recv() {
+                Ok(v) => Some(v),
+                Err(mpsc::TryRecvError::Empty) => None,
+                Err(mpsc::TryRecvError::Disconnected) => Some(Err("看图任务意外中断".into())),
+            },
+            None => None,
+        };
+        let Some(res) = res else {
+            return;
+        };
+        self.vision_rx = None;
+        let idx = self.vision_msg_idx.take();
+        match res {
+            Ok(answer) => {
+                let clean = answer.trim().to_string();
+                if let Some(sess) = self.sessions.get_mut(self.active_idx) {
+                    if let Some(i) = idx.filter(|&i| sess.messages.get(i).is_some()) {
+                        sess.messages[i].content = clean.clone();
+                    } else {
+                        sess.messages.push(ChatMsg {
+                            role: "assistant".into(),
+                            content: clean.clone(),
+                            images: Vec::new(),
+                            created_at: chrono::Local::now().format("%m月%d日 %H:%M").to_string(),
+                        });
+                    }
+                }
+                self.save_sessions();
+                if self.voice.is_duplex() {
+                    // 注意：DUPLEX_SAY (speech_text_buffer.commit) 仅播报语音不会触发 output_text.done，
+                    // 因此绝不能置位 suppress_next_duplex_ai_bubble，否则会误吞下一轮真实文字气泡。
+                    self.voice.send_duplex_context(&format!(
+                        "【本机视觉 Agent 刚刚查看了用户发送的图片，分析结果如下，后续对话请基于此结果继续回答】\n{clean}"
+                    ));
+                    self.voice.send_duplex_say(&clean);
+                } else if self.voice.is_active() {
+                    self.voice.speak_reply(&clean);
+                }
+            }
+            Err(err) => {
+                if let Some(sess) = self.sessions.get_mut(self.active_idx) {
+                    if let Some(i) = idx.filter(|&i| sess.messages.get(i).is_some()) {
+                        sess.messages[i].role = "error".into();
+                        sess.messages[i].content = err.clone();
+                    }
+                }
+                self.save_sessions();
+                if self.voice.is_duplex() {
+                    self.voice.send_duplex_say("查看图片失败了，请在聊天窗口看一下具体报错。");
+                }
+            }
+        }
+    }
+
+    /// 立即发送已附图片/附件：
+    /// - 若主 Agent 空闲，直接走常规 `send()`（带完整 `--resume` 上下文）；
+    /// - 若主 Agent 正在跑长任务（例如 WSL 仿真），自动走独立并行看图通道，既不打断长任务也不阻塞发图！
+    fn send_attached_images_now(
+        &mut self,
+        ctx: egui::Context,
+        settings: &crate::model::Settings,
+        question: Option<String>,
+    ) {
+        if self.attachments.is_empty() {
+            return;
+        }
+        if self.stream_rx.is_none() {
+            if let Some(q) = question {
+                if self.input.trim().is_empty() {
+                    self.input = q;
+                } else {
+                    self.input.push(' ');
+                    self.input.push_str(&q);
+                }
+            }
+            self.send(ctx, settings);
+            return;
+        }
+        if self.vision_rx.is_some() {
+            return;
+        }
+
+        let attached = std::mem::take(&mut self.attachments);
+        let typed = std::mem::take(&mut self.input);
+        let user_q = match question {
+            Some(q) if !q.trim().is_empty() => q.trim().to_string(),
+            _ if !typed.trim().is_empty() => typed.trim().to_string(),
+            _ => "请直接查看并简要分析这张图片的内容。".to_string(),
+        };
+        let image_paths: Vec<String> = attached
+            .iter()
+            .filter(|p| is_image_path(p))
+            .map(|p| p.to_string_lossy().to_string())
+            .collect();
+        let now_dt = chrono::Local::now();
+        let msg_ts = now_dt.format("%m月%d日 %H:%M").to_string();
+        if let Some(sess) = self.sessions.get_mut(self.active_idx) {
+            sess.updated_label = now_dt.format("%m月%d日").to_string();
+            sess.messages.push(ChatMsg {
+                role: "user".into(),
+                content: user_q.clone(),
+                images: image_paths,
+                created_at: msg_ts.clone(),
+            });
+            sess.messages.push(ChatMsg {
+                role: "assistant".into(),
+                content: "正在查看图片…".into(),
+                images: Vec::new(),
+                created_at: msg_ts,
+            });
+            self.vision_msg_idx = Some(sess.messages.len() - 1);
+            self.duplex_ai_msg_idx = None;
+        }
+        self.save_sessions();
+
+        if self.voice.is_duplex() {
+            self.voice.send_duplex_silence_turn();
+        }
+        let prof = self.dsh.active().cloned().unwrap_or_default();
+        let (tx, rx) = mpsc::channel();
+        self.vision_rx = Some(rx);
+        std::thread::Builder::new()
+            .name("daozai-pet-parallel-vision".into())
+            .spawn(move || {
+                let res = run_parallel_vision_blocking(&prof, &user_q, &attached);
+                let _ = tx.send(res);
+                ctx.request_repaint();
+            })
+            .ok();
+    }
+
+    /// 构造豆包端到端全双工实时语音的系统人设 + 近期上下文摘要 + Agent 委托准则。
+    fn build_duplex_instructions(&self, settings: &crate::model::Settings) -> String {
+        let pet_name = settings.resolved_pet_name();
+        let mut out = String::new();
+        let base_prompt = self.dsh.default_system_prompt.trim();
+        if !base_prompt.is_empty() {
+            out.push_str(base_prompt);
+        } else {
+            out.push_str(&format!("你的名字叫「{pet_name}」，是用户的桌面宠物 AI 助手。"));
+        }
+        out.push_str(
+            "\n\n【全双工实时语音协作规则】\n\
+             - 你正在与用户进行实时语音通话，请用自然、简短、干脆的口语回答（1-2 句直奔重点），避免念出 Markdown 符号或长串代码。\n\
+             - 日常闲聊、情绪陪伴、简单常识问答请直接流畅回应，无需调用工具。\n\
+             - 一旦用户要求：查看/修改/删除/整理本机文件或桌面、写代码/改代码/排查报错、执行命令、联网深入检索资料，\
+             或者查看分析用户上传/粘贴的图片与截图时，立刻调用 run_desktop_agent 工具把任务交给本机 Agent（WorkBuddy/DSH）执行，\
+             收到工具返回后立刻用 1-2 句简短口语向用户汇报核心结果。",
+        );
+        if let Some(sess) = self.sessions.get(self.active_idx) {
+            let recent: Vec<&ChatMsg> = sess
+                .messages
+                .iter()
+                .filter(|m| (m.role == "user" || m.role == "assistant") && !m.content.trim().is_empty())
+                .rev()
+                .take(6)
+                .collect();
+            if !recent.is_empty() {
+                out.push_str("\n\n【本会话近期对话摘要】\n");
+                for m in recent.into_iter().rev() {
+                    let role = if m.role == "user" { "用户" } else { "助手" };
+                    let snippet: String = m.content.trim().chars().take(120).collect();
+                    out.push_str(&format!("{role}：{snippet}\n"));
+                }
+            }
+        }
+        out
+    }
+
     pub fn show(&mut self, ctx: &egui::Context, settings: &crate::model::Settings) -> Option<String> {
         self.ensure_loaded();
+        self.poll_vision();
         let reply = self.poll_stream();
         if let Some(ref finished_text) = reply {
-            if self.voice.is_active() {
-                self.voice.speak_reply(finished_text);
+            if let Some(call_id) = self.pending_duplex_tool_call.take() {
+                // Agent 的完整回复气泡已经在聊天窗口展示了，豆包接下来的语音转述仅播报声音、不再重复刷出第二条气泡
+                self.suppress_next_duplex_ai_bubble = true;
+                let compact = compact_tool_result_for_voice(finished_text);
+                self.voice.send_tool_result(&call_id, &compact);
+            } else if self.voice.is_duplex() {
+                // 仅在没有更新的排队工具任务时才自动朗读上一轮手动发送的回复，避免新旧两轮播报打架
+                let compact = compact_tool_result_for_voice(finished_text);
+                self.voice.send_duplex_context(&format!(
+                    "【本机 Agent 刚刚为用户完成了图片/消息分析，结果如下】\n{compact}"
+                ));
+                if self.queued_duplex_tool_call.is_none() {
+                    self.voice.send_duplex_say(&compact);
+                }
+            } else if self.voice.is_active() {
+                self.voice.finish_stream_reply(finished_text);
+            }
+        }
+        // 若上一轮 Agent 刚结束且有排队等待的语音工具任务，立刻无缝接力执行，不丢用户指令！
+        if self.stream_rx.is_none() {
+            if let Some((queued_call_id, queued_task)) = self.queued_duplex_tool_call.take() {
+                self.pending_duplex_tool_call = Some(queued_call_id);
+                self.input = queued_task;
+                self.send_with_options(ctx.clone(), settings, true);
             }
         }
         if !self.open {
@@ -717,6 +1025,9 @@ impl PetChatWindow {
         }
         let id = egui::ViewportId::from_hash_of("daozai-pet-chat");
         let focus = std::mem::take(&mut self.focus_requested);
+        if focus {
+            self.prewarm_active_worker(settings, self.voice.is_active());
+        }
         let pet_name = settings.resolved_pet_name();
         let win_title = format!("{pet_name} · AI 对话");
         let mut builder = egui::ViewportBuilder::default()
@@ -744,11 +1055,13 @@ impl PetChatWindow {
                 self.voice.stop();
             }
             // 接收文件选择器与拖拽到窗口上的附件
+            let mut newly_attached = false;
             if let Some(rx) = &self.pick_rx {
                 if let Ok(files) = rx.try_recv() {
                     for f in files {
                         if !self.attachments.contains(&f) {
                             self.attachments.push(f);
+                            newly_attached = true;
                         }
                     }
                     self.pick_rx = None;
@@ -764,16 +1077,36 @@ impl PetChatWindow {
             for f in dropped {
                 if !self.attachments.contains(&f) {
                     self.attachments.push(f);
+                    newly_attached = true;
                 }
             }
-            // 支持 Ctrl+V 直接粘贴剪贴板截图作为图片附件
-            let paste_key = vp_ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::V));
-            if paste_key {
-                if let Some(img_path) = try_paste_clipboard_image() {
-                    if !self.attachments.contains(&img_path) {
-                        self.attachments.push(img_path);
+            // 支持 Ctrl+V 直接粘贴剪贴板截图（PixPin / Win+Shift+S / 微信 / PNG / BMP）或复制的文件/图片作为附件。
+            // 注意：egui-winit 在剪贴板无纯文本时会吞掉 Ctrl+V（既不发 Key::V 也不发 Event::Paste），
+            // 因此窗口获焦时同时通过 Win32 GetAsyncKeyState 检测 Ctrl+V 上升沿，保证光标在输入框内外都能 100% 触发贴图。
+            let win_focused = vp_ctx.input(|i| i.focused);
+            let os_ctrl_v_down = win_focused && is_os_ctrl_v_down();
+            let os_ctrl_v_edge = os_ctrl_v_down && !self.ctrl_v_was_down;
+            self.ctrl_v_was_down = os_ctrl_v_down;
+            let egui_paste_edge = vp_ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::V));
+            if os_ctrl_v_edge || egui_paste_edge {
+                let pasted = try_paste_clipboard_attachments();
+                if !pasted.is_empty() {
+                    for p in pasted {
+                        if !self.attachments.contains(&p) {
+                            self.attachments.push(p);
+                            newly_attached = true;
+                        }
+                    }
+                    // 若 PixPin 等同时向输入框注入了 file:/// 路径文本，顺手清理掉
+                    if self.input.trim().starts_with("file:///") {
+                        self.input.clear();
                     }
                 }
+            }
+            if newly_attached && self.voice.is_duplex() {
+                self.voice.send_duplex_context(
+                    "【系统提示】用户刚刚上传了图片或文件附件。如果用户接下来询问图片、截图或文件内容，请立刻调用 run_desktop_agent 工具分析。",
+                );
             }
 
             let main_bg = if dark { Color32::from_rgb(20, 23, 30) } else { Color32::WHITE };
@@ -793,11 +1126,124 @@ impl PetChatWindow {
             let text_secondary = if dark { Color32::from_rgb(150, 160, 178) } else { Color32::from_rgb(112, 120, 136) };
             let text_muted = if dark { Color32::from_rgb(110, 118, 136) } else { Color32::from_rgb(156, 163, 175) };
             let mut busy = self.stream_rx.is_some();
-            if let Some(spoken_text) = self.voice.poll(busy) {
-                if !busy && !spoken_text.trim().is_empty() {
-                    self.input = spoken_text;
-                    self.send(vp_ctx.clone(), settings);
-                    busy = self.stream_rx.is_some();
+            for vev in self.voice.poll_events(busy) {
+                match vev {
+                    crate::voice_call::VoiceEvent::Recognized(spoken_text) => {
+                        let spoken = spoken_text.trim();
+                        if !busy && !spoken.is_empty() {
+                            if self.input.trim().is_empty() {
+                                self.input = spoken.to_string();
+                            } else {
+                                self.input.push(' ');
+                                self.input.push_str(spoken);
+                            }
+                            self.send(vp_ctx.clone(), settings);
+                            busy = self.stream_rx.is_some();
+                        }
+                    }
+                    crate::voice_call::VoiceEvent::DuplexUserMessage(text) => {
+                        self.duplex_ai_msg_idx = None;
+                        self.suppress_next_duplex_ai_bubble = false;
+                        if !self.attachments.is_empty() {
+                            // 用户已附图片并开口提问：立刻压制纯语音模型盲猜，直接交由视觉 Agent 看图并语音播报
+                            self.voice.send_duplex_silence_turn();
+                            self.send_attached_images_now(vp_ctx.clone(), settings, Some(text));
+                            busy = self.stream_rx.is_some();
+                        } else {
+                            let now_dt = chrono::Local::now();
+                            let now_lbl = now_dt.format("%m月%d日").to_string();
+                            let msg_ts = now_dt.format("%m月%d日 %H:%M").to_string();
+                            if let Some(sess) = self.sessions.get_mut(self.active_idx) {
+                                if sess.messages.is_empty() {
+                                    let short: String = text.chars().take(16).collect();
+                                    sess.title = if short.is_empty() { "语音对话".into() } else { short };
+                                }
+                                sess.updated_label = now_lbl;
+                                sess.messages.push(ChatMsg {
+                                    role: "user".into(),
+                                    content: text,
+                                    images: Vec::new(),
+                                    created_at: msg_ts,
+                                });
+                            }
+                            self.save_sessions();
+                        }
+                    }
+                    crate::voice_call::VoiceEvent::DuplexAiDelta(delta) => {
+                        if self.suppress_next_duplex_ai_bubble {
+                            continue;
+                        }
+                        let msg_ts = chrono::Local::now().format("%m月%d日 %H:%M").to_string();
+                        if let Some(sess) = self.sessions.get_mut(self.active_idx) {
+                            let target_idx = self.duplex_ai_msg_idx.filter(|&i| {
+                                sess.messages.get(i).is_some_and(|m| m.role == "assistant")
+                            });
+                            if let Some(idx) = target_idx {
+                                sess.messages[idx].content.push_str(&delta);
+                            } else {
+                                sess.messages.push(ChatMsg {
+                                    role: "assistant".into(),
+                                    content: delta,
+                                    images: Vec::new(),
+                                    created_at: msg_ts,
+                                });
+                                self.duplex_ai_msg_idx = Some(sess.messages.len() - 1);
+                            }
+                        }
+                    }
+                    crate::voice_call::VoiceEvent::DuplexAiDone(full_text) => {
+                        if self.suppress_next_duplex_ai_bubble {
+                            self.suppress_next_duplex_ai_bubble = false;
+                            self.duplex_ai_msg_idx = None;
+                            continue;
+                        }
+                        let msg_ts = chrono::Local::now().format("%m月%d日 %H:%M").to_string();
+                        if let Some(sess) = self.sessions.get_mut(self.active_idx) {
+                            let target_idx = self.duplex_ai_msg_idx.filter(|&i| {
+                                sess.messages.get(i).is_some_and(|m| m.role == "assistant")
+                            });
+                            if let Some(idx) = target_idx {
+                                sess.messages[idx].content = full_text;
+                            } else {
+                                sess.messages.push(ChatMsg {
+                                    role: "assistant".into(),
+                                    content: full_text,
+                                    images: Vec::new(),
+                                    created_at: msg_ts,
+                                });
+                            }
+                        }
+                        self.duplex_ai_msg_idx = None;
+                        self.save_sessions();
+                    }
+                    crate::voice_call::VoiceEvent::DuplexToolCall { call_id, task } => {
+                        self.duplex_ai_msg_idx = None;
+                        if !self.attachments.is_empty() && busy {
+                            self.suppress_next_duplex_ai_bubble = true;
+                            self.voice.send_tool_result(
+                                &call_id,
+                                "已启动独立并行看图通道为你查看图片，稍后直接向你汇报。",
+                            );
+                            self.send_attached_images_now(vp_ctx.clone(), settings, Some(task));
+                        } else if busy {
+                            // 上一个 Agent 任务尚未结束：排队接力执行，绝不丢弃用户刚说的指令！
+                            if let Some((old_cid, _)) = self.queued_duplex_tool_call.replace((call_id, task)) {
+                                self.voice.send_tool_result(&old_cid, "已替换为用户的最新任务。");
+                            }
+                        } else {
+                            self.pending_duplex_tool_call = Some(call_id);
+                            self.input = task;
+                            self.send_with_options(vp_ctx.clone(), settings, true);
+                            busy = self.stream_rx.is_some();
+                        }
+                    }
+                    crate::voice_call::VoiceEvent::DuplexExitRequested => {
+                        self.pending_duplex_tool_call = None;
+                        self.queued_duplex_tool_call = None;
+                        self.duplex_ai_msg_idx = None;
+                        self.suppress_next_duplex_ai_bubble = false;
+                        self.voice.stop();
+                    }
                 }
             }
 
@@ -1104,6 +1550,7 @@ impl PetChatWindow {
                                     if let Some(sess) = self.sessions.get_mut(self.active_idx) {
                                         sess.messages.clear();
                                         sess.dsh_session_id.clear();
+                                        sess.workbuddy_session_id.clear();
                                         sess.title = "新会话".into();
                                     }
                                     self.save_sessions();
@@ -1133,6 +1580,7 @@ impl PetChatWindow {
                                     .color(text_muted),
                             );
                             if !is_workbuddy
+                                && active_prof.backend != "dsh"
                                 && active_prof.api_key.trim().is_empty()
                                 && active_prof.api_key_ref.trim().is_empty()
                                 && !active_prof.base_url.contains("127.0.0.1")
@@ -1169,6 +1617,7 @@ impl PetChatWindow {
                                     self.draw_voice_call_bar(
                                         ui,
                                         vp_ctx,
+                                        settings,
                                         dark,
                                         border_c,
                                         text_primary,
@@ -1276,6 +1725,7 @@ impl PetChatWindow {
                                             self.draw_voice_call_bar(
                                                 ui,
                                                 vp_ctx,
+                                                settings,
                                                 dark,
                                                 border_c,
                                                 text_primary,
@@ -1486,9 +1936,19 @@ impl PetChatWindow {
                                                                 ui.set_max_width(text_w);
                                                                 if msg.content.trim().is_empty() {
                                                                     let placeholder = if busy && is_last {
-                                                                        "人家正在思考中…"
+                                                                        ui.ctx().request_repaint_after(Duration::from_millis(200));
+                                                                        let step = if self.agent_status.trim().is_empty() {
+                                                                            "人家正在思考中…"
+                                                                        } else {
+                                                                            self.agent_status.as_str()
+                                                                        };
+                                                                        if let Some(t0) = self.agent_started_at {
+                                                                            format!("{step}（{:.1}s）", t0.elapsed().as_secs_f32())
+                                                                        } else {
+                                                                            step.to_string()
+                                                                        }
                                                                     } else {
-                                                                        "（无回复内容）"
+                                                                        "（无回复内容）".to_string()
                                                                     };
                                                                     ui.label(
                                                                         egui::RichText::new(placeholder)
@@ -1806,13 +2266,16 @@ impl PetChatWindow {
                         )
                     })
                     .inner;
-                let enter = edit.has_focus()
+                let enter = (edit.has_focus()
+                    || (!self.attachments.is_empty() && self.voice.is_active()))
                     && ui.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift);
                 if enter {
                     if self.input.ends_with('\n') {
                         self.input.pop();
                     }
-                    if !busy && (!self.input.trim().is_empty() || !self.attachments.is_empty()) {
+                    if !self.attachments.is_empty() {
+                        self.send_attached_images_now(vp_ctx.clone(), settings, None);
+                    } else if !busy && !self.input.trim().is_empty() {
                         self.send(vp_ctx.clone(), settings);
                     }
                 }
@@ -1837,6 +2300,34 @@ impl PetChatWindow {
                         .clicked()
                     {
                         self.open_file_picker(vp_ctx.clone());
+                    }
+
+                    ui.add_space(4.0);
+                    let paste_btn = egui::Button::new(
+                        egui::RichText::new("贴图").size(11.5).color(text_secondary),
+                    )
+                    .fill(plus_hover)
+                    .stroke(egui::Stroke::NONE)
+                    .corner_radius(11.0);
+                    if ui
+                        .add_sized([42.0, 28.0], paste_btn)
+                        .on_hover_text("粘贴剪贴板里的截图或图片（同样支持直接 Ctrl+V）")
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        let pasted = try_paste_clipboard_attachments();
+                        let mut added = false;
+                        for p in pasted {
+                            if !self.attachments.contains(&p) {
+                                self.attachments.push(p);
+                                added = true;
+                            }
+                        }
+                        if added && self.voice.is_duplex() {
+                            self.voice.send_duplex_context(
+                                "【系统提示】用户刚刚上传了图片或文件附件。如果用户接下来询问图片、截图或文件内容，请立刻调用 run_desktop_agent 工具分析。",
+                            );
+                        }
                     }
 
                     // 紧贴 + 右侧的权限模式快捷切换（参考 Codex / DeepSeek Harness / WorkBuddy）
@@ -1902,9 +2393,20 @@ impl PetChatWindow {
                             dark,
                         ) {
                             if voice_active {
+                                self.pending_duplex_tool_call = None;
+                                self.queued_duplex_tool_call = None;
+                                self.duplex_ai_msg_idx = None;
+                                self.suppress_next_duplex_ai_bubble = false;
                                 self.voice.stop();
                             } else {
-                                self.voice.start(vp_ctx.clone());
+                                let instructions = self.build_duplex_instructions(settings);
+                                self.voice.start(
+                                    vp_ctx.clone(),
+                                    &settings.voice_engine,
+                                    &settings.doubao_tts_speaker,
+                                    &instructions,
+                                );
+                                self.prewarm_active_worker(settings, true);
                             }
                         }
                         ui.add_space(8.0);
@@ -1949,11 +2451,21 @@ impl PetChatWindow {
         let is_open = ui.memory(|m| m.is_popup_open(popup_id));
         let active_id = self.dsh.active_provider_id.clone();
         let active_prof = self.dsh.active().cloned().unwrap_or_default();
-        let model_lbl = active_prof.effective_model().to_string();
-        let status_txt = if !active_prof.name.trim().is_empty()
-            && active_prof.name.trim() != active_prof.backend_label()
-        {
-            format!("{} · {}", active_prof.name.trim(), model_lbl)
+        let model_lbl = if active_prof.backend == "dsh" {
+            dsh_model_display_label(active_prof.effective_model())
+        } else {
+            active_prof.effective_model().to_string()
+        };
+        let name_trimmed = active_prof.name.trim();
+        let name_lower = name_trimmed.to_ascii_lowercase();
+        let backend_mismatch = (active_prof.backend == "workbuddy" && name_lower.contains("dsh"))
+            || (active_prof.backend == "dsh" && name_lower.contains("workbuddy"));
+        let status_txt = if !name_trimmed.is_empty() && name_trimmed != active_prof.backend_label() {
+            if backend_mismatch {
+                format!("{} ({}) · {}", name_trimmed, active_prof.backend_label(), model_lbl)
+            } else {
+                format!("{} · {}", name_trimmed, model_lbl)
+            }
         } else {
             format!("{} · {}", active_prof.backend_label(), model_lbl)
         };
@@ -2245,10 +2757,14 @@ impl PetChatWindow {
         text_primary: Color32,
         text_secondary: Color32,
     ) {
-        let is_wb = self
+        let active_backend = self
             .dsh
             .active()
-            .is_some_and(|p| p.backend == "workbuddy");
+            .map(|p| p.backend.as_str())
+            .unwrap_or("openai")
+            .to_string();
+        let is_wb = active_backend == "workbuddy";
+        let is_dsh = active_backend == "dsh";
         let mut chosen_model: Option<String> = None;
 
         let popup_id = ui.make_persistent_id("pet-chat-inline-model-popup");
@@ -2267,6 +2783,8 @@ impl PetChatWindow {
             } else {
                 current_model.to_string()
             }
+        } else if is_dsh {
+            dsh_model_display_label(current_model)
         } else {
             current_model.to_string()
         };
@@ -2347,9 +2865,20 @@ impl PetChatWindow {
                                 }
                             }
                         });
+                } else if is_dsh {
+                    ui.set_min_width(240.0);
+                    ui.label(egui::RichText::new("DSH 模型（DeepSeek Harness）").weak().size(11.0));
+                    ui.add_space(4.0);
+                    let cur_norm = normalize_dsh_sdk_model(current_model);
+                    for &(id, label) in DSH_MODEL_PRESETS {
+                        if draw_popup_option(ui, label, cur_norm == id, dark, text_primary) {
+                            chosen_model = Some(id.to_string());
+                            ui.memory_mut(|mem| mem.close_popup());
+                        }
+                    }
                 } else {
                     ui.set_min_width(210.0);
-                    ui.label(egui::RichText::new("切换模型").weak().size(11.0));
+                    ui.label(egui::RichText::new("OpenAI 兼容模型").weak().size(11.0));
                     ui.add_space(4.0);
                     egui::ScrollArea::vertical()
                         .id_salt("pet-chat-inline-model-scroll")
@@ -2359,7 +2888,6 @@ impl PetChatWindow {
                             for m in [
                                 "deepseek-chat",
                                 "deepseek-reasoner",
-                                "deepseek-v4-flash",
                                 "gpt-4o-mini",
                                 "claude-sonnet-4-20250514",
                                 "gemini-2.5-flash",
@@ -2397,12 +2925,13 @@ impl PetChatWindow {
         &mut self,
         ui: &mut egui::Ui,
         vp_ctx: &egui::Context,
+        settings: &crate::model::Settings,
         dark: bool,
         border_c: Color32,
         text_primary: Color32,
         text_secondary: Color32,
     ) {
-        use crate::voice_call::VoiceCallPhase;
+        use crate::voice_call::{VoiceCallPhase, VoiceInputMode};
 
         let phase = self.voice.phase().clone();
         let audio_level = self.voice.audio_level();
@@ -2410,19 +2939,31 @@ impl PetChatWindow {
         let engine_hint = self.voice.status_hint().to_string();
         let elapsed = self.voice.elapsed_label();
         let muted = self.voice.is_muted();
+        let input_mode = self.voice.input_mode();
+        let ptt_holding = self.voice.is_ptt_holding();
 
         let (accent_col, bar_bg, bar_stroke, title_text) = match &phase {
             VoiceCallPhase::Listening => (
                 Color32::from_rgb(16, 185, 129),
                 if dark { Color32::from_rgb(20, 38, 36) } else { Color32::from_rgb(238, 250, 244) },
                 if dark { Color32::from_rgb(30, 82, 66) } else { Color32::from_rgb(187, 238, 212) },
-                "正在聆听，请直接说话…",
+                if input_mode == VoiceInputMode::PushToTalk {
+                    if ptt_holding { "正在录音，松开立即发送…" } else { "按键模式：按住右侧按钮说话" }
+                } else if self.voice.is_duplex() {
+                    "全双工实时通话中（随时可插话）"
+                } else {
+                    "正在聆听，请直接说话…"
+                },
             ),
             VoiceCallPhase::Thinking => (
                 Color32::from_rgb(245, 158, 11),
                 if dark { Color32::from_rgb(42, 34, 22) } else { Color32::from_rgb(254, 249, 235) },
                 if dark { Color32::from_rgb(92, 70, 32) } else { Color32::from_rgb(248, 224, 168) },
-                "已识别，AI 思考中…",
+                if !self.agent_status.trim().is_empty() {
+                    self.agent_status.as_str()
+                } else {
+                    "已识别，AI 思考中…"
+                },
             ),
             VoiceCallPhase::Speaking => (
                 Color32::from_rgb(59, 130, 246),
@@ -2455,6 +2996,12 @@ impl PetChatWindow {
         let mut action_mute = false;
         let mut action_interrupt = false;
         let mut action_retry = false;
+        let mut action_toggle_mode = false;
+        let mut action_pick_image = false;
+        let mut action_send_attached = false;
+        let mut ptt_down_now: Option<bool> = None;
+        let attached_count = self.attachments.len();
+        let vision_busy = self.vision_rx.is_some();
 
         egui::Frame::new()
             .fill(bar_bg)
@@ -2486,7 +3033,7 @@ impl PetChatWindow {
                     );
 
                     ui.add_space(6.0);
-                    let info_max_w = (ui.available_width() - 185.0).max(120.0);
+                    let info_max_w = (ui.available_width() - 310.0).max(100.0);
                     ui.vertical(|ui| {
                         ui.set_max_width(info_max_w);
                         ui.spacing_mut().item_spacing.y = 1.0;
@@ -2525,6 +3072,17 @@ impl PetChatWindow {
                                     egui::RichText::new(format!("“{live_text}”"))
                                         .size(11.5)
                                         .color(text_secondary),
+                                )
+                                .truncate(),
+                            );
+                        } else if attached_count > 0 {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(format!(
+                                        "📎 已附 {attached_count} 个附件，直接说话或点右侧「发图」一并发送"
+                                    ))
+                                    .size(11.0)
+                                    .color(Color32::from_rgb(59, 130, 246)),
                                 )
                                 .truncate(),
                             );
@@ -2569,23 +3127,69 @@ impl PetChatWindow {
                                 action_retry = true;
                             }
                         } else {
-                            let mute_lbl = if muted { "取消静音" } else { "静音" };
-                            let mute_btn = egui::Button::new(
-                                egui::RichText::new(mute_lbl).size(11.5).color(text_primary),
+                            // 自由麦 / 按键说 模式切换
+                            let mode_lbl = if input_mode == VoiceInputMode::PushToTalk { "按键说" } else { "自由麦" };
+                            let mode_tip = if input_mode == VoiceInputMode::PushToTalk {
+                                "当前为按住说话（抗噪音/防回声），点击切回自由麦自动拾音"
+                            } else {
+                                "当前为自由麦自动拾音，点击切换为按住说话（环境嘈杂时更稳）"
+                            };
+                            let mode_btn = egui::Button::new(
+                                egui::RichText::new(mode_lbl).size(11.0).color(text_secondary),
                             )
                             .fill(sub_fill)
                             .stroke(egui::Stroke::new(1.0_f32, border_c))
                             .corner_radius(11.0);
                             if ui
-                                .add_sized([if muted { 66.0 } else { 48.0 }, 24.0], mute_btn)
+                                .add_sized([54.0, 24.0], mode_btn)
+                                .on_hover_text(mode_tip)
                                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                                 .clicked()
                             {
-                                action_mute = true;
+                                action_toggle_mode = true;
+                            }
+
+                            ui.add_space(5.0);
+                            if input_mode == VoiceInputMode::PushToTalk {
+                                let ptt_fill = if ptt_holding {
+                                    Color32::from_rgb(16, 185, 129)
+                                } else {
+                                    Color32::from_rgb(37, 99, 235)
+                                };
+                                let ptt_lbl = if ptt_holding { "松开发送" } else { "按住说话" };
+                                let ptt_btn = egui::Button::new(
+                                    egui::RichText::new(ptt_lbl).size(11.5).strong().color(Color32::WHITE),
+                                )
+                                .fill(ptt_fill)
+                                .stroke(egui::Stroke::NONE)
+                                .corner_radius(11.0)
+                                .sense(egui::Sense::click_and_drag());
+                                let resp = ui
+                                    .add_sized([72.0, 24.0], ptt_btn)
+                                    .on_hover_text("按住不放说话，松开立刻识别并发送给 AI")
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                let holding = resp.is_pointer_button_down_on()
+                                    || (ptt_holding && ui.input(|i| i.pointer.primary_down()));
+                                ptt_down_now = Some(holding);
+                            } else {
+                                let mute_lbl = if muted { "取消静音" } else { "静音" };
+                                let mute_btn = egui::Button::new(
+                                    egui::RichText::new(mute_lbl).size(11.5).color(text_primary),
+                                )
+                                .fill(sub_fill)
+                                .stroke(egui::Stroke::new(1.0_f32, border_c))
+                                .corner_radius(11.0);
+                                if ui
+                                    .add_sized([if muted { 66.0 } else { 48.0 }, 24.0], mute_btn)
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .clicked()
+                                {
+                                    action_mute = true;
+                                }
                             }
 
                             if matches!(phase, VoiceCallPhase::Speaking) {
-                                ui.add_space(6.0);
+                                ui.add_space(5.0);
                                 let skip_btn = egui::Button::new(
                                     egui::RichText::new("打断").size(11.5).color(accent_col),
                                 )
@@ -2593,12 +3197,58 @@ impl PetChatWindow {
                                 .stroke(egui::Stroke::new(1.0_f32, bar_stroke))
                                 .corner_radius(11.0);
                                 if ui
-                                    .add_sized([48.0, 24.0], skip_btn)
+                                    .add_sized([46.0, 24.0], skip_btn)
                                     .on_hover_text("停止当前朗读并继续说话")
                                     .on_hover_cursor(egui::CursorIcon::PointingHand)
                                     .clicked()
                                 {
                                     action_interrupt = true;
+                                }
+                            }
+
+                            // 语音通话中快捷传图 / 立即发送已附图片（即使主 Agent 正在跑后台长任务也能并行发图！）
+                            ui.add_space(5.0);
+                            if attached_count > 0 {
+                                let lbl = if vision_busy {
+                                    "看图中…".to_string()
+                                } else {
+                                    format!("发图({attached_count})")
+                                };
+                                let send_img_btn = egui::Button::new(
+                                    egui::RichText::new(lbl)
+                                        .size(11.0)
+                                        .strong()
+                                        .color(Color32::WHITE),
+                                )
+                                .fill(if vision_busy {
+                                    Color32::from_rgb(100, 116, 139)
+                                } else {
+                                    Color32::from_rgb(59, 130, 246)
+                                })
+                                .stroke(egui::Stroke::NONE)
+                                .corner_radius(11.0);
+                                if ui
+                                    .add_enabled(!vision_busy, egui::Button::from(send_img_btn))
+                                    .on_hover_text("立即发送已附图片让 AI 看图分析并语音播报（即使后台任务仍在运行也能秒发）")
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .clicked()
+                                {
+                                    action_send_attached = true;
+                                }
+                            } else {
+                                let pick_img_btn = egui::Button::new(
+                                    egui::RichText::new("传图").size(11.0).color(text_primary),
+                                )
+                                .fill(sub_fill)
+                                .stroke(egui::Stroke::new(1.0_f32, border_c))
+                                .corner_radius(11.0);
+                                if ui
+                                    .add_sized([46.0, 24.0], pick_img_btn)
+                                    .on_hover_text("选择图片或文件发送给 AI（也支持直接 Ctrl+V 粘贴截图或拖入窗口）")
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .clicked()
+                                {
+                                    action_pick_image = true;
                                 }
                             }
                         }
@@ -2607,13 +3257,32 @@ impl PetChatWindow {
             });
 
         if action_hangup {
+            self.pending_duplex_tool_call = None;
+            self.queued_duplex_tool_call = None;
+            self.duplex_ai_msg_idx = None;
+            self.suppress_next_duplex_ai_bubble = false;
             self.voice.stop();
         } else if action_retry {
-            self.voice.start(vp_ctx.clone());
+            let instructions = self.build_duplex_instructions(settings);
+            self.voice.start(
+                vp_ctx.clone(),
+                &settings.voice_engine,
+                &settings.doubao_tts_speaker,
+                &instructions,
+            );
+            self.prewarm_active_worker(settings, true);
+        } else if action_toggle_mode {
+            self.voice.toggle_input_mode();
         } else if action_interrupt {
             self.voice.interrupt_speech();
         } else if action_mute {
             self.voice.toggle_mute();
+        } else if action_pick_image {
+            self.open_file_picker(vp_ctx.clone());
+        } else if action_send_attached {
+            self.send_attached_images_now(vp_ctx.clone(), settings, None);
+        } else if let Some(holding) = ptt_down_now {
+            self.voice.set_ptt_holding(holding);
         }
     }
 
@@ -2633,7 +3302,82 @@ impl PetChatWindow {
             .ok();
     }
 
+    /// 构造不含分钟级时钟的稳定系统提示词（供常驻 WorkBuddy / DSH Worker 跨轮复用，不因分钟变化而重启子进程）。
+    fn build_stable_system_prompt(&self, settings: &crate::model::Settings, voice_active: bool) -> String {
+        let pet_name = settings.resolved_pet_name();
+        let mut system_prompt = self.dsh.default_system_prompt.trim().to_string();
+        if self.dsh.dialogue_mode == "whale_maid" && !system_prompt.contains("鲸鱼") && !system_prompt.contains("主人") {
+            if !system_prompt.is_empty() {
+                system_prompt.push_str("\n\n");
+            }
+            system_prompt.push_str(&format!("你的名字叫「{pet_name}」。\n{WHALE_MAID_PERSONA_PROMPT}"));
+        } else if !pet_name.is_empty() && !system_prompt.contains(&pet_name) {
+            system_prompt = format!("你的名字叫「{pet_name}」。\n{system_prompt}");
+        }
+        if settings.pet_chat_roleplay_enabled {
+            if !system_prompt.is_empty() {
+                system_prompt.push_str("\n\n");
+            }
+            system_prompt.push_str(ROLEPLAY_GUIDE);
+            if !settings.pet_chat_roleplay_scene.trim().is_empty() {
+                system_prompt.push_str("\n\n【场景卡】\n场景：");
+                system_prompt.push_str(settings.pet_chat_roleplay_scene.trim());
+            }
+        }
+        if voice_active {
+            if !system_prompt.is_empty() {
+                system_prompt.push_str("\n\n");
+            }
+            system_prompt.push_str(
+                "【语音通话模式】用户正在与你进行实时语音通话，你的回复会被直接语音朗读。请尽量使用自然口语、简洁清晰地回答，避免大段表格或冗余 Markdown 符号。",
+            );
+        }
+        system_prompt
+    }
+
+    /// 后台预热当前活跃后端的常驻 CLI 进程（打开对话窗或开启语音通话时提前完成 Node/Electron 冷启动）。
+    fn prewarm_active_worker(&self, settings: &crate::model::Settings, voice_active: bool) {
+        if self.stream_rx.is_some() {
+            return;
+        }
+        let Some(prof) = self.dsh.active().cloned() else {
+            return;
+        };
+        let stable_prompt = self.build_stable_system_prompt(settings, voice_active);
+        let wb_sid = self
+            .sessions
+            .get(self.active_idx)
+            .map(|s| s.workbuddy_session_id.trim().to_string())
+            .filter(|s| !s.is_empty());
+        if prof.backend == "workbuddy" {
+            let slot = self.wb_worker.clone();
+            std::thread::Builder::new()
+                .name("daozai-wb-prewarm".into())
+                .spawn(move || {
+                    prewarm_workbuddy_worker(&slot, &prof, &stable_prompt, wb_sid.as_deref());
+                })
+                .ok();
+        } else if prof.backend == "dsh" {
+            let slot = self.dsh_worker.clone();
+            std::thread::Builder::new()
+                .name("daozai-dsh-prewarm".into())
+                .spawn(move || {
+                    prewarm_dsh_sdk_worker(&slot, &prof, voice_active);
+                })
+                .ok();
+        }
+    }
+
     fn send(&mut self, ctx: egui::Context, settings: &crate::model::Settings) {
+        self.send_with_options(ctx, settings, false);
+    }
+
+    fn send_with_options(
+        &mut self,
+        ctx: egui::Context,
+        settings: &crate::model::Settings,
+        reuse_last_user_bubble: bool,
+    ) {
         let user_text = self.input.trim().to_string();
         let attached = std::mem::take(&mut self.attachments);
         if (user_text.is_empty() && attached.is_empty()) || self.stream_rx.is_some() {
@@ -2677,43 +3421,44 @@ impl PetChatWindow {
                 sess.title = if short.is_empty() { "新对话".into() } else { short };
             }
             sess.updated_label = now_lbl;
-            sess.messages.push(ChatMsg {
-                role: "user".into(),
-                content: display_text,
-                images: image_paths,
-                created_at: msg_ts.clone(),
-            });
+            // 端到端语音触发工具委托时，用户刚说出口的语音气泡已经入列，直接复用该气泡，避免出现两条重复蓝色用户消息
+            let reused = reuse_last_user_bubble
+                && sess.messages.last().is_some_and(|m| m.role == "user");
+            if reused {
+                if let Some(last_u) = sess.messages.last_mut() {
+                    for img in image_paths {
+                        if !last_u.images.contains(&img) {
+                            last_u.images.push(img);
+                        }
+                    }
+                }
+            } else {
+                sess.messages.push(ChatMsg {
+                    role: "user".into(),
+                    content: display_text,
+                    images: image_paths,
+                    created_at: msg_ts.clone(),
+                });
+            }
             sess.messages.push(ChatMsg {
                 role: "assistant".into(),
                 content: String::new(),
                 images: Vec::new(),
                 created_at: msg_ts,
             });
+            self.agent_msg_idx = Some(sess.messages.len() - 1);
+            self.duplex_ai_msg_idx = None;
         }
         self.save_sessions();
 
         let prof = self.dsh.active().cloned().unwrap_or_default();
-        let pet_name = settings.resolved_pet_name();
-        let mut system_prompt = self.dsh.default_system_prompt.trim().to_string();
-        if self.dsh.dialogue_mode == "whale_maid" && !system_prompt.contains("鲸鱼") && !system_prompt.contains("主人") {
-            if !system_prompt.is_empty() {
-                system_prompt.push_str("\n\n");
-            }
-            system_prompt.push_str(&format!("你的名字叫「{pet_name}」。\n{WHALE_MAID_PERSONA_PROMPT}"));
-        } else if !pet_name.is_empty() && !system_prompt.contains(&pet_name) {
-            system_prompt = format!("你的名字叫「{pet_name}」。\n{system_prompt}");
+        let voice_active = self.voice.is_active();
+        if voice_active {
+            self.voice.begin_ai_stream();
         }
-        if settings.pet_chat_roleplay_enabled {
-            if !system_prompt.is_empty() {
-                system_prompt.push_str("\n\n");
-            }
-            system_prompt.push_str(ROLEPLAY_GUIDE);
-            if !settings.pet_chat_roleplay_scene.trim().is_empty() {
-                system_prompt.push_str("\n\n【场景卡】\n场景：");
-                system_prompt.push_str(settings.pet_chat_roleplay_scene.trim());
-            }
-        }
-        // 1:1 对齐 pet/chat/prompt.py 时间感知注入
+        let stable_system_prompt = self.build_stable_system_prompt(settings, voice_active);
+        let mut system_prompt = stable_system_prompt.clone();
+        // 1:1 对齐 pet/chat/prompt.py 时间感知注入（OpenAI / 一次性 CLI 使用）
         {
             use chrono::Datelike as _;
             let now = chrono::Local::now();
@@ -2737,15 +3482,6 @@ impl PetChatWindow {
             }
             system_prompt.push_str(&time_note);
         }
-        if self.voice.is_active() {
-            self.voice.notify_ai_thinking();
-            if !system_prompt.is_empty() {
-                system_prompt.push_str("\n\n");
-            }
-            system_prompt.push_str(
-                "【语音通话模式】用户正在与你进行实时语音通话，你的回复会被直接语音朗读。请尽量使用自然口语、简洁清晰地回答，避免大段表格或冗余 Markdown 符号。",
-            );
-        }
         let history = self
             .sessions
             .get(self.active_idx)
@@ -2756,6 +3492,11 @@ impl PetChatWindow {
             .get(self.active_idx)
             .map(|s| s.dsh_session_id.trim().to_string())
             .filter(|s| !s.is_empty());
+        let workbuddy_session_id = self
+            .sessions
+            .get(self.active_idx)
+            .map(|s| s.workbuddy_session_id.trim().to_string())
+            .filter(|s| !s.is_empty());
 
         let (tx, rx) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -2763,16 +3504,23 @@ impl PetChatWindow {
         self.stream_rx = Some(rx);
         self.cancel_flag = Some(cancel.clone());
         self.active_child_pid = Some(child_pid_slot.clone());
+        self.agent_status = "正在响应…".into();
+        self.agent_started_at = Some(Instant::now());
+        let wb_worker_slot = self.wb_worker.clone();
+        let dsh_worker_slot = self.dsh_worker.clone();
 
         std::thread::Builder::new()
             .name("daozai-pet-chat-stream".into())
             .spawn(move || {
                 if prof.backend == "workbuddy" {
                     stream_workbuddy(
+                        &wb_worker_slot,
                         &prof,
-                        &system_prompt,
+                        &stable_system_prompt,
+                        &history,
                         &user_text,
                         &attached,
+                        workbuddy_session_id.as_deref(),
                         &cancel,
                         &child_pid_slot,
                         &tx,
@@ -2780,11 +3528,14 @@ impl PetChatWindow {
                     );
                 } else if prof.backend == "dsh" {
                     stream_dsh(
+                        &dsh_worker_slot,
                         &prof,
-                        &system_prompt,
+                        &stable_system_prompt,
+                        &history,
                         &user_text,
                         &attached,
                         dsh_session_id.as_deref(),
+                        voice_active,
                         &cancel,
                         &child_pid_slot,
                         &tx,
@@ -3190,24 +3941,755 @@ fn test_workbuddy_blocking(prof: &DshProviderProfile) -> Result<String, String> 
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn stream_workbuddy(
+const CLI_FALLBACK_HISTORY_MESSAGES: usize = 80;
+const CLI_FALLBACK_HISTORY_CHARS: usize = 80_000;
+const OPENAI_HISTORY_MESSAGES: usize = 80;
+const OPENAI_HISTORY_CHARS: usize = 80_000;
+
+/// 构造当前会话中「本轮之前」的历史对话摘要块：
+/// 用于 CLI 后端（WorkBuddy / DSH）在新建会话、切后端或续聊失效重连时无缝接续上下文。
+fn build_prior_context_block(
+    history: &[ChatMsg],
+    max_msgs: usize,
+    max_chars: usize,
+) -> Option<String> {
+    let mut end = history.len();
+    // 跳过 send() 刚刚追加的空 assistant 占位与本轮 user 消息，避免重复
+    if end > 0 && history[end - 1].role == "assistant" && history[end - 1].content.trim().is_empty()
+    {
+        end -= 1;
+    }
+    if end > 0 && history[end - 1].role == "user" {
+        end -= 1;
+    }
+    if end == 0 {
+        return None;
+    }
+
+    let mut picked: Vec<&ChatMsg> = Vec::new();
+    let mut total_chars = 0usize;
+    for msg in history[..end].iter().rev() {
+        if msg.role != "user" && msg.role != "assistant" {
+            continue;
+        }
+        let body = msg.content.trim();
+        if body.is_empty() {
+            continue;
+        }
+        let c = body.chars().count();
+        if !picked.is_empty() && (picked.len() >= max_msgs || total_chars + c > max_chars) {
+            break;
+        }
+        picked.push(msg);
+        total_chars += c;
+    }
+    if picked.is_empty() {
+        return None;
+    }
+    picked.reverse();
+
+    let mut out = String::from("【以下是本会话之前的对话上下文，请在此基础上自然连贯地回复】\n");
+    for msg in picked {
+        let role_lbl = if msg.role == "user" { "用户" } else { "助手" };
+        let body = msg.content.trim();
+        // 单条超长历史做温和截断，防止单条粘贴日志挤占全部上下文
+        if body.chars().count() > 6000 {
+            let head: String = body.chars().take(6000).collect();
+            out.push_str(&format!("{role_lbl}：{head}…（前文已截断）\n"));
+        } else {
+            out.push_str(&format!("{role_lbl}：{body}\n"));
+        }
+    }
+    out.push_str("【以下是用户的最新消息】\n");
+    Some(out)
+}
+
+/// 裁剪 OpenAI 兼容接口历史消息：从最新消息往前保留，确保始终包含最新一轮 user 消息。
+fn trim_openai_history<'a>(
+    history: &'a [ChatMsg],
+    max_msgs: usize,
+    max_chars: usize,
+) -> Vec<&'a ChatMsg> {
+    let valid: Vec<&ChatMsg> = history
+        .iter()
+        .filter(|m| (m.role == "user" || m.role == "assistant") && !m.content.is_empty())
+        .collect();
+    if valid.is_empty() {
+        return Vec::new();
+    }
+    let mut kept: Vec<&ChatMsg> = Vec::new();
+    let mut total_chars = 0usize;
+    for msg in valid.into_iter().rev() {
+        let c = msg.content.chars().count();
+        if !kept.is_empty() && (kept.len() >= max_msgs || total_chars + c > max_chars) {
+            break;
+        }
+        kept.push(msg);
+        total_chars += c;
+    }
+    kept.reverse();
+    kept
+}
+
+fn extract_workbuddy_session_id(val: &serde_json::Value) -> Option<String> {
+    val.get("session_id")
+        .or_else(|| val.get("sessionId"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn truncate_single_line(s: &str, max_chars: usize) -> String {
+    let cleaned: String = s
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut out: String = cleaned.chars().take(max_chars).collect();
+    if cleaned.chars().count() > max_chars {
+        out.push('…');
+    }
+    out
+}
+
+/// 将 WorkBuddy / DSH 工具调用转成简洁直观的中文实时进度文案。
+fn describe_tool_status(tool_name: &str, input: Option<&serde_json::Value>) -> String {
+    let lower = tool_name.trim().to_ascii_lowercase();
+    let get_str = |keys: &[&str]| -> Option<String> {
+        let obj = input?.as_object()?;
+        for k in keys {
+            if let Some(s) = obj.get(*k).and_then(|v| v.as_str()) {
+                let t = s.trim();
+                if !t.is_empty() {
+                    return Some(t.to_string());
+                }
+            }
+        }
+        None
+    };
+    if lower.contains("bash")
+        || lower.contains("pwsh")
+        || lower.contains("powershell")
+        || lower.contains("shell")
+        || lower.contains("exec")
+        || lower.contains("command")
+        || lower.contains("terminal")
+    {
+        if let Some(cmd) = get_str(&["command", "cmd", "script", "input"]) {
+            return format!("正在执行命令：{}", truncate_single_line(&cmd, 34));
+        }
+        return "正在执行命令…".into();
+    }
+    if lower.contains("read") || lower.contains("view") || lower == "cat" {
+        if let Some(p) = get_str(&["file_path", "path", "target_file", "file"]) {
+            let base = Path::new(&p)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(&p);
+            return format!("正在查看文件：{}", truncate_single_line(base, 28));
+        }
+        return "正在查看文件…".into();
+    }
+    if lower.contains("edit")
+        || lower.contains("write")
+        || lower.contains("replace")
+        || lower.contains("patch")
+        || lower.contains("create")
+    {
+        if let Some(p) = get_str(&["file_path", "path", "target_file", "file"]) {
+            let base = Path::new(&p)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(&p);
+            return format!("正在修改文件：{}", truncate_single_line(base, 28));
+        }
+        return "正在修改文件…".into();
+    }
+    if lower.contains("grep")
+        || lower.contains("glob")
+        || lower.contains("find")
+        || lower.contains("list")
+        || lower == "ls"
+        || lower.contains("search")
+    {
+        if lower.contains("web") || lower.contains("internet") {
+            return "正在联网检索资料…".into();
+        }
+        return "正在检索文件与代码…".into();
+    }
+    if lower.contains("web") || lower.contains("fetch") || lower.contains("browser") {
+        return "正在联网获取资料…".into();
+    }
+    if lower.is_empty() {
+        "正在执行操作…".into()
+    } else {
+        format!("正在调用 {}…", truncate_single_line(tool_name, 20))
+    }
+}
+
+/// 精简桌面 Agent 返回结果后再交给豆包全双工语音播报，降低二次生成延迟并避免念出大段代码块。
+fn compact_tool_result_for_voice(text: &str) -> String {
+    let mut out = String::new();
+    let mut in_code_block = false;
+    for raw_line in text.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.starts_with("```") {
+            in_code_block = !in_code_block;
+            continue;
+        }
+        if in_code_block || trimmed.is_empty() {
+            continue;
+        }
+        // 跳过纯 Markdown 表格分隔行
+        if trimmed.starts_with('|') && trimmed.chars().all(|c| matches!(c, '|' | '-' | ':' | ' ')) {
+            continue;
+        }
+        let cleaned = trimmed
+            .trim_start_matches('#')
+            .trim_start_matches('-')
+            .trim_start_matches('*')
+            .trim()
+            .replace("**", "")
+            .replace('`', "");
+        if cleaned.is_empty() {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(&cleaned);
+        if out.chars().count() >= 480 {
+            break;
+        }
+    }
+    let final_txt = if out.trim().is_empty() {
+        text.trim().to_string()
+    } else {
+        out
+    };
+    let chars: Vec<char> = final_txt.chars().collect();
+    if chars.len() > 480 {
+        let mut s: String = chars.into_iter().take(480).collect();
+        s.push('…');
+        s
+    } else {
+        final_txt
+    }
+}
+
+fn stable_string_hash(s: &str) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    s.hash(&mut h);
+    h.finish()
+}
+
+fn resolve_workbuddy_workspace(prof: &DshProviderProfile) -> Option<PathBuf> {
+    let ws = prof.workbuddy_workspace.trim();
+    if !ws.is_empty() && Path::new(ws).is_dir() {
+        return Some(PathBuf::from(ws));
+    }
+    std::env::var_os("USERPROFILE").map(PathBuf::from)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct WorkBuddyWorkerKey {
+    exe: String,
+    base_args: Vec<String>,
+    workspace: String,
+    permission_mode: String,
+    model: String,
+    system_prompt: String,
+    extra_dirs: Vec<String>,
+}
+
+struct WorkBuddyWorker {
+    key: WorkBuddyWorkerKey,
+    session_id: Option<String>,
+    child: Child,
+    child_pid: u32,
+    stdin: Option<ChildStdin>,
+    stdout: BufReader<ChildStdout>,
+    stderr_buf: Arc<Mutex<String>>,
+}
+
+impl Drop for WorkBuddyWorker {
+    fn drop(&mut self) {
+        self.stdin.take();
+        kill_process_tree(self.child_pid);
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl WorkBuddyWorker {
+    fn is_alive(&mut self) -> bool {
+        self.child.try_wait().ok().flatten().is_none()
+    }
+
+    fn spawn(
+        key: WorkBuddyWorkerKey,
+        resume_session_id: Option<&str>,
+    ) -> Result<Self, String> {
+        let mut args = key.base_args.clone();
+        args.extend([
+            "-p".into(),
+            "--input-format".into(),
+            "stream-json".into(),
+            "--output-format".into(),
+            "stream-json".into(),
+            "--include-partial-messages".into(),
+            "--verbose".into(),
+            "--permission-mode".into(),
+            key.permission_mode.clone(),
+        ]);
+        let resumed = resume_session_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if let Some(ref sid) = resumed {
+            args.push("--resume".into());
+            args.push(sid.clone());
+        }
+        if !key.model.is_empty() && !key.model.eq_ignore_ascii_case("auto") {
+            args.push("--model".into());
+            args.push(key.model.clone());
+        }
+        if !key.system_prompt.is_empty() {
+            args.push("--append-system-prompt".into());
+            args.push(key.system_prompt.clone());
+        }
+        for dir in &key.extra_dirs {
+            args.push("--add-dir".into());
+            args.push(dir.clone());
+        }
+
+        let mut cmd = Command::new(&key.exe);
+        cmd.args(&args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if !key.workspace.is_empty() && Path::new(&key.workspace).is_dir() {
+            cmd.current_dir(&key.workspace);
+        }
+        if let Some(wb_home) = workbuddy_home_dir() {
+            let s = wb_home.to_string_lossy().to_string();
+            cmd.env("USERPROFILE", &s)
+                .env("HOME", &s)
+                .env("WORKBUDDY_CONFIG_DIR", &s)
+                .env("CODEBUDDY_CONFIG_DIR", &s);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("启动 WorkBuddy 常驻 CLI 失败：{e}"))?;
+        let child_pid = child.id();
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| "WorkBuddy 常驻 CLI 缺少 stdin 管道".to_string())?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "WorkBuddy 常驻 CLI 缺少 stdout 管道".to_string())?;
+        let stderr_buf = Arc::new(Mutex::new(String::new()));
+        if let Some(stderr) = child.stderr.take() {
+            let buf_ref = stderr_buf.clone();
+            std::thread::Builder::new()
+                .name("daozai-wb-stderr".into())
+                .spawn(move || {
+                    let mut r = BufReader::new(stderr);
+                    let mut line = String::new();
+                    while r.read_line(&mut line).unwrap_or(0) > 0 {
+                        if let Ok(mut guard) = buf_ref.lock() {
+                            if guard.len() > 3072 {
+                                let keep = guard.len().saturating_sub(1536);
+                                let drain_at = guard
+                                    .char_indices()
+                                    .find(|(idx, _)| *idx >= keep)
+                                    .map(|(idx, _)| idx)
+                                    .unwrap_or(guard.len());
+                                guard.drain(..drain_at);
+                            }
+                            guard.push_str(&line);
+                        }
+                        line.clear();
+                    }
+                })
+                .ok();
+        }
+        Ok(Self {
+            key,
+            session_id: resumed,
+            child,
+            child_pid,
+            stdin: Some(stdin),
+            stdout: BufReader::new(stdout),
+            stderr_buf,
+        })
+    }
+}
+
+fn build_workbuddy_worker_key(
+    exe: &str,
+    base_args: &[String],
     prof: &DshProviderProfile,
-    system_prompt: &str,
+    stable_system_prompt: &str,
+    attached: &[PathBuf],
+) -> WorkBuddyWorkerKey {
+    let mut dirs: Vec<String> = Vec::new();
+    // 始终授权系统临时目录（剪贴板贴图默认存放在此），避免发图时被迫重启常驻进程
+    let tmp = std::env::temp_dir().to_string_lossy().to_string();
+    if !tmp.is_empty() {
+        dirs.push(tmp);
+    }
+    for f in attached {
+        if let Some(parent) = f.parent() {
+            let s = parent.to_string_lossy().to_string();
+            if !s.is_empty() && !dirs.contains(&s) {
+                dirs.push(s);
+            }
+        }
+    }
+    dirs.sort();
+    WorkBuddyWorkerKey {
+        exe: exe.to_string(),
+        base_args: base_args.to_vec(),
+        workspace: resolve_workbuddy_workspace(prof)
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_default(),
+        permission_mode: map_wb_permission(&prof.dsh_permission_mode).to_string(),
+        model: prof.workbuddy_model.trim().to_string(),
+        system_prompt: stable_system_prompt.to_string(),
+        extra_dirs: dirs,
+    }
+}
+
+fn prewarm_workbuddy_worker(
+    slot: &Arc<Mutex<Option<WorkBuddyWorker>>>,
+    prof: &DshProviderProfile,
+    stable_system_prompt: &str,
+    session_id: Option<&str>,
+) {
+    let Ok((exe, base_args)) = resolve_workbuddy_cmd(&prof.workbuddy_bin) else {
+        return;
+    };
+    let key = build_workbuddy_worker_key(&exe, &base_args, prof, stable_system_prompt, &[]);
+    let Ok(mut guard) = slot.try_lock() else {
+        return;
+    };
+    let want_sid = session_id.map(str::trim).filter(|s| !s.is_empty());
+    let reusable = guard.as_mut().is_some_and(|w| {
+        w.is_alive() && w.key == key && w.session_id.as_deref() == want_sid
+    });
+    if reusable {
+        return;
+    }
+    *guard = None;
+    if let Ok(worker) = WorkBuddyWorker::spawn(key, want_sid) {
+        *guard = Some(worker);
+    }
+}
+
+fn workbuddy_status_from_value(val: &serde_json::Value) -> Option<String> {
+    match val.get("type").and_then(|v| v.as_str()).unwrap_or("") {
+        "system" => match val.get("subtype").and_then(|v| v.as_str()).unwrap_or("") {
+            "init" => Some("正在分析指令…".into()),
+            _ => None,
+        },
+        "stream_event" => {
+            let ev = val.get("event")?;
+            if ev.get("type").and_then(|v| v.as_str()) == Some("content_block_start") {
+                let cb = ev.get("content_block")?;
+                match cb.get("type").and_then(|v| v.as_str()).unwrap_or("") {
+                    "thinking" => return Some("正在思考方案…".into()),
+                    "tool_use" => {
+                        let name = cb.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                        return Some(describe_tool_status(name, cb.get("input")));
+                    }
+                    _ => {}
+                }
+            }
+            None
+        }
+        "assistant" => {
+            let arr = val.pointer("/message/content").and_then(|v| v.as_array())?;
+            for item in arr.iter().rev() {
+                if item.get("type").and_then(|v| v.as_str()) == Some("tool_use") {
+                    let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                    return Some(describe_tool_status(name, item.get("input")));
+                }
+            }
+            None
+        }
+        "user" => {
+            let arr = val.pointer("/message/content").and_then(|v| v.as_array())?;
+            if arr
+                .iter()
+                .any(|item| item.get("type").and_then(|v| v.as_str()) == Some("tool_result"))
+            {
+                return Some("执行完成，正在整理回复…".into());
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn build_workbuddy_prompt_text(
+    history: &[ChatMsg],
     user_text: &str,
     attached: &[PathBuf],
+    include_prior_context: bool,
+) -> String {
+    let mut prompt_text = String::new();
+    if include_prior_context {
+        if let Some(ctx_block) =
+            build_prior_context_block(history, CLI_FALLBACK_HISTORY_MESSAGES, CLI_FALLBACK_HISTORY_CHARS)
+        {
+            prompt_text.push_str(&ctx_block);
+            prompt_text.push('\n');
+        }
+    }
+    if !attached.is_empty() {
+        prompt_text.push_str("【已上传附件文件，请直接读取并分析以下路径】\n");
+        for f in attached {
+            prompt_text.push_str(&format!("- {}\n", f.display()));
+        }
+        prompt_text.push('\n');
+    }
+    if user_text.is_empty() {
+        prompt_text.push_str("请查看并分析上面附加的文件。");
+    } else {
+        prompt_text.push_str(user_text);
+    }
+    prompt_text
+}
+
+/// 在常驻 WorkBuddy (`--input-format stream-json`) 进程上执行一轮对话：
+/// - 命中常驻热进程时 0ms 冷启动（实测 init 从 ~2520ms 降至 ~25-60ms）；
+/// - 实时推送工具/思考进度与增量文本，收到 `result` 即刻返回并保持进程温热待命。
+#[allow(clippy::too_many_arguments)]
+fn run_workbuddy_persistent_turn(
+    slot: &Arc<Mutex<Option<WorkBuddyWorker>>>,
+    exe: &str,
+    base_args: &[String],
+    prof: &DshProviderProfile,
+    stable_system_prompt: &str,
+    history: &[ChatMsg],
+    user_text: &str,
+    attached: &[PathBuf],
+    session_id: Option<&str>,
     cancel: &AtomicBool,
     child_pid_slot: &AtomicU32,
     tx: &mpsc::Sender<StreamEvent>,
     ctx: &egui::Context,
-) {
-    let (exe, mut args) = match resolve_workbuddy_cmd(&prof.workbuddy_bin) {
-        Ok(v) => v,
-        Err(e) => {
-            let _ = tx.send(StreamEvent::Error(e));
-            return;
-        }
+) -> (bool, String, bool) {
+    let key = build_workbuddy_worker_key(exe, base_args, prof, stable_system_prompt, attached);
+    let want_sid = session_id.map(str::trim).filter(|s| !s.is_empty());
+
+    let Ok(mut guard) = slot.lock() else {
+        return (false, "WorkBuddy 常驻锁异常".into(), false);
     };
+
+    // 检查是否可复用现有常驻热进程（支持 extra_dirs 超集匹配，避免临时无附件轮次误杀已有目录授权的热进程）
+    let mut reused_existing = false;
+    let can_reuse = guard.as_mut().is_some_and(|w| {
+        if !w.is_alive() {
+            return false;
+        }
+        let dirs_covered = key.extra_dirs.iter().all(|d| w.key.extra_dirs.contains(d));
+        let same_base = w.key.exe == key.exe
+            && w.key.base_args == key.base_args
+            && w.key.workspace == key.workspace
+            && w.key.permission_mode == key.permission_mode
+            && w.key.model == key.model
+            && w.key.system_prompt == key.system_prompt
+            && dirs_covered;
+        if !same_base {
+            return false;
+        }
+        match want_sid {
+            Some(sid) => w.session_id.as_deref() == Some(sid),
+            None => w.session_id.is_none(),
+        }
+    });
+    if can_reuse {
+        reused_existing = true;
+    } else {
+        *guard = None;
+        let _ = tx.send(StreamEvent::Status("正在启动 WorkBuddy 引擎…".into()));
+        ctx.request_repaint();
+        match WorkBuddyWorker::spawn(key, want_sid) {
+            Ok(w) => *guard = Some(w),
+            Err(e) => return (false, e, false),
+        }
+    }
+
+    let Some(worker) = guard.as_mut() else {
+        return (false, "WorkBuddy 常驻进程未就绪".into(), reused_existing);
+    };
+    if let Ok(mut eb) = worker.stderr_buf.lock() {
+        eb.clear();
+    }
+    child_pid_slot.store(worker.child_pid, Ordering::Release);
+    if cancel.load(Ordering::Relaxed) {
+        *guard = None;
+        child_pid_slot.store(0, Ordering::Release);
+        return (false, String::new(), reused_existing);
+    }
+
+    let prompt_text = build_workbuddy_prompt_text(history, user_text, attached, want_sid.is_none());
+    let payload = serde_json::json!({
+        "type": "user",
+        "message": {
+            "role": "user",
+            "content": prompt_text,
+        }
+    });
+    let write_ok = if let Some(stdin) = worker.stdin.as_mut() {
+        writeln!(stdin, "{payload}").and_then(|_| stdin.flush()).is_ok()
+    } else {
+        false
+    };
+    if !write_ok {
+        *guard = None;
+        child_pid_slot.store(0, Ordering::Release);
+        return (false, "向 WorkBuddy 常驻进程发送消息失败".into(), reused_existing);
+    }
+
+    let mut emitted = false;
+    let mut err_msg = String::new();
+    let mut sid_sent = false;
+    let mut got_result = false;
+    let mut line = String::new();
+
+    loop {
+        line.clear();
+        if cancel.load(Ordering::Relaxed) {
+            *guard = None;
+            child_pid_slot.store(0, Ordering::Release);
+            return (emitted, String::new(), reused_existing);
+        }
+        match worker.stdout.read_line(&mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        let t = line.trim();
+        if !t.starts_with('{') {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(t) else {
+            continue;
+        };
+        if let Some(sid) = extract_workbuddy_session_id(&val) {
+            worker.session_id = Some(sid.clone());
+            if !sid_sent {
+                sid_sent = true;
+                let _ = tx.send(StreamEvent::WorkBuddySessionId(sid));
+            }
+        }
+        if !emitted {
+            if let Some(st) = workbuddy_status_from_value(&val) {
+                let _ = tx.send(StreamEvent::Status(st));
+                ctx.request_repaint();
+            }
+        }
+        match val.get("type").and_then(|v| v.as_str()).unwrap_or("") {
+            "stream_event" => {
+                if let Some(txt) = val.pointer("/event/delta/text").and_then(|v| v.as_str()) {
+                    if !txt.is_empty() {
+                        emitted = true;
+                        let _ = tx.send(StreamEvent::Delta(txt.to_string()));
+                        ctx.request_repaint();
+                    }
+                }
+            }
+            "assistant" => {
+                if !emitted {
+                    if let Some(arr) = val.pointer("/message/content").and_then(|v| v.as_array()) {
+                        let mut buf = String::new();
+                        for item in arr {
+                            if item.get("type").and_then(|v| v.as_str()) == Some("text") {
+                                if let Some(s) = item.get("text").and_then(|v| v.as_str()) {
+                                    buf.push_str(s);
+                                }
+                            }
+                        }
+                        if !buf.trim().is_empty() {
+                            emitted = true;
+                            let _ = tx.send(StreamEvent::Delta(buf));
+                            ctx.request_repaint();
+                        }
+                    }
+                }
+            }
+            "result" => {
+                got_result = true;
+                if val.get("is_error").and_then(|v| v.as_bool()) == Some(true) {
+                    err_msg = val
+                        .get("result")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("WorkBuddy 执行失败")
+                        .to_string();
+                } else if !emitted {
+                    if let Some(res) = val.get("result").and_then(|v| v.as_str()) {
+                        if !res.is_empty() {
+                            emitted = true;
+                            let _ = tx.send(StreamEvent::Delta(res.to_string()));
+                            ctx.request_repaint();
+                        }
+                    }
+                }
+                break;
+            }
+            _ => {}
+        }
+    }
+
+    child_pid_slot.store(0, Ordering::Release);
+    if !got_result {
+        let stderr_tail = worker
+            .stderr_buf
+            .lock()
+            .ok()
+            .map(|g| g.trim().to_string())
+            .unwrap_or_default();
+        *guard = None;
+        if err_msg.is_empty() && !emitted && !cancel.load(Ordering::Relaxed) {
+            if !stderr_tail.is_empty() {
+                err_msg = format!(
+                    "WorkBuddy 常驻连接中断：{}",
+                    stderr_tail.chars().take(240).collect::<String>()
+                );
+            } else {
+                err_msg = "WorkBuddy 常驻连接中断".into();
+            }
+        }
+    }
+    (emitted, err_msg, reused_existing)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_workbuddy_once(
+    exe: &str,
+    base_args: &[String],
+    prof: &DshProviderProfile,
+    system_prompt: &str,
+    history: &[ChatMsg],
+    user_text: &str,
+    attached: &[PathBuf],
+    session_id: Option<&str>,
+    cancel: &AtomicBool,
+    child_pid_slot: &AtomicU32,
+    tx: &mpsc::Sender<StreamEvent>,
+    ctx: &egui::Context,
+) -> (bool, String) {
+    let mut args = base_args.to_vec();
+    let resumed = session_id.map(str::trim).filter(|s| !s.is_empty());
     args.extend([
         "-p".into(),
         "--output-format".into(),
@@ -3217,6 +4699,10 @@ fn stream_workbuddy(
         "--permission-mode".into(),
         map_wb_permission(&prof.dsh_permission_mode).into(),
     ]);
+    if let Some(sid) = resumed {
+        args.push("--resume".into());
+        args.push(sid.to_string());
+    }
     let wb_model = prof.workbuddy_model.trim();
     if !wb_model.is_empty() && !wb_model.eq_ignore_ascii_case("auto") {
         args.push("--model".into());
@@ -3240,6 +4726,14 @@ fn stream_workbuddy(
     }
 
     let mut prompt_text = String::new();
+    if resumed.is_none() {
+        if let Some(ctx_block) =
+            build_prior_context_block(history, CLI_FALLBACK_HISTORY_MESSAGES, CLI_FALLBACK_HISTORY_CHARS)
+        {
+            prompt_text.push_str(&ctx_block);
+            prompt_text.push('\n');
+        }
+    }
     if !attached.is_empty() {
         prompt_text.push_str("【已上传附件文件，请直接读取并分析以下路径】\n");
         for f in attached {
@@ -3253,7 +4747,7 @@ fn stream_workbuddy(
         prompt_text.push_str(user_text);
     }
 
-    let mut cmd = Command::new(&exe);
+    let mut cmd = Command::new(exe);
     cmd.args(&args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -3280,8 +4774,7 @@ fn stream_workbuddy(
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
-            let _ = tx.send(StreamEvent::Error(format!("启动 WorkBuddy CLI 失败：{e}")));
-            return;
+            return (false, format!("启动 WorkBuddy CLI 失败：{e}"));
         }
     };
     let child_pid = child.id();
@@ -3291,7 +4784,7 @@ fn stream_workbuddy(
         let _ = child.kill();
         let _ = child.wait();
         child_pid_slot.store(0, Ordering::Release);
-        return;
+        return (false, String::new());
     }
     // 独立线程排空 stderr，防止子进程输出超过 4KB 管道缓冲导致死锁
     let stderr_handle = child.stderr.take().map(|stderr| {
@@ -3315,6 +4808,7 @@ fn stream_workbuddy(
 
     let mut emitted = false;
     let mut err_msg = String::new();
+    let mut sid_sent = false;
     if let Some(stdout) = child.stdout.take() {
         let reader = BufReader::new(stdout);
         for line_res in reader.lines() {
@@ -3340,6 +4834,18 @@ fn stream_workbuddy(
             let Ok(val) = serde_json::from_str::<serde_json::Value>(t) else {
                 continue;
             };
+            if !sid_sent {
+                if let Some(sid) = extract_workbuddy_session_id(&val) {
+                    sid_sent = true;
+                    let _ = tx.send(StreamEvent::WorkBuddySessionId(sid));
+                }
+            }
+            if !emitted {
+                if let Some(st) = workbuddy_status_from_value(&val) {
+                    let _ = tx.send(StreamEvent::Status(st));
+                    ctx.request_repaint();
+                }
+            }
             match val.get("type").and_then(|v| v.as_str()).unwrap_or("") {
                 "stream_event" => {
                     if let Some(txt) = val
@@ -3350,6 +4856,29 @@ fn stream_workbuddy(
                             emitted = true;
                             let _ = tx.send(StreamEvent::Delta(txt.to_string()));
                             ctx.request_repaint();
+                        }
+                    }
+                }
+                "assistant" => {
+                    // 部分模型（如 deepseek-v4.1-flash 在工具看图后）可能把正文直接放在 assistant.message.content 块里
+                    if !emitted {
+                        if let Some(arr) = val
+                            .pointer("/message/content")
+                            .and_then(|v| v.as_array())
+                        {
+                            let mut buf = String::new();
+                            for item in arr {
+                                if item.get("type").and_then(|v| v.as_str()) == Some("text") {
+                                    if let Some(t) = item.get("text").and_then(|v| v.as_str()) {
+                                        buf.push_str(t);
+                                    }
+                                }
+                            }
+                            if !buf.trim().is_empty() {
+                                emitted = true;
+                                let _ = tx.send(StreamEvent::Delta(buf));
+                                ctx.request_repaint();
+                            }
                         }
                     }
                 }
@@ -3375,6 +4904,7 @@ fn stream_workbuddy(
         }
     }
     let status = child.wait().ok();
+    child_pid_slot.store(0, Ordering::Release);
     let stderr_text = stderr_handle
         .and_then(|h| h.join().ok())
         .unwrap_or_default();
@@ -3388,6 +4918,113 @@ fn stream_workbuddy(
             err_msg = format!("WorkBuddy CLI 退出异常：{}", trimmed.chars().take(240).collect::<String>());
         }
     }
+    (emitted, err_msg)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stream_workbuddy(
+    worker_slot: &Arc<Mutex<Option<WorkBuddyWorker>>>,
+    prof: &DshProviderProfile,
+    system_prompt: &str,
+    history: &[ChatMsg],
+    user_text: &str,
+    attached: &[PathBuf],
+    session_id: Option<&str>,
+    cancel: &AtomicBool,
+    child_pid_slot: &AtomicU32,
+    tx: &mpsc::Sender<StreamEvent>,
+    ctx: &egui::Context,
+) {
+    let (exe, base_args) = match resolve_workbuddy_cmd(&prof.workbuddy_bin) {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = tx.send(StreamEvent::Error(e));
+            return;
+        }
+    };
+    let (mut emitted, mut err_msg, reused_warm) = run_workbuddy_persistent_turn(
+        worker_slot,
+        &exe,
+        &base_args,
+        prof,
+        system_prompt,
+        history,
+        user_text,
+        attached,
+        session_id,
+        cancel,
+        child_pid_slot,
+        tx,
+        ctx,
+    );
+    // 若复用的热进程因超时/管道断开而未产出文本，自动以新常驻进程重试一次
+    if reused_warm && !emitted && !err_msg.is_empty() && !cancel.load(Ordering::Relaxed) {
+        let (retry_emitted, retry_err, _) = run_workbuddy_persistent_turn(
+            worker_slot,
+            &exe,
+            &base_args,
+            prof,
+            system_prompt,
+            history,
+            user_text,
+            attached,
+            session_id,
+            cancel,
+            child_pid_slot,
+            tx,
+            ctx,
+        );
+        emitted = retry_emitted;
+        err_msg = retry_err;
+    }
+    // 若复用的 WorkBuddy session 失效或不存在，自动新建会话并注入历史上下文无缝重试一次
+    if session_id.is_some_and(|s| !s.trim().is_empty())
+        && !emitted
+        && !err_msg.is_empty()
+        && !cancel.load(Ordering::Relaxed)
+    {
+        let _ = tx.send(StreamEvent::WorkBuddySessionId(String::new()));
+        let (retry_emitted, retry_err, _) = run_workbuddy_persistent_turn(
+            worker_slot,
+            &exe,
+            &base_args,
+            prof,
+            system_prompt,
+            history,
+            user_text,
+            attached,
+            None,
+            cancel,
+            child_pid_slot,
+            tx,
+            ctx,
+        );
+        emitted = retry_emitted;
+        err_msg = retry_err;
+    }
+    // 终极兜底：若当前 CLI 版本不支持 `--input-format stream-json`，自动回退一次性 `-p` 模式
+    if !emitted && !err_msg.is_empty() && !cancel.load(Ordering::Relaxed) {
+        let lower = err_msg.to_ascii_lowercase();
+        if lower.contains("input-format") || lower.contains("unknown option") {
+            let (fb_emitted, fb_err) = run_workbuddy_once(
+                &exe,
+                &base_args,
+                prof,
+                system_prompt,
+                history,
+                user_text,
+                attached,
+                session_id,
+                cancel,
+                child_pid_slot,
+                tx,
+                ctx,
+            );
+            emitted = fb_emitted;
+            err_msg = fb_err;
+        }
+    }
+    let _ = emitted;
     if !err_msg.is_empty() {
         let _ = tx.send(StreamEvent::Error(err_msg));
     } else {
@@ -3395,11 +5032,165 @@ fn stream_workbuddy(
     }
 }
 
+/// 独立并行看图通道（不占用主 WorkBuddy `--resume` 会话锁，即使后台正在跑长任务也能立刻看图并语音汇报）。
+fn run_parallel_vision_blocking(
+    prof: &DshProviderProfile,
+    question: &str,
+    attached: &[PathBuf],
+) -> Result<String, String> {
+    if prof.backend == "workbuddy" {
+        let (exe, mut args) = resolve_workbuddy_cmd(&prof.workbuddy_bin)?;
+        args.extend([
+            "-p".into(),
+            "--output-format".into(),
+            "stream-json".into(),
+            "--verbose".into(),
+            "--no-session-persistence".into(),
+            "--permission-mode".into(),
+            map_wb_permission(&prof.dsh_permission_mode).into(),
+        ]);
+        let wb_model = prof.workbuddy_model.trim();
+        if !wb_model.is_empty() && !wb_model.eq_ignore_ascii_case("auto") {
+            args.push("--model".into());
+            args.push(wb_model.to_string());
+        }
+        let mut added_dirs: Vec<PathBuf> = Vec::new();
+        for f in attached {
+            if let Some(parent) = f.parent() {
+                let pbuf = parent.to_path_buf();
+                if !added_dirs.contains(&pbuf) {
+                    added_dirs.push(pbuf.clone());
+                    args.push("--add-dir".into());
+                    args.push(pbuf.to_string_lossy().to_string());
+                }
+            }
+        }
+        let mut prompt = String::from("【已上传附件图片，请直接读取并简洁清晰地回答用户问题，适合直接口语播报】\n");
+        for f in attached {
+            prompt.push_str(&format!("- {}\n", f.display()));
+        }
+        prompt.push('\n');
+        prompt.push_str(question);
+
+        let mut cmd = Command::new(&exe);
+        cmd.args(&args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if let Some(wb_home) = workbuddy_home_dir() {
+            let s = wb_home.to_string_lossy().to_string();
+            cmd.env("USERPROFILE", &s)
+                .env("HOME", &s)
+                .env("WORKBUDDY_CONFIG_DIR", &s)
+                .env("CODEBUDDY_CONFIG_DIR", &s);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
+        let mut child = cmd.spawn().map_err(|e| format!("启动并行看图失败：{e}"))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(prompt.as_bytes());
+            let _ = stdin.write_all(b"\n");
+        }
+        let out = child.wait_with_output().map_err(|e| format!("等待看图结果失败：{e}"))?;
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let mut final_text = String::new();
+        let mut assistant_text = String::new();
+        for line in stdout.lines() {
+            let t = line.trim();
+            if !t.starts_with('{') {
+                continue;
+            }
+            let Ok(val) = serde_json::from_str::<serde_json::Value>(t) else {
+                continue;
+            };
+            match val.get("type").and_then(|v| v.as_str()).unwrap_or("") {
+                "assistant" => {
+                    if let Some(arr) = val.pointer("/message/content").and_then(|v| v.as_array()) {
+                        for item in arr {
+                            if item.get("type").and_then(|v| v.as_str()) == Some("text") {
+                                if let Some(s) = item.get("text").and_then(|v| v.as_str()) {
+                                    if !s.trim().is_empty() {
+                                        assistant_text = s.trim().to_string();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                "result" => {
+                    if val.get("is_error").and_then(|v| v.as_bool()) == Some(true) {
+                        let e = val
+                            .get("result")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("看图执行失败");
+                        return Err(e.to_string());
+                    }
+                    if let Some(res) = val.get("result").and_then(|v| v.as_str()) {
+                        if !res.trim().is_empty() {
+                            final_text = res.trim().to_string();
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !final_text.is_empty() {
+            return Ok(final_text);
+        }
+        if !assistant_text.is_empty() {
+            return Ok(assistant_text);
+        }
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if stderr.is_empty() {
+            "未能读取到图片分析结果，请重试".into()
+        } else {
+            format!("看图失败：{}", stderr.chars().take(160).collect::<String>())
+        });
+    }
+
+    // OpenAI 兼容或 DSH 回退多模态直连
+    let endpoint = normalize_chat_endpoint(&prof.base_url);
+    let model = prof.effective_model();
+    let content = build_multimodal_user_content(question, attached);
+    let body = serde_json::json!({
+        "model": model,
+        "messages": [
+            { "role": "system", "content": "请简洁清晰地描述并分析用户发来的图片内容，适合口语播报。" },
+            { "role": "user", "content": content }
+        ],
+        "stream": false,
+        "max_tokens": 800
+    });
+    let mut req = ureq::post(&endpoint)
+        .timeout(Duration::from_secs(45))
+        .set("Content-Type", "application/json");
+    if !prof.api_key.trim().is_empty() {
+        req = req.set("Authorization", &format!("Bearer {}", prof.api_key.trim()));
+    }
+    let resp = req
+        .send_string(&body.to_string())
+        .map_err(|e| format!("并行看图请求失败：{e}"))?;
+    let raw = resp
+        .into_string()
+        .map_err(|e| format!("读取看图响应失败：{e}"))?;
+    let val: serde_json::Value = serde_json::from_str(&raw)
+        .map_err(|e| format!("解析看图响应失败：{e}"))?;
+    val.pointer("/choices/0/message/content")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "模型未返回图片分析内容".into())
+}
+
 // ---- DeepSeek Harness (dsh) CLI 探测与流式执行 ----
 
 #[derive(Debug, PartialEq, Eq)]
 enum DshLineEvent {
     SessionId(String),
+    Status(String),
     Text(String),
     Final(String),
     Error(String),
@@ -3424,6 +5215,12 @@ fn parse_dsh_json_line(line: &str) -> DshLineEvent {
             }
             DshLineEvent::Ignore
         }
+        "thinking" => DshLineEvent::Status("正在思考方案…".into()),
+        "tool_call" => {
+            let name = val.get("tool").and_then(|v| v.as_str()).unwrap_or("");
+            DshLineEvent::Status(describe_tool_status(name, val.get("input")))
+        }
+        "tool_result" => DshLineEvent::Status("执行完成，正在整理回复…".into()),
         "text" => {
             if let Some(txt) = val.get("text").and_then(|v| v.as_str()) {
                 if !txt.is_empty() {
@@ -3441,7 +5238,8 @@ fn parse_dsh_json_line(line: &str) -> DshLineEvent {
             DshLineEvent::Ignore
         }
         "status" => {
-            if val.get("phase").and_then(|v| v.as_str()) == Some("turn_end")
+            let phase = val.get("phase").and_then(|v| v.as_str()).unwrap_or("");
+            if phase == "turn_end"
                 && val.pointer("/reason/kind").and_then(|v| v.as_str()) == Some("error")
             {
                 let msg = val
@@ -3450,6 +5248,13 @@ fn parse_dsh_json_line(line: &str) -> DshLineEvent {
                     .or_else(|| val.pointer("/reason/message").and_then(|v| v.as_str()))
                     .unwrap_or("DeepSeek Harness 执行失败");
                 return DshLineEvent::Error(msg.to_string());
+            }
+            if phase == "step_start" {
+                let step = val.get("step").and_then(|v| v.as_u64()).unwrap_or(1);
+                if step <= 1 {
+                    return DshLineEvent::Status("正在分析指令…".into());
+                }
+                return DshLineEvent::Status(format!("正在执行第 {step} 步…"));
             }
             DshLineEvent::Ignore
         }
@@ -3566,6 +5371,100 @@ fn resolve_dsh_cmd(custom: &str) -> Result<(PathBuf, Vec<String>, bool), String>
     Err("未找到本机 DeepSeek Harness CLI（dsh.cmd），请确认已安装 DeepSeek Harness 或在配置中填写 dsh_bin 路径".into())
 }
 
+fn apply_profile_api_key_fields(
+    m: &mut serde_json::Map<String, serde_json::Value>,
+    api_key: &str,
+    api_key_ref: &str,
+) {
+    let key = api_key.trim();
+    if !key.is_empty() {
+        m.insert("api_key".into(), key.to_string().into());
+    } else {
+        m.remove("api_key");
+    }
+    let key_ref = api_key_ref.trim();
+    if key_ref.is_empty() {
+        m.remove("api_key_ref");
+    } else {
+        m.insert("api_key_ref".into(), key_ref.to_string().into());
+    }
+}
+
+fn dsh_credentials_file_present() -> bool {
+    for env_key in ["USERPROFILE", "HOME"] {
+        if let Some(home) = std::env::var_os(env_key) {
+            let cred = PathBuf::from(home).join(".dsh").join(".credentials.yaml");
+            if cred.is_file() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn dsh_local_credentials_present() -> bool {
+    if std::env::var("DEEPSEEK_API_KEY")
+        .map(|v| !v.trim().is_empty())
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    dsh_credentials_file_present()
+}
+
+fn is_dsh_auth_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("authentication fails")
+        || lower.contains("missing_credential")
+        || lower.contains("invalid_api_key")
+        || lower.contains("unauthorized")
+        || (lower.contains("api key") && lower.contains("invalid"))
+        || lower.contains("http 401")
+        || lower.contains("http 403")
+}
+
+fn normalize_models_endpoint(api_url: &str) -> String {
+    let base = api_url.trim().trim_end_matches('/');
+    let base = base.strip_suffix("/chat/completions").unwrap_or(base);
+    if base.is_empty() {
+        "https://api.deepseek.com/v1/models".to_string()
+    } else if base.ends_with("/models") {
+        base.to_string()
+    } else if base.ends_with("/v1") || base.ends_with("/v4") {
+        format!("{base}/models")
+    } else {
+        format!("{base}/v1/models")
+    }
+}
+
+fn verify_dsh_api_key(api_url: &str, api_key: &str, timeout_secs: u64) -> Result<(), String> {
+    let endpoint = normalize_models_endpoint(api_url);
+    let req = ureq::get(&endpoint)
+        .timeout(Duration::from_secs(timeout_secs.clamp(5, 15)))
+        .set("Authorization", &format!("Bearer {}", api_key.trim()));
+    match req.call() {
+        Ok(_) => Ok(()),
+        Err(ureq::Error::Status(code, resp)) if code == 401 || code == 403 => {
+            let detail = resp.into_string().unwrap_or_default();
+            let short: String = detail.chars().take(120).collect();
+            let prefix_hint = if !api_key.trim().starts_with("sk-") {
+                "（缺少 sk- 前缀？）"
+            } else {
+                ""
+            };
+            Err(format!(
+                "所填 API Key 鉴权失败（HTTP {code}）{prefix_hint}：请填有效 Key 或清空以使用 Harness 本机凭据。{short}"
+            ))
+        }
+        Err(ureq::Error::Status(code, resp)) => {
+            let detail = resp.into_string().unwrap_or_default();
+            let short: String = detail.chars().take(120).collect();
+            Err(format!("API Key 校验异常（HTTP {code}）：{short}"))
+        }
+        Err(e) => Err(format!("校验 API Key 时网络连接失败：{e}")),
+    }
+}
+
 fn test_dsh_blocking(prof: &DshProviderProfile) -> Result<String, String> {
     let (exe, mut args, electron_node) = resolve_dsh_cmd(&prof.dsh_bin)?;
     args.push("--version".into());
@@ -3587,11 +5486,506 @@ fn test_dsh_blocking(prof: &DshProviderProfile) -> Result<String, String> {
         return Err(format!("DeepSeek Harness CLI 返回异常：{stderr}"));
     }
     let ver = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if prof.api_key.trim().is_empty() {
-        Ok(format!("已检测到本机 DeepSeek Harness（{ver}），将使用 Harness 本机凭据"))
+    let key = prof.api_key.trim();
+    if key.is_empty() {
+        if dsh_local_credentials_present() {
+            Ok(format!("已连接本机 DeepSeek Harness（{ver}），将使用 Harness 本机凭据"))
+        } else {
+            Err(format!(
+                "已检测到本机 DeepSeek Harness（{ver}），但未找到本机凭据；请填写有效 API Key 或先运行 dsh 登录"
+            ))
+        }
     } else {
-        Ok(format!("已连接本机 DeepSeek Harness（{ver}）"))
+        match verify_dsh_api_key(&prof.base_url, key, prof.timeout.min(15) as u64) {
+            Ok(()) => Ok(format!("已连接本机 DeepSeek Harness（{ver}），API Key 验证通过")),
+            Err(e) => Err(format!("本机 DeepSeek Harness（{ver}）可用，但{e}")),
+        }
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DshSdkWorkerKey {
+    exe: PathBuf,
+    base_args: Vec<String>,
+    electron_node: bool,
+    cwd: String,
+    permission_mode: String,
+    provider: String,
+    model: String,
+    reasoning_effort: String,
+    api_key_hash: u64,
+}
+
+struct DshSdkWorker {
+    key: DshSdkWorkerKey,
+    child: Child,
+    child_pid: u32,
+    stdin: Option<ChildStdin>,
+    stdout: BufReader<ChildStdout>,
+    loaded_sessions: HashSet<String>,
+    req_seq: u64,
+}
+
+impl Drop for DshSdkWorker {
+    fn drop(&mut self) {
+        self.stdin.take();
+        kill_process_tree(self.child_pid);
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl DshSdkWorker {
+    fn is_alive(&mut self) -> bool {
+        self.child.try_wait().ok().flatten().is_none()
+    }
+
+    fn next_req_id(&mut self, prefix: &str) -> String {
+        self.req_seq += 1;
+        format!("{prefix}-{}", self.req_seq)
+    }
+
+    fn send_rpc(&mut self, id: &str, method: &str, params: serde_json::Value) -> Result<(), String> {
+        let Some(stdin) = self.stdin.as_mut() else {
+            return Err("DSH SDK stdin 已关闭".into());
+        };
+        let frame = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params,
+        });
+        writeln!(stdin, "{frame}")
+            .and_then(|_| stdin.flush())
+            .map_err(|e| format!("写入 DSH SDK RPC 失败：{e}"))
+    }
+
+    fn read_until_response<F>(
+        &mut self,
+        req_id: &str,
+        cancel: Option<&AtomicBool>,
+        mut on_notif: F,
+    ) -> Result<serde_json::Value, String>
+    where
+        F: FnMut(&serde_json::Value),
+    {
+        let mut line = String::new();
+        loop {
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                return Err("__CANCELLED__".into());
+            }
+            line.clear();
+            match self.stdout.read_line(&mut line) {
+                Ok(0) => return Err("DSH SDK 进程已退出".into()),
+                Err(e) => return Err(format!("读取 DSH SDK 输出失败：{e}")),
+                Ok(_) => {}
+            }
+            let t = line.trim();
+            if !t.starts_with('{') {
+                continue;
+            }
+            let Ok(val) = serde_json::from_str::<serde_json::Value>(t) else {
+                continue;
+            };
+            if val.get("id").and_then(|v| v.as_str()) == Some(req_id) {
+                if let Some(err) = val.get("error") {
+                    let msg = err
+                        .get("message")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("DSH SDK RPC 错误");
+                    return Err(msg.to_string());
+                }
+                return Ok(val.get("result").cloned().unwrap_or(serde_json::Value::Null));
+            }
+            on_notif(&val);
+        }
+    }
+
+    fn spawn_and_init(key: DshSdkWorkerKey, api_key: &str) -> Result<Self, String> {
+        let mut args = key.base_args.clone();
+        args.extend(["--profile".into(), "sdk".into()]);
+        let mut cmd = Command::new(&key.exe);
+        cmd.args(&args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if !key.cwd.is_empty() && Path::new(&key.cwd).is_dir() {
+            cmd.current_dir(&key.cwd);
+        }
+        cmd.env("DSH_PERMISSION_MODE", &key.permission_mode);
+        if key.electron_node {
+            cmd.env("ELECTRON_RUN_AS_NODE", "1");
+        }
+        if key.provider == "deepseek-official" && !api_key.trim().is_empty() {
+            cmd.env("DEEPSEEK_API_KEY", api_key.trim());
+        } else if key.provider == "deepseek-account" {
+            cmd.env_remove("DEEPSEEK_API_KEY");
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("启动 DSH SDK 常驻进程失败：{e}"))?;
+        let child_pid = child.id();
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| "DSH SDK 缺少 stdin".to_string())?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "DSH SDK 缺少 stdout".to_string())?;
+        if let Some(stderr) = child.stderr.take() {
+            std::thread::Builder::new()
+                .name("daozai-dsh-sdk-stderr".into())
+                .spawn(move || {
+                    let mut r = BufReader::new(stderr);
+                    let mut sink = String::new();
+                    while r.read_line(&mut sink).unwrap_or(0) > 0 {
+                        sink.clear();
+                    }
+                })
+                .ok();
+        }
+        let mut worker = Self {
+            key: key.clone(),
+            child,
+            child_pid,
+            stdin: Some(stdin),
+            stdout: BufReader::new(stdout),
+            loaded_sessions: HashSet::new(),
+            req_seq: 0,
+        };
+        let init_id = worker.next_req_id("init");
+        let cwd_str = if key.cwd.is_empty() {
+            std::env::current_dir()
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_else(|_| ".".into())
+        } else {
+            key.cwd.clone()
+        };
+        let mut init_params = serde_json::json!({
+            "cwd": cwd_str,
+            "provider": key.provider,
+            "model": key.model,
+        });
+        if !key.reasoning_effort.is_empty() {
+            init_params["reasoningEffort"] = serde_json::Value::String(key.reasoning_effort.clone());
+        }
+        worker.send_rpc(&init_id, "initialize", init_params)?;
+        worker.read_until_response(&init_id, None, |_| {})?;
+        Ok(worker)
+    }
+}
+
+fn normalize_dsh_sdk_model(model: &str) -> String {
+    let m = model.trim();
+    if m.is_empty()
+        || m.eq_ignore_ascii_case("auto")
+        || m.eq_ignore_ascii_case("deepseek-v4-flash")
+        || m.eq_ignore_ascii_case("deepseek-v4.1-flash")
+    {
+        "deepseek-flash".into()
+    } else {
+        m.to_string()
+    }
+}
+
+fn build_dsh_sdk_worker_key(
+    exe: &Path,
+    base_args: &[String],
+    electron_node: bool,
+    prof: &DshProviderProfile,
+    provider: &str,
+    voice_active: bool,
+) -> DshSdkWorkerKey {
+    let cwd = resolve_dsh_workspace(&prof.dsh_workspace)
+        .or_else(|| std::env::current_dir().ok())
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let api_key_hash = if provider == "deepseek-official" {
+        stable_string_hash(prof.api_key.trim())
+    } else {
+        0
+    };
+    DshSdkWorkerKey {
+        exe: exe.to_path_buf(),
+        base_args: base_args.to_vec(),
+        electron_node,
+        cwd,
+        permission_mode: normalize_dsh_permission_mode(&prof.dsh_permission_mode).to_string(),
+        provider: provider.to_string(),
+        model: normalize_dsh_sdk_model(&prof.model),
+        reasoning_effort: if voice_active { "low".into() } else { "medium".into() },
+        api_key_hash,
+    }
+}
+
+fn dsh_desktop_prefers_account() -> bool {
+    for env_key in ["USERPROFILE", "HOME"] {
+        if let Some(home) = std::env::var_os(env_key) {
+            let patch = PathBuf::from(home)
+                .join(".dsh")
+                .join("profiles")
+                .join("desktop")
+                .join("cordis.patch.yml");
+            if let Ok(raw) = std::fs::read_to_string(patch) {
+                if raw.contains("provider: deepseek-account") {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn dsh_primary_sdk_provider(prof: &DshProviderProfile) -> &'static str {
+    if prof.api_key.trim().is_empty() || dsh_desktop_prefers_account() {
+        "deepseek-account"
+    } else {
+        "deepseek-official"
+    }
+}
+
+fn prewarm_dsh_sdk_worker(
+    slot: &Arc<Mutex<Option<DshSdkWorker>>>,
+    prof: &DshProviderProfile,
+    voice_active: bool,
+) {
+    let Ok((exe, base_args, electron_node)) = resolve_dsh_cmd(&prof.dsh_bin) else {
+        return;
+    };
+    let provider = dsh_primary_sdk_provider(prof);
+    let key = build_dsh_sdk_worker_key(&exe, &base_args, electron_node, prof, provider, voice_active);
+    let Ok(mut guard) = slot.try_lock() else {
+        return;
+    };
+    if guard.as_mut().is_some_and(|w| w.is_alive() && w.key == key) {
+        return;
+    }
+    *guard = None;
+    if let Ok(worker) = DshSdkWorker::spawn_and_init(key, prof.api_key.trim()) {
+        *guard = Some(worker);
+    }
+}
+
+fn is_dsh_quota_or_auth_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    is_dsh_auth_error(msg)
+        || lower.contains("insufficient balance")
+        || lower.contains("quota")
+        || lower.contains("402")
+}
+
+/// 在常驻 `dsh --profile sdk` JSON-RPC 进程上执行一轮对话（热进程 0ms 冷启动，实时推送工具进度与回复）。
+#[allow(clippy::too_many_arguments)]
+fn run_dsh_sdk_turn(
+    slot: &Arc<Mutex<Option<DshSdkWorker>>>,
+    exe: &Path,
+    base_args: &[String],
+    electron_node: bool,
+    prof: &DshProviderProfile,
+    provider: &str,
+    voice_active: bool,
+    system_prompt: &str,
+    history: &[ChatMsg],
+    user_text: &str,
+    attached: &[PathBuf],
+    session_id: Option<&str>,
+    cancel: &AtomicBool,
+    child_pid_slot: &AtomicU32,
+    tx: &mpsc::Sender<StreamEvent>,
+    ctx: &egui::Context,
+) -> Result<(bool, String), String> {
+    let key = build_dsh_sdk_worker_key(exe, base_args, electron_node, prof, provider, voice_active);
+    let Ok(mut guard) = slot.lock() else {
+        return Err("DSH SDK 常驻锁异常".into());
+    };
+    let reusable = guard.as_mut().is_some_and(|w| w.is_alive() && w.key == key);
+    if !reusable {
+        *guard = None;
+        let _ = tx.send(StreamEvent::Status("正在启动 DeepSeek Harness 引擎…".into()));
+        ctx.request_repaint();
+        let worker = DshSdkWorker::spawn_and_init(key, prof.api_key.trim())?;
+        *guard = Some(worker);
+    }
+    let Some(worker) = guard.as_mut() else {
+        return Err("DSH SDK 常驻进程未就绪".into());
+    };
+    child_pid_slot.store(worker.child_pid, Ordering::Release);
+    if cancel.load(Ordering::Relaxed) {
+        *guard = None;
+        child_pid_slot.store(0, Ordering::Release);
+        return Ok((false, String::new()));
+    }
+
+    let mut resumed_ok = false;
+    let sid = if let Some(existing) = session_id.map(str::trim).filter(|s| !s.is_empty()) {
+        if worker.loaded_sessions.contains(existing) {
+            resumed_ok = true;
+            existing.to_string()
+        } else {
+            let rid = worker.next_req_id("resume");
+            if worker
+                .send_rpc(&rid, "session/resume", serde_json::json!({ "sessionId": existing }))
+                .is_ok()
+                && worker.read_until_response(&rid, Some(cancel), |_| {}).is_ok()
+            {
+                worker.loaded_sessions.insert(existing.to_string());
+                resumed_ok = true;
+                existing.to_string()
+            } else {
+                format!("session-daozai-{}", chrono::Utc::now().timestamp_millis())
+            }
+        }
+    } else {
+        format!("session-daozai-{}", chrono::Utc::now().timestamp_millis())
+    };
+    let _ = tx.send(StreamEvent::SessionId(sid.clone()));
+
+    let mut prompt_text = String::new();
+    if !resumed_ok {
+        if !system_prompt.trim().is_empty() {
+            prompt_text.push_str("【角色与对话要求】\n");
+            prompt_text.push_str(system_prompt.trim());
+            prompt_text.push_str("\n\n");
+        }
+        if let Some(ctx_block) =
+            build_prior_context_block(history, CLI_FALLBACK_HISTORY_MESSAGES, CLI_FALLBACK_HISTORY_CHARS)
+        {
+            prompt_text.push_str(&ctx_block);
+            prompt_text.push('\n');
+        }
+    }
+    if !attached.is_empty() {
+        prompt_text.push_str("【已上传附件文件，请直接读取并分析以下路径】\n");
+        for f in attached {
+            prompt_text.push_str(&format!("- {}\n", f.display()));
+        }
+        prompt_text.push('\n');
+    }
+    if user_text.trim().is_empty() {
+        prompt_text.push_str("请查看并分析上面附加的文件。");
+    } else {
+        prompt_text.push_str(user_text);
+    }
+
+    let pid = worker.next_req_id("prompt");
+    if let Err(e) = worker.send_rpc(
+        &pid,
+        "session/prompt",
+        serde_json::json!({
+            "sessionId": sid,
+            "contentBlocks": [{ "type": "text", "text": prompt_text }],
+        }),
+    ) {
+        *guard = None;
+        child_pid_slot.store(0, Ordering::Release);
+        return Err(e);
+    }
+    if let Err(e) = worker.read_until_response(&pid, Some(cancel), |_| {}) {
+        *guard = None;
+        child_pid_slot.store(0, Ordering::Release);
+        if e == "__CANCELLED__" {
+            return Ok((false, String::new()));
+        }
+        return Err(e);
+    }
+    worker.loaded_sessions.insert(sid.clone());
+
+    let wid = worker.next_req_id("wait");
+    if let Err(e) = worker.send_rpc(&wid, "session/wait", serde_json::json!({ "sessionId": sid })) {
+        *guard = None;
+        child_pid_slot.store(0, Ordering::Release);
+        return Err(e);
+    }
+
+    let mut emitted = false;
+    let mut err_msg = String::new();
+    let wait_res = worker.read_until_response(&wid, Some(cancel), |notif| {
+        if notif.get("method").and_then(|v| v.as_str()) != Some("session.event") {
+            return;
+        }
+        let Some(ev) = notif.pointer("/params/event") else {
+            return;
+        };
+        match ev.get("type").and_then(|v| v.as_str()).unwrap_or("") {
+            "step/start" => {
+                if !emitted {
+                    let step = ev.pointer("/data/step").and_then(|v| v.as_u64()).unwrap_or(1);
+                    let msg = if step <= 1 {
+                        "正在分析指令…".to_string()
+                    } else {
+                        format!("正在执行第 {step} 步…")
+                    };
+                    let _ = tx.send(StreamEvent::Status(msg));
+                    ctx.request_repaint();
+                }
+            }
+            "tool/call" => {
+                if !emitted {
+                    let name = ev.pointer("/data/name").and_then(|v| v.as_str()).unwrap_or("");
+                    let raw_args = ev.pointer("/data/arguments").and_then(|v| v.as_str()).unwrap_or("");
+                    let parsed = serde_json::from_str::<serde_json::Value>(raw_args).ok();
+                    let _ = tx.send(StreamEvent::Status(describe_tool_status(name, parsed.as_ref())));
+                    ctx.request_repaint();
+                }
+            }
+            "tool/result" => {
+                if !emitted {
+                    let _ = tx.send(StreamEvent::Status("执行完成，正在整理回复…".into()));
+                    ctx.request_repaint();
+                }
+            }
+            "assistant/message" => {
+                if let Some(arr) = ev.pointer("/data/message/content").and_then(|v| v.as_array()) {
+                    for block in arr {
+                        if block.get("type").and_then(|v| v.as_str()) == Some("text") {
+                            if let Some(t) = block.get("text").and_then(|v| v.as_str()) {
+                                if !t.is_empty() {
+                                    emitted = true;
+                                    let _ = tx.send(StreamEvent::Delta(t.to_string()));
+                                    ctx.request_repaint();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            "turn/end" => {
+                if ev.pointer("/data/reason/kind").and_then(|v| v.as_str()) == Some("error") {
+                    let msg = ev
+                        .pointer("/data/reason/error/message")
+                        .and_then(|v| v.as_str())
+                        .or_else(|| ev.pointer("/data/reason/message").and_then(|v| v.as_str()))
+                        .unwrap_or("DeepSeek Harness 执行失败");
+                    err_msg = msg.to_string();
+                }
+            }
+            _ => {}
+        }
+    });
+    child_pid_slot.store(0, Ordering::Release);
+    if let Err(e) = wait_res {
+        *guard = None;
+        if e == "__CANCELLED__" {
+            return Ok((emitted, String::new()));
+        }
+        if err_msg.is_empty() {
+            err_msg = e;
+        }
+    }
+    Ok((emitted, err_msg))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DshAuthMode {
+    UseProfileKey,
+    InheritEnv,
+    ForceLocalCredentials,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3600,7 +5994,9 @@ fn run_dsh_once(
     base_args: &[String],
     electron_node: bool,
     prof: &DshProviderProfile,
+    auth_mode: DshAuthMode,
     system_prompt: &str,
+    history: &[ChatMsg],
     user_text: &str,
     attached: &[PathBuf],
     session_id: Option<&str>,
@@ -3619,11 +6015,19 @@ fn run_dsh_once(
     args.push("-".into());
 
     let mut prompt_text = String::new();
-    // 仅在新建会话时带入角色/系统提示词，避免续聊时重复拼接
-    if resumed.is_none() && !system_prompt.trim().is_empty() {
-        prompt_text.push_str("【角色与对话要求】\n");
-        prompt_text.push_str(system_prompt.trim());
-        prompt_text.push_str("\n\n");
+    // 仅在新建会话时带入角色/系统提示词以及历史上下文兜底，避免续聊时重复拼接
+    if resumed.is_none() {
+        if !system_prompt.trim().is_empty() {
+            prompt_text.push_str("【角色与对话要求】\n");
+            prompt_text.push_str(system_prompt.trim());
+            prompt_text.push_str("\n\n");
+        }
+        if let Some(ctx_block) =
+            build_prior_context_block(history, CLI_FALLBACK_HISTORY_MESSAGES, CLI_FALLBACK_HISTORY_CHARS)
+        {
+            prompt_text.push_str(&ctx_block);
+            prompt_text.push('\n');
+        }
     }
     if !attached.is_empty() {
         prompt_text.push_str("【已上传附件文件，请直接读取并分析以下路径】\n");
@@ -3653,8 +6057,15 @@ fn run_dsh_once(
     if electron_node {
         cmd.env("ELECTRON_RUN_AS_NODE", "1");
     }
-    if !prof.api_key.trim().is_empty() {
-        cmd.env("DEEPSEEK_API_KEY", prof.api_key.trim());
+    match auth_mode {
+        DshAuthMode::UseProfileKey if !prof.api_key.trim().is_empty() => {
+            cmd.env("DEEPSEEK_API_KEY", prof.api_key.trim());
+        }
+        DshAuthMode::ForceLocalCredentials => {
+            // 鉴权失败回退本机凭据文件时清除环境变量覆盖，让 DSH 使用 ~/.dsh/.credentials.yaml
+            cmd.env_remove("DEEPSEEK_API_KEY");
+        }
+        _ => {}
     }
     #[cfg(windows)]
     {
@@ -3711,6 +6122,12 @@ fn run_dsh_once(
                 DshLineEvent::SessionId(sid) => {
                     let _ = tx.send(StreamEvent::SessionId(sid));
                 }
+                DshLineEvent::Status(st) => {
+                    if !emitted {
+                        let _ = tx.send(StreamEvent::Status(st));
+                        ctx.request_repaint();
+                    }
+                }
                 DshLineEvent::Text(txt) => {
                     emitted = true;
                     let _ = tx.send(StreamEvent::Delta(txt));
@@ -3753,11 +6170,14 @@ fn run_dsh_once(
 
 #[allow(clippy::too_many_arguments)]
 fn stream_dsh(
+    worker_slot: &Arc<Mutex<Option<DshSdkWorker>>>,
     prof: &DshProviderProfile,
     system_prompt: &str,
+    history: &[ChatMsg],
     user_text: &str,
     attached: &[PathBuf],
     session_id: Option<&str>,
+    voice_active: bool,
     cancel: &AtomicBool,
     child_pid_slot: &AtomicU32,
     tx: &mpsc::Sender<StreamEvent>,
@@ -3770,12 +6190,83 @@ fn stream_dsh(
             return;
         }
     };
+
+    // 1) 优先走常驻 `dsh --profile sdk` JSON-RPC 引擎（0ms 冷启动 + 实时工具进度 + 语音模式低思考延迟）
+    let primary_provider = dsh_primary_sdk_provider(prof);
+    if let Ok((mut sdk_emitted, mut sdk_err)) = run_dsh_sdk_turn(
+        worker_slot,
+        &exe,
+        &base_args,
+        electron_node,
+        prof,
+        primary_provider,
+        voice_active,
+        system_prompt,
+        history,
+        user_text,
+        attached,
+        session_id,
+        cancel,
+        child_pid_slot,
+        tx,
+        ctx,
+    ) {
+        if !sdk_emitted
+            && !sdk_err.is_empty()
+            && !cancel.load(Ordering::Relaxed)
+            && is_dsh_quota_or_auth_error(&sdk_err)
+        {
+            let alt_provider = if primary_provider == "deepseek-official" {
+                "deepseek-account"
+            } else {
+                "deepseek-official"
+            };
+            if let Ok((alt_emitted, alt_err)) = run_dsh_sdk_turn(
+                worker_slot,
+                &exe,
+                &base_args,
+                electron_node,
+                prof,
+                alt_provider,
+                voice_active,
+                system_prompt,
+                history,
+                user_text,
+                attached,
+                session_id,
+                cancel,
+                child_pid_slot,
+                tx,
+                ctx,
+            ) {
+                sdk_emitted = alt_emitted;
+                sdk_err = alt_err;
+            }
+        }
+        if sdk_emitted || cancel.load(Ordering::Relaxed) {
+            let _ = tx.send(StreamEvent::Done);
+            return;
+        }
+        if !sdk_err.is_empty() && is_dsh_quota_or_auth_error(&sdk_err) {
+            let _ = tx.send(StreamEvent::Error(sdk_err));
+            return;
+        }
+        // 其他 SDK 异常则无缝回退一次性 headless 模式
+    }
+
+    let mut auth_mode = if !prof.api_key.trim().is_empty() {
+        DshAuthMode::UseProfileKey
+    } else {
+        DshAuthMode::InheritEnv
+    };
     let (mut emitted, mut err_msg) = run_dsh_once(
         &exe,
         &base_args,
         electron_node,
         prof,
+        auth_mode,
         system_prompt,
+        history,
         user_text,
         attached,
         session_id,
@@ -3784,7 +6275,34 @@ fn stream_dsh(
         tx,
         ctx,
     );
-    // 若复用的 session 正被其他写句柄占用或失效，自动新建一个 DSH session 无缝重试一次
+    // 若手动填写的 API Key 鉴权失败，且本机存在 DeepSeek Harness 凭据文件，自动回退本机凭据无缝重试一次
+    if auth_mode == DshAuthMode::UseProfileKey
+        && !emitted
+        && !cancel.load(Ordering::Relaxed)
+        && is_dsh_auth_error(&err_msg)
+        && dsh_credentials_file_present()
+    {
+        auth_mode = DshAuthMode::ForceLocalCredentials;
+        let (retry_emitted, retry_err) = run_dsh_once(
+            &exe,
+            &base_args,
+            electron_node,
+            prof,
+            auth_mode,
+            system_prompt,
+            history,
+            user_text,
+            attached,
+            session_id,
+            cancel,
+            child_pid_slot,
+            tx,
+            ctx,
+        );
+        emitted = retry_emitted;
+        err_msg = retry_err;
+    }
+    // 若复用的 session 正被其他写句柄占用或失效，自动新建一个 DSH session 无缝重试一次（并注入前文上下文）
     if session_id.is_some_and(|s| !s.trim().is_empty())
         && !emitted
         && !cancel.load(Ordering::Relaxed)
@@ -3795,7 +6313,9 @@ fn stream_dsh(
             &base_args,
             electron_node,
             prof,
+            auth_mode,
             system_prompt,
+            history,
             user_text,
             attached,
             None,
@@ -3809,6 +6329,11 @@ fn stream_dsh(
     }
     let _ = emitted;
     if !err_msg.is_empty() {
+        if is_dsh_auth_error(&err_msg) {
+            err_msg = format!(
+                "{err_msg}\n提示：请到「岛仔设置 → AI 对话」清空 API Key 以使用 DeepSeek Harness 本机凭据，或填写有效的 sk-... 密钥。"
+            );
+        }
         let _ = tx.send(StreamEvent::Error(err_msg));
     } else {
         let _ = tx.send(StreamEvent::Done);
@@ -3888,10 +6413,7 @@ fn stream_openai_compatible(
     if !system_prompt.is_empty() {
         msgs.push(serde_json::json!({ "role": "system", "content": system_prompt }));
     }
-    let filtered: Vec<&ChatMsg> = history
-        .iter()
-        .filter(|m| (m.role == "user" || m.role == "assistant") && !m.content.is_empty())
-        .collect();
+    let filtered = trim_openai_history(history, OPENAI_HISTORY_MESSAGES, OPENAI_HISTORY_CHARS);
     let last_idx = filtered.len().saturating_sub(1);
     for (i, m) in filtered.iter().enumerate() {
         if i == last_idx && m.role == "user" && !attached.is_empty() {
@@ -4579,18 +7101,77 @@ fn read_cached_workbuddy_models() -> Vec<WorkBuddyModel> {
     best_models
 }
 
-/// 尝试从 Windows 剪贴板读取截图（BMP/DIB）并存为临时 PNG，供 Ctrl+V 粘贴发图。
 #[cfg(windows)]
-fn try_paste_clipboard_image() -> Option<PathBuf> {
-    let bytes: Vec<u8> = clipboard_win::get_clipboard(clipboard_win::formats::Bitmap).ok()?;
-    let rgba = decode_bmp_to_rgba(&bytes)?;
-    let home = std::env::var_os("USERPROFILE")?;
+fn is_os_ctrl_v_down() -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+    unsafe {
+        let ctrl = (GetAsyncKeyState(0x11) as u16) & 0x8000 != 0; // VK_CONTROL
+        let v = (GetAsyncKeyState(0x56) as u16) & 0x8000 != 0; // 'V'
+        ctrl && v
+    }
+}
+
+#[cfg(not(windows))]
+fn is_os_ctrl_v_down() -> bool {
+    false
+}
+
+/// 尝试从 Windows 剪贴板读取复制的文件列表（资源管理器 Ctrl+C）、原生 PNG 截图（含 PixPin / Qt / Win+Shift+S）或 BMP/DIB 截图，
+/// 存为临时图片路径供 Ctrl+V 粘贴发图（打字与语音通话模式均可用）。
+#[cfg(windows)]
+fn try_paste_clipboard_attachments() -> Vec<PathBuf> {
+    // 1. 优先识别在资源管理器 / 桌面 Ctrl+C 复制的文件（图片或文档）以及 PixPin 的 CF_HDROP
+    if let Ok(files) = clipboard_win::get_clipboard::<Vec<String>, _>(clipboard_win::formats::FileList)
+    {
+        let valid: Vec<PathBuf> = files
+            .into_iter()
+            .map(PathBuf::from)
+            .filter(|p| p.is_file())
+            .collect();
+        if !valid.is_empty() {
+            return valid;
+        }
+    }
+
+    let Some(home) = std::env::var_os("USERPROFILE") else {
+        return Vec::new();
+    };
     let dir = PathBuf::from(home).join(".dsh-pet").join("workbuddy-images");
     let _ = std::fs::create_dir_all(&dir);
     let ts = chrono::Utc::now().timestamp_millis();
-    let out = dir.join(format!("clip-{ts}.png"));
-    rgba.save(&out).ok()?;
-    Some(out)
+
+    // 2. 原生 PNG 剪贴板格式（Win+Shift+S、Snipaste、PixPin Qt MIME、微信/QQ、浏览器复制图片）
+    for fmt_name in [
+        "PNG",
+        "application/x-qt-windows-mime;value=\"PNG\"",
+        "image/png",
+    ] {
+        if let Some(png_fmt) = clipboard_win::register_format(fmt_name) {
+            if let Ok(_clip) = clipboard_win::Clipboard::new_attempts(5) {
+                let mut png_bytes = Vec::new();
+                if clipboard_win::raw::get_vec(png_fmt.get(), &mut png_bytes).is_ok()
+                    && png_bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+                {
+                    let out = dir.join(format!("clip-{ts}.png"));
+                    if std::fs::write(&out, &png_bytes).is_ok() {
+                        return vec![out];
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. 回退标准 Windows Bitmap/DIB 剪贴板格式（支持 24/32 位 BI_RGB 与 BI_BITFIELDS）
+    if let Ok(bytes) = clipboard_win::get_clipboard::<Vec<u8>, _>(clipboard_win::formats::Bitmap) {
+        if let Some(rgba) = decode_bmp_to_rgba(&bytes) {
+            let out = dir.join(format!("clip-{ts}.png"));
+            if rgba.save(&out).is_ok() {
+                return vec![out];
+            }
+        }
+    }
+
+    Vec::new()
 }
 
 #[cfg(windows)]
@@ -4600,10 +7181,16 @@ fn decode_bmp_to_rgba(bytes: &[u8]) -> Option<image::RgbaImage> {
         return None;
     }
     let pixel_offset = u32::from_le_bytes(bytes[10..14].try_into().ok()?) as usize;
+    let dib_header_size = u32::from_le_bytes(bytes[14..18].try_into().ok()?) as usize;
     let width = i32::from_le_bytes(bytes[18..22].try_into().ok()?);
     let height_raw = i32::from_le_bytes(bytes[22..26].try_into().ok()?);
     let bpp = u16::from_le_bytes(bytes[28..30].try_into().ok()?);
+    let compression = u32::from_le_bytes(bytes[30..34].try_into().ok()?);
     if width <= 0 || height_raw == 0 || (bpp != 24 && bpp != 32) {
+        return None;
+    }
+    // 0 = BI_RGB, 3 = BI_BITFIELDS
+    if compression != 0 && compression != 3 {
         return None;
     }
     let w = width as u32;
@@ -4614,15 +7201,52 @@ fn decode_bmp_to_rgba(bytes: &[u8]) -> Option<image::RgbaImage> {
     if pixel_offset + row_stride * (h as usize) > bytes.len() {
         return None;
     }
+
+    // BI_BITFIELDS 32 位按位掩码提取 RGB（兼容 Win11 截图工具与部分浏览器）
+    let bitfields = if compression == 3 && bpp == 32 && bytes.len() >= 14 + dib_header_size.min(52) && bytes.len() >= 66 {
+        let mask_off = if dib_header_size >= 52 { 14 + 40 } else { 14 + dib_header_size };
+        if mask_off + 12 <= bytes.len() {
+            let r_m = u32::from_le_bytes(bytes[mask_off..mask_off + 4].try_into().ok()?);
+            let g_m = u32::from_le_bytes(bytes[mask_off + 4..mask_off + 8].try_into().ok()?);
+            let b_m = u32::from_le_bytes(bytes[mask_off + 8..mask_off + 12].try_into().ok()?);
+            if r_m != 0 && g_m != 0 && b_m != 0 {
+                Some((r_m, g_m, b_m))
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let extract_channel = |px: u32, mask: u32| -> u8 {
+        let shift = mask.trailing_zeros();
+        let max_v = mask >> shift;
+        if max_v == 0 {
+            return 0;
+        }
+        let raw = (px & mask) >> shift;
+        ((raw * 255 + max_v / 2) / max_v).min(255) as u8
+    };
+
     let mut out = image::RgbaImage::new(w, h);
     for y in 0..h {
         let src_y = if top_down { y } else { h - 1 - y } as usize;
         let row = &bytes[pixel_offset + src_y * row_stride..];
         for x in 0..w {
             let off = (x as usize) * bpp_bytes;
-            let b = row[off];
-            let g = row[off + 1];
-            let r = row[off + 2];
+            let (r, g, b) = if let Some((r_m, g_m, b_m)) = bitfields {
+                let px = u32::from_le_bytes([row[off], row[off + 1], row[off + 2], row[off + 3]]);
+                (
+                    extract_channel(px, r_m),
+                    extract_channel(px, g_m),
+                    extract_channel(px, b_m),
+                )
+            } else {
+                (row[off + 2], row[off + 1], row[off])
+            };
             out.put_pixel(x, y, image::Rgba([r, g, b, 255]));
         }
     }
@@ -4630,8 +7254,8 @@ fn decode_bmp_to_rgba(bytes: &[u8]) -> Option<image::RgbaImage> {
 }
 
 #[cfg(not(windows))]
-fn try_paste_clipboard_image() -> Option<PathBuf> {
-    None
+fn try_paste_clipboard_attachments() -> Vec<PathBuf> {
+    Vec::new()
 }
 
 /// 自绘侧栏折叠图标（避免 Windows 字体缺失 `◧` 渲染成空白方块 `□`）。
@@ -5189,13 +7813,13 @@ mod dsh_tests {
         );
         assert_eq!(
             parse_dsh_json_line(r#"{"type":"thinking","text":""}"#),
-            DshLineEvent::Ignore
+            DshLineEvent::Status("正在思考方案…".into())
         );
         assert_eq!(
             parse_dsh_json_line(
                 r#"{"type":"tool_call","callId":"c1","tool":"pwsh","input":{"description":"Get CPU info","command":"Get-CimInstance"}}"#
             ),
-            DshLineEvent::Ignore
+            DshLineEvent::Status("正在执行命令：Get-CimInstance".into())
         );
         assert!(is_dsh_session_lock_or_invalid_error(
             r#"session "session-6c1732ed-1b6f-4eb6-9349-3fd98ec6148b" is already owned by an active write handle"#
@@ -5425,5 +8049,127 @@ mod dsh_tests {
         );
         let rated_count = models.iter().filter(|m| m.credits.ends_with('x')).count();
         assert!(rated_count >= 5, "应提取出真实消耗速率，实际仅 {rated_count} 项");
+    }
+
+    #[test]
+    fn dsh_auth_detection_models_endpoint_and_key_clearing() {
+        assert!(is_dsh_auth_error(
+            "Authentication Fails, Your api key: ****ee25 is invalid (request id: d98fa887-98b0-4484-a64e-ab808f529495)"
+        ));
+        assert!(is_dsh_auth_error("MISSING_CREDENTIAL"));
+        assert!(!is_dsh_auth_error("network timeout"));
+
+        assert_eq!(
+            normalize_models_endpoint("https://api.deepseek.com"),
+            "https://api.deepseek.com/v1/models"
+        );
+        assert_eq!(
+            normalize_models_endpoint("https://api.deepseek.com/v1/"),
+            "https://api.deepseek.com/v1/models"
+        );
+        assert_eq!(
+            normalize_models_endpoint("https://api.deepseek.com/v1/chat/completions"),
+            "https://api.deepseek.com/v1/models"
+        );
+
+        let mut map = serde_json::Map::new();
+        map.insert("api_key".into(), "old-bad-key".into());
+        map.insert("api_key_ref".into(), "old-ref".into());
+        apply_profile_api_key_fields(&mut map, "", "");
+        assert!(!map.contains_key("api_key"));
+        assert!(!map.contains_key("api_key_ref"));
+
+        apply_profile_api_key_fields(&mut map, " sk-valid ", "");
+        assert_eq!(map.get("api_key").and_then(|v| v.as_str()), Some("sk-valid"));
+        assert!(!map.contains_key("api_key_ref"));
+    }
+
+    #[test]
+    fn context_continuity_helpers_preserve_prior_turns_and_workbuddy_session_id() {
+        let mk = |role: &str, content: &str| ChatMsg {
+            role: role.into(),
+            content: content.into(),
+            images: Vec::new(),
+            created_at: String::new(),
+        };
+        let history = vec![
+            mk("user", "记住暗号蓝鲸9527"),
+            mk("assistant", "收到，已记住蓝鲸9527。"),
+            mk("error", "旧错误不应进入上下文"),
+            mk("user", "我刚才说的暗号是什么？"),
+            mk("assistant", ""),
+        ];
+
+        // 仅应包含本轮之前的 user/assistant 历史，排除错误消息、本轮 user 与空 assistant 占位
+        let block = build_prior_context_block(&history, 10, 1000).expect("should include prior turns");
+        assert!(block.contains("用户：记住暗号蓝鲸9527"));
+        assert!(block.contains("助手：收到，已记住蓝鲸9527。"));
+        assert!(!block.contains("旧错误不应进入上下文"));
+        assert!(!block.contains("我刚才说的暗号是什么？"));
+
+        // 首轮对话没有前文上下文
+        let first_turn = vec![mk("user", "你好"), mk("assistant", "")];
+        assert!(build_prior_context_block(&first_turn, 10, 1000).is_none());
+
+        // OpenAI 裁剪应保留最新消息并在超限时丢弃最早消息
+        let trimmed = trim_openai_history(&history, 2, 1000);
+        assert_eq!(trimmed.len(), 2);
+        assert_eq!(trimmed[0].content, "收到，已记住蓝鲸9527。");
+        assert_eq!(trimmed[1].content, "我刚才说的暗号是什么？");
+
+        // WorkBuddy stream-json session_id 解析
+        let ev = serde_json::json!({"type": "system", "session_id": "01a26afa-44db-708b-a63d-d48958769f6b"});
+        assert_eq!(
+            extract_workbuddy_session_id(&ev).as_deref(),
+            Some("01a26afa-44db-708b-a63d-d48958769f6b")
+        );
+    }
+
+    #[test]
+    fn live_tool_progress_and_voice_compaction_work() {
+        let bash_input = serde_json::json!({"command": "wsl -d Ubuntu-22.04 -- rm -rf /home/wxy/code/crosspet"});
+        let st = describe_tool_status("Bash", Some(&bash_input));
+        assert!(st.starts_with("正在执行命令：wsl -d Ubuntu-22.04"));
+
+        let read_input = serde_json::json!({"file_path": "/home/wxy/code/AutoDing/README.md"});
+        assert_eq!(
+            describe_tool_status("Read", Some(&read_input)),
+            "正在查看文件：README.md"
+        );
+
+        let wb_thinking = serde_json::json!({
+            "type": "stream_event",
+            "event": {"type": "content_block_start", "content_block": {"type": "thinking"}}
+        });
+        assert_eq!(
+            workbuddy_status_from_value(&wb_thinking).as_deref(),
+            Some("正在思考方案…")
+        );
+
+        let wb_tool = serde_json::json!({
+            "type": "assistant",
+            "message": {"content": [{"type": "tool_use", "name": "Bash", "input": {"command": "ls -la"}}]}
+        });
+        assert_eq!(
+            workbuddy_status_from_value(&wb_tool).as_deref(),
+            Some("正在执行命令：ls -la")
+        );
+
+        let dsh_tool = r#"{"type":"tool_call","tool":"pwsh","input":{"command":"git pull"}}"#;
+        assert_eq!(
+            parse_dsh_json_line(dsh_tool),
+            DshLineEvent::Status("正在执行命令：git pull".into())
+        );
+        assert_eq!(
+            parse_dsh_json_line(r#"{"type":"tool_result","status":"completed"}"#),
+            DshLineEvent::Status("执行完成，正在整理回复…".into())
+        );
+
+        let raw = "已经删掉啦！\n```bash\nrm -rf /home/wxy/code/crosspet\n```\n**目录已清空**，可以继续下一步。";
+        let compact = compact_tool_result_for_voice(raw);
+        assert!(compact.contains("已经删掉啦！"));
+        assert!(compact.contains("目录已清空"));
+        assert!(!compact.contains("```"));
+        assert!(!compact.contains("rm -rf"));
     }
 }

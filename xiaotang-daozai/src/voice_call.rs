@@ -12,6 +12,15 @@ use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum VoiceInputMode {
+    /// 自由麦：Silero VAD 自动检测说话起止并发送。
+    #[default]
+    Vad,
+    /// 按键说话：按住说话按钮录音，松开立即识别并发送（抗噪音/防回声）。
+    PushToTalk,
+}
+
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum VoiceCallPhase {
     Off,
@@ -23,14 +32,85 @@ pub enum VoiceCallPhase {
     Error(String),
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VoiceEvent {
+    /// 级联模式（ASR -> Agent -> TTS）：识别到用户一句话，交给对话窗口发送给 Agent。
+    Recognized(String),
+    /// 端到端全双工模式：用户说出的完整话语（仅同步到聊天记录，不重复触发 Agent）。
+    DuplexUserMessage(String),
+    /// 端到端全双工模式：豆包实时语音模型回复的增量文本。
+    DuplexAiDelta(String),
+    /// 端到端全双工模式：豆包实时语音模型回复的最终完整文本。
+    DuplexAiDone(String),
+    /// 端到端全双工模式：模型触发 Function Calling 委托本机 WorkBuddy / DSH Agent 执行任务。
+    DuplexToolCall { call_id: String, task: String },
+    /// 端到端全双工模式：用户明确口头表达挂断/结束通话，自动挂断。
+    DuplexExitRequested,
+}
+
 enum WorkerEvent {
     Ready(String),
+    Status(String),
     Hypothesized(String),
     Recognized(String),
+    DuplexUser(String),
+    DuplexAiDelta(String),
+    DuplexAiDone(String),
+    DuplexSpeakStart,
+    DuplexSpeakEnd,
+    DuplexToolCall(String, String),
+    DuplexExit,
     AudioLevel(f32),
     SpeakDone,
     Error(String),
     Exited,
+}
+
+const MAX_STREAM_SPOKEN_CHARS: usize = 480;
+
+pub const DEFAULT_DOUBAO_SPEAKER: &str = "zh_female_vv_uranus_bigtts";
+
+pub const DOUBAO_SPEAKERS: &[(&str, &str)] = &[
+    ("zh_female_vv_uranus_bigtts", "Vivi 2.0 · 活泼亲切"),
+    ("zh_female_xiaohe_uranus_bigtts", "小何 2.0 · 温柔知性"),
+    ("zh_male_m191_uranus_bigtts", "云舟 2.0 · 沉稳自然"),
+    ("zh_male_taocheng_uranus_bigtts", "小天 2.0 · 阳光清朗"),
+];
+
+const DOUBAO_KEYRING_SERVICE: &str = "Daozai.DoubaoVoice";
+const DOUBAO_KEYRING_USER: &str = "api-key";
+
+/// 从 Windows 凭据管理器读取豆包语音 API Key（无凭据时回退环境变量 `DAOZAI_DOUBAO_API_KEY`）。
+pub fn load_doubao_api_key() -> Option<String> {
+    if let Ok(entry) = keyring::Entry::new(DOUBAO_KEYRING_SERVICE, DOUBAO_KEYRING_USER) {
+        if let Ok(secret) = entry.get_password() {
+            let trimmed = secret.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    std::env::var("DAOZAI_DOUBAO_API_KEY")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// 将豆包语音 API Key 安全存入 Windows 凭据管理器（传空字符串表示清除）。
+pub fn save_doubao_api_key(key: &str) -> Result<(), String> {
+    let entry = keyring::Entry::new(DOUBAO_KEYRING_SERVICE, DOUBAO_KEYRING_USER)
+        .map_err(|e| format!("无法打开 Windows 凭据管理器：{e}"))?;
+    let trimmed = key.trim();
+    if trimmed.is_empty() {
+        match entry.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Err(e) => Err(format!("清除豆包 API Key 失败：{e}")),
+        }
+    } else {
+        entry
+            .set_password(trimmed)
+            .map_err(|e| format!("保存豆包 API Key 失败：{e}"))
+    }
 }
 
 pub struct VoiceCallManager {
@@ -51,6 +131,21 @@ pub struct VoiceCallManager {
     muted: bool,
     /// 当前是否等待 AI 完成回复。
     waiting_ai: bool,
+    /// 拾音模式（自由麦 VAD / 按住说话 PTT）。
+    input_mode: VoiceInputMode,
+    /// 按住说话按钮当前是否处于按下状态。
+    ptt_holding: bool,
+    /// 流式按句播报缓冲与状态。
+    stream_buf: String,
+    stream_in_code: bool,
+    stream_mentioned_code: bool,
+    stream_spoken_chars: usize,
+    stream_started: bool,
+    stream_capped: bool,
+    /// 当前后端是否支持流式按句协议（Python bridge 支持，旧 PS 兜底兼容单段）。
+    neural_bridge: bool,
+    /// 当前是否运行在豆包端到端全双工实时语音模式。
+    duplex_mode: bool,
 }
 
 impl Default for VoiceCallManager {
@@ -67,6 +162,16 @@ impl Default for VoiceCallManager {
             started_at: None,
             muted: false,
             waiting_ai: false,
+            input_mode: VoiceInputMode::Vad,
+            ptt_holding: false,
+            stream_buf: String::new(),
+            stream_in_code: false,
+            stream_mentioned_code: false,
+            stream_spoken_chars: 0,
+            stream_started: false,
+            stream_capped: false,
+            neural_bridge: false,
+            duplex_mode: false,
         }
     }
 }
@@ -80,6 +185,10 @@ impl Drop for VoiceCallManager {
 impl VoiceCallManager {
     pub fn is_active(&self) -> bool {
         !matches!(self.phase, VoiceCallPhase::Off)
+    }
+
+    pub fn is_duplex(&self) -> bool {
+        self.is_active() && self.duplex_mode
     }
 
     pub fn phase(&self) -> &VoiceCallPhase {
@@ -102,6 +211,74 @@ impl VoiceCallManager {
         self.muted
     }
 
+    pub fn input_mode(&self) -> VoiceInputMode {
+        self.input_mode
+    }
+
+    pub fn is_ptt_holding(&self) -> bool {
+        self.ptt_holding
+    }
+
+    pub fn toggle_input_mode(&mut self) {
+        if !self.is_active() {
+            return;
+        }
+        self.ptt_holding = false;
+        self.live_transcript.clear();
+        self.audio_level = 0.0;
+        self.input_mode = match self.input_mode {
+            VoiceInputMode::Vad => VoiceInputMode::PushToTalk,
+            VoiceInputMode::PushToTalk => VoiceInputMode::Vad,
+        };
+        match self.input_mode {
+            VoiceInputMode::PushToTalk => {
+                self.send_cmd("MODE:PTT");
+                if matches!(self.phase, VoiceCallPhase::Muted) {
+                    self.muted = false;
+                    self.phase = VoiceCallPhase::Listening;
+                }
+            }
+            VoiceInputMode::Vad => {
+                self.send_cmd("MODE:VAD");
+                if matches!(self.phase, VoiceCallPhase::Listening) && !self.muted {
+                    self.send_cmd("RESUME");
+                }
+            }
+        }
+    }
+
+    /// 按住说话（Push-to-Talk）按钮边沿触发：按下立刻打断播报并开始录音，松开立刻识别发送。
+    pub fn set_ptt_holding(&mut self, holding: bool) {
+        if !self.is_active() || self.input_mode != VoiceInputMode::PushToTalk {
+            self.ptt_holding = false;
+            return;
+        }
+        if holding == self.ptt_holding {
+            return;
+        }
+        self.ptt_holding = holding;
+        if holding {
+            self.reset_stream_state();
+            self.waiting_ai = false;
+            self.muted = false;
+            self.phase = VoiceCallPhase::Listening;
+            self.live_transcript.clear();
+            self.send_cmd("PTT_START");
+        } else {
+            self.audio_level = 0.0;
+            self.send_cmd("PTT_END");
+        }
+    }
+
+    fn reset_stream_state(&mut self) {
+        self.stream_buf.clear();
+        self.stream_in_code = false;
+        self.stream_mentioned_code = false;
+        self.stream_spoken_chars = 0;
+        self.stream_started = false;
+        self.stream_capped = false;
+    }
+
     pub fn elapsed_label(&self) -> String {
         let secs = self
             .started_at
@@ -111,7 +288,7 @@ impl VoiceCallManager {
     }
 
     /// 开启语音通话。
-    pub fn start(&mut self, ctx: egui::Context) {
+    pub fn start(&mut self, ctx: egui::Context, engine: &str, speaker: &str, instructions: &str) {
         self.stop();
         self.ctx = Some(ctx.clone());
         self.phase = VoiceCallPhase::Starting;
@@ -124,6 +301,7 @@ impl VoiceCallManager {
 
         #[cfg(not(windows))]
         {
+            let _ = (engine, speaker, instructions);
             self.phase = VoiceCallPhase::Error("当前平台暂不支持内置语音通话".into());
             return;
         }
@@ -131,16 +309,61 @@ impl VoiceCallManager {
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
-            let mut cmd = if let Some((py_exe, script, model_dir)) = resolve_neural_voice_bridge() {
-                self.status_hint = "正在加载 SenseVoice 高精度语音模型…".into();
+            let doubao_key = if engine != "local" {
+                load_doubao_api_key()
+            } else {
+                None
+            };
+            let use_doubao = engine != "local" && doubao_key.is_some();
+            let use_duplex = use_doubao && engine == "doubao_duplex";
+            let chosen_speaker = if speaker.trim().is_empty() {
+                DEFAULT_DOUBAO_SPEAKER
+            } else {
+                speaker.trim()
+            };
+
+            let mut cmd = if let Some((py_exe, script, model_dir)) =
+                resolve_neural_voice_bridge(use_doubao)
+            {
+                self.neural_bridge = true;
+                self.duplex_mode = use_duplex;
+                self.status_hint = if use_duplex {
+                    "正在连接豆包端到端实时语音…".into()
+                } else if use_doubao {
+                    "正在连接豆包流式语音 2.0…".into()
+                } else {
+                    "正在加载 SenseVoice 流式语音引擎…".into()
+                };
+                let engine_env = if use_duplex {
+                    "doubao_duplex"
+                } else if use_doubao {
+                    "doubao"
+                } else {
+                    "local"
+                };
                 let mut c = Command::new(py_exe);
                 c.arg("-u")
                     .arg(script)
                     .arg(model_dir)
                     .env("PYTHONUTF8", "1")
-                    .env("PYTHONIOENCODING", "utf-8");
+                    .env("PYTHONIOENCODING", "utf-8")
+                    .env("DAOZAI_VOICE_ENGINE", engine_env)
+                    .env("DAOZAI_DOUBAO_SPEAKER", chosen_speaker);
+                if let Some(key) = doubao_key {
+                    c.env("DAOZAI_DOUBAO_API_KEY", key);
+                } else {
+                    c.env_remove("DAOZAI_DOUBAO_API_KEY");
+                }
+                if use_duplex && !instructions.trim().is_empty() {
+                    let trimmed: String = instructions.trim().chars().take(1800).collect();
+                    c.env("DAOZAI_DUPLEX_INSTRUCTIONS", trimmed);
+                } else {
+                    c.env_remove("DAOZAI_DUPLEX_INSTRUCTIONS");
+                }
                 c
             } else {
+                self.neural_bridge = false;
+                self.duplex_mode = false;
                 let encoded = encode_powershell_utf16le(PS_VOICE_HELPER);
                 let mut c = Command::new("powershell.exe");
                 c.args([
@@ -207,6 +430,10 @@ impl VoiceCallManager {
                                     let line = line.trim_end_matches(&['\r', '\n'][..]);
                                     if let Some(info) = line.strip_prefix("READY:") {
                                         let _ = tx.send(WorkerEvent::Ready(info.to_string()));
+                                    } else if let Some(b64) = line.strip_prefix("STATUS:") {
+                                        if let Some(msg) = decode_base64_utf8(b64) {
+                                            let _ = tx.send(WorkerEvent::Status(msg));
+                                        }
                                     } else if let Some(b64) = line.strip_prefix("HYP:") {
                                         if let Some(text) = decode_base64_utf8(b64) {
                                             let _ = tx.send(WorkerEvent::Hypothesized(text));
@@ -216,6 +443,44 @@ impl VoiceCallManager {
                                             let clean = text.trim().to_string();
                                             if !clean.is_empty() {
                                                 let _ = tx.send(WorkerEvent::Recognized(clean));
+                                            }
+                                        }
+                                    } else if let Some(b64) = line.strip_prefix("DUPLEX_USER:") {
+                                        if let Some(text) = decode_base64_utf8(b64) {
+                                            let clean = text.trim().to_string();
+                                            if !clean.is_empty() {
+                                                let _ = tx.send(WorkerEvent::DuplexUser(clean));
+                                            }
+                                        }
+                                    } else if let Some(b64) = line.strip_prefix("DUPLEX_AI_DELTA:") {
+                                        if let Some(text) = decode_base64_utf8(b64) {
+                                            if !text.is_empty() {
+                                                let _ = tx.send(WorkerEvent::DuplexAiDelta(text));
+                                            }
+                                        }
+                                    } else if let Some(b64) = line.strip_prefix("DUPLEX_AI_DONE:") {
+                                        if let Some(text) = decode_base64_utf8(b64) {
+                                            let clean = text.trim().to_string();
+                                            if !clean.is_empty() {
+                                                let _ = tx.send(WorkerEvent::DuplexAiDone(clean));
+                                            }
+                                        }
+                                    } else if line == "DUPLEX_SPEAK_START" {
+                                        let _ = tx.send(WorkerEvent::DuplexSpeakStart);
+                                    } else if line == "DUPLEX_SPEAK_END" {
+                                        let _ = tx.send(WorkerEvent::DuplexSpeakEnd);
+                                    } else if line == "DUPLEX_EXIT" {
+                                        let _ = tx.send(WorkerEvent::DuplexExit);
+                                    } else if let Some(rest) = line.strip_prefix("TOOL_CALL:") {
+                                        if let Some((call_id, b64)) = rest.split_once(':') {
+                                            if let Some(task) = decode_base64_utf8(b64) {
+                                                let clean = task.trim().to_string();
+                                                if !clean.is_empty() {
+                                                    let _ = tx.send(WorkerEvent::DuplexToolCall(
+                                                        call_id.to_string(),
+                                                        clean,
+                                                    ));
+                                                }
                                             }
                                         }
                                     } else if let Some(lv) = line.strip_prefix("LVL:") {
@@ -264,6 +529,10 @@ impl VoiceCallManager {
         self.started_at = None;
         self.muted = false;
         self.waiting_ai = false;
+        self.ptt_holding = false;
+        self.neural_bridge = false;
+        self.duplex_mode = false;
+        self.reset_stream_state();
     }
 
     /// 切换静音。
@@ -285,17 +554,265 @@ impl VoiceCallManager {
         }
     }
 
+    /// 通知 AI 开始思考并准备接收流式文本（按句即时播报，首句延迟 ~1 秒）。
+    pub fn begin_ai_stream(&mut self) {
+        let was_speaking = self.stream_started || matches!(self.phase, VoiceCallPhase::Speaking);
+        self.reset_stream_state();
+        if was_speaking {
+            self.send_cmd("STOP_SPEAK");
+        }
+        if self.duplex_mode {
+            if !matches!(self.phase, VoiceCallPhase::Starting | VoiceCallPhase::Error(_)) {
+                self.waiting_ai = true;
+                self.phase = VoiceCallPhase::Thinking;
+            }
+            return;
+        }
+        self.notify_ai_thinking();
+    }
+
+    /// 端到端全双工模式：把本机 Agent（WorkBuddy / DSH）的执行结果返回给豆包实时语音模型，让它自然口语播报。
+    pub fn send_tool_result(&mut self, call_id: &str, result: &str) {
+        if !self.is_duplex() {
+            return;
+        }
+        self.waiting_ai = false;
+        let clean = sanitize_tool_result_for_duplex(result);
+        let b64 = encode_base64(clean.as_bytes());
+        self.send_cmd(&format!("TOOL_RESULT:{call_id}:{b64}"));
+        if matches!(self.phase, VoiceCallPhase::Thinking) {
+            self.phase = if self.muted && self.input_mode == VoiceInputMode::Vad {
+                VoiceCallPhase::Muted
+            } else {
+                VoiceCallPhase::Listening
+            };
+        }
+    }
+
+    /// 端到端全双工模式：静默注入上下文提示（例如用户刚粘贴了图片，或手动发了文字消息）。
+    pub fn send_duplex_context(&mut self, text: &str) {
+        if !self.is_duplex() || text.trim().is_empty() {
+            return;
+        }
+        let clipped: String = text.trim().chars().take(1800).collect();
+        let b64 = encode_base64(clipped.as_bytes());
+        self.send_cmd(&format!("DUPLEX_CONTEXT:{b64}"));
+    }
+
+    /// 端到端全双工模式：静默压制本轮纯语音模型盲猜回复（例如用户刚附了图片并问看图，改由本机视觉 Agent 回答）。
+    pub fn send_duplex_silence_turn(&mut self) {
+        if !self.is_duplex() {
+            return;
+        }
+        self.waiting_ai = true;
+        if !matches!(self.phase, VoiceCallPhase::Starting | VoiceCallPhase::Error(_)) {
+            self.phase = VoiceCallPhase::Thinking;
+        }
+        self.send_cmd("DUPLEX_SILENCE_TURN");
+    }
+
+    /// 端到端全双工模式：让豆包实时语音用同一音色自然播报一段结果（例如刚分析完图片）。
+    pub fn send_duplex_say(&mut self, raw_reply: &str) {
+        if !self.is_duplex() {
+            return;
+        }
+        self.waiting_ai = false;
+        let spoken = sanitize_for_speech(raw_reply);
+        if spoken.is_empty() {
+            if matches!(self.phase, VoiceCallPhase::Thinking) {
+                self.phase = VoiceCallPhase::Listening;
+            }
+            return;
+        }
+        let b64 = encode_base64(spoken.as_bytes());
+        self.send_cmd(&format!("DUPLEX_SAY:{b64}"));
+    }
+
     /// 通知 AI 开始思考（暂停麦克风拾音，避免误触发）。
     pub fn notify_ai_thinking(&mut self) {
         if !self.is_active() {
             return;
         }
         self.waiting_ai = true;
+        self.ptt_holding = false;
         self.audio_level = 0.0;
         self.live_transcript.clear();
         if !matches!(self.phase, VoiceCallPhase::Starting | VoiceCallPhase::Error(_)) {
             self.phase = VoiceCallPhase::Thinking;
             self.send_cmd("PAUSE");
+        }
+    }
+
+    /// 喂入 AI 流式输出增量：一旦出现完整句子立刻入队朗读，无需等全文结束。
+    pub fn push_stream_delta(&mut self, delta: &str) {
+        if !self.is_active()
+            || self.duplex_mode
+            || !self.neural_bridge
+            || self.stream_capped
+            || delta.is_empty()
+        {
+            return;
+        }
+        self.stream_buf.push_str(delta);
+        while let Some(sentence) = self.pop_next_stream_sentence(false) {
+            self.emit_stream_sentence(&sentence);
+            if self.stream_capped {
+                break;
+            }
+        }
+    }
+
+    /// AI 流式输出结束：冲刷剩余尾句并发出 `SPEAK_END`；若此前未触发过流式播报则退回整段播报。
+    pub fn finish_stream_reply(&mut self, full_reply: &str) {
+        if !self.is_active() || self.duplex_mode {
+            return;
+        }
+        self.waiting_ai = false;
+        if !self.neural_bridge {
+            self.speak_reply(full_reply);
+            return;
+        }
+        if !self.stream_capped {
+            while let Some(sentence) = self.pop_next_stream_sentence(true) {
+                self.emit_stream_sentence(&sentence);
+                if self.stream_capped {
+                    break;
+                }
+            }
+        }
+        let started = self.stream_started;
+        self.reset_stream_state();
+        if started {
+            self.send_cmd("SPEAK_END");
+        } else {
+            self.speak_reply(full_reply);
+        }
+    }
+
+    /// 取消或出错时重置流式播报状态并恢复聆听。
+    pub fn cancel_ai_stream(&mut self) {
+        if !self.is_active() {
+            return;
+        }
+        self.waiting_ai = false;
+        let had_speech = self.stream_started || matches!(self.phase, VoiceCallPhase::Speaking);
+        self.reset_stream_state();
+        if had_speech {
+            self.send_cmd("STOP_SPEAK");
+        }
+        self.resume_listening_if_unmuted();
+    }
+
+    fn emit_stream_sentence(&mut self, sentence: &str) {
+        let mut to_say = sentence.trim().to_string();
+        if to_say.is_empty() {
+            return;
+        }
+        let n = to_say.chars().count();
+        if self.stream_spoken_chars + n > MAX_STREAM_SPOKEN_CHARS {
+            self.stream_capped = true;
+            if self.stream_spoken_chars == 0 {
+                let truncated: String = to_say.chars().take(MAX_STREAM_SPOKEN_CHARS).collect();
+                to_say = format!("{truncated}…其余内容请查看屏幕。");
+            } else {
+                to_say = "其余内容请查看屏幕。".into();
+            }
+        }
+        self.stream_spoken_chars += to_say.chars().count();
+        if !self.stream_started {
+            self.stream_started = true;
+            self.waiting_ai = false;
+            self.phase = VoiceCallPhase::Speaking;
+            self.audio_level = 0.0;
+            self.live_transcript.clear();
+            self.send_cmd("STOP_SPEAK");
+        }
+        let b64 = encode_base64(to_say.as_bytes());
+        self.send_cmd(&format!("SPEAK_CHUNK:{b64}"));
+    }
+
+    fn pop_next_stream_sentence(&mut self, flush_all: bool) -> Option<String> {
+        loop {
+            if self.stream_buf.is_empty() {
+                return None;
+            }
+            if self.stream_in_code {
+                if let Some(end_idx) = self.stream_buf.find("```") {
+                    let after = end_idx + 3;
+                    self.stream_buf.drain(..after);
+                    self.stream_in_code = false;
+                    continue;
+                }
+                if flush_all {
+                    self.stream_buf.clear();
+                } else if self.stream_buf.len() > 3 {
+                    let keep = self.stream_buf.len() - 3;
+                    let cut = self.stream_buf.floor_char_boundary(keep);
+                    self.stream_buf.drain(..cut);
+                }
+                return None;
+            }
+
+            let code_limit = self.stream_buf.find("```");
+            if code_limit == Some(0) {
+                self.stream_buf.drain(..3);
+                // 跳过代码语言标识行
+                if let Some(nl) = self.stream_buf.find('\n') {
+                    self.stream_buf.drain(..=nl);
+                }
+                self.stream_in_code = true;
+                if !self.stream_mentioned_code {
+                    self.stream_mentioned_code = true;
+                    return Some("代码内容请看屏幕。".into());
+                }
+                continue;
+            }
+
+            let scan_slice = match code_limit {
+                Some(limit) => &self.stream_buf[..limit],
+                None => self.stream_buf.as_str(),
+            };
+
+            // 查找硬句末标点（累计至少 4 个有效字符才切句，避免把「1.」切碎）
+            let mut split_at: Option<usize> = None;
+            let mut valid_chars = 0usize;
+            for (idx, ch) in scan_slice.char_indices() {
+                if !ch.is_whitespace() && !matches!(ch, '*' | '#' | '`' | '>' | '-') {
+                    valid_chars += 1;
+                }
+                let is_hard = matches!(ch, '。' | '！' | '？' | '!' | '?' | '；' | ';' | '\n');
+                if is_hard && valid_chars >= 4 {
+                    split_at = Some(idx + ch.len_utf8());
+                    break;
+                }
+                let is_soft = matches!(ch, '，' | ',' | '：' | ':');
+                if is_soft && valid_chars >= 28 {
+                    split_at = Some(idx + ch.len_utf8());
+                    break;
+                }
+            }
+
+            if split_at.is_none() {
+                if let Some(limit) = code_limit {
+                    split_at = Some(limit);
+                } else if !flush_all && scan_slice.chars().count() >= 64 {
+                    // 没有标点的超长文本也按 64 字符强制切句，避免首句卡住
+                    if let Some((idx, ch)) = scan_slice.char_indices().nth(63) {
+                        split_at = Some(idx + ch.len_utf8());
+                    }
+                }
+            }
+
+            let cut = match split_at {
+                Some(i) => i,
+                None if flush_all => self.stream_buf.len(),
+                None => return None,
+            };
+            let raw: String = self.stream_buf.drain(..cut).collect();
+            let clean = sanitize_stream_piece(&raw);
+            if !clean.is_empty() {
+                return Some(clean);
+            }
         }
     }
 
@@ -305,6 +822,7 @@ impl VoiceCallManager {
             return;
         }
         self.waiting_ai = false;
+        self.reset_stream_state();
         let spoken = sanitize_for_speech(raw_reply);
         if spoken.is_empty() {
             self.resume_listening_if_unmuted();
@@ -322,23 +840,32 @@ impl VoiceCallManager {
         if !self.is_active() {
             return;
         }
+        self.reset_stream_state();
         self.send_cmd("STOP_SPEAK");
         self.resume_listening_if_unmuted();
     }
 
-    /// 每帧轮询语音事件；若识别到完整用户语句则返回 `Some(text)` 供对话窗口自动发送。
-    pub fn poll(&mut self, ai_busy: bool) -> Option<String> {
+    /// 每帧轮询语音事件（同时支持级联流式与端到端全双工 + Function Calling 委托）。
+    pub fn poll_events(&mut self, ai_busy: bool) -> Vec<VoiceEvent> {
         if !self.is_active() {
-            return None;
+            return Vec::new();
         }
 
         // 若 AI 曾处于思考状态，但已结束且没有触发 speak_reply（例如出错或手动停止）
         if self.waiting_ai && !ai_busy && matches!(self.phase, VoiceCallPhase::Thinking) {
             self.waiting_ai = false;
-            self.resume_listening_if_unmuted();
+            if self.duplex_mode {
+                self.phase = if self.muted && self.input_mode == VoiceInputMode::Vad {
+                    VoiceCallPhase::Muted
+                } else {
+                    VoiceCallPhase::Listening
+                };
+            } else {
+                self.resume_listening_if_unmuted();
+            }
         }
 
-        let mut recognized_to_send: Option<String> = None;
+        let mut out_events: Vec<VoiceEvent> = Vec::new();
         let mut events = Vec::new();
         if let Some(rx) = &self.rx {
             while let Ok(ev) = rx.try_recv() {
@@ -349,31 +876,86 @@ impl VoiceCallManager {
         for ev in events {
             match ev {
                 WorkerEvent::Ready(info) => {
+                    if !info.contains("端到端") {
+                        self.duplex_mode = false;
+                    }
                     self.status_hint = info;
-                    if self.muted {
+                    match self.input_mode {
+                        VoiceInputMode::PushToTalk => self.send_cmd("MODE:PTT"),
+                        VoiceInputMode::Vad => self.send_cmd("MODE:VAD"),
+                    }
+                    if self.muted && self.input_mode == VoiceInputMode::Vad {
                         self.phase = VoiceCallPhase::Muted;
+                        self.send_cmd("PAUSE");
                     } else if ai_busy {
                         self.waiting_ai = true;
-                        self.phase = VoiceCallPhase::Thinking;
+                        if !matches!(self.phase, VoiceCallPhase::Speaking) {
+                            self.phase = VoiceCallPhase::Thinking;
+                        }
                     } else {
                         self.phase = VoiceCallPhase::Listening;
-                        self.send_cmd("RESUME");
+                        if self.input_mode == VoiceInputMode::Vad {
+                            self.send_cmd("RESUME");
+                        }
                     }
                 }
+                WorkerEvent::Status(msg) => {
+                    self.status_hint = msg;
+                }
                 WorkerEvent::Hypothesized(text) => {
-                    if matches!(self.phase, VoiceCallPhase::Listening) {
+                    if matches!(self.phase, VoiceCallPhase::Listening | VoiceCallPhase::Speaking) {
                         self.live_transcript = text;
                     }
                 }
                 WorkerEvent::Recognized(text) => {
                     self.live_transcript.clear();
-                    if matches!(self.phase, VoiceCallPhase::Listening) && !ai_busy && !self.muted {
+                    self.ptt_holding = false;
+                    let allow = match self.input_mode {
+                        VoiceInputMode::Vad => matches!(self.phase, VoiceCallPhase::Listening) && !ai_busy && !self.muted,
+                        VoiceInputMode::PushToTalk => !ai_busy && !matches!(self.phase, VoiceCallPhase::Off | VoiceCallPhase::Error(_)),
+                    };
+                    if allow {
                         self.waiting_ai = true;
                         self.phase = VoiceCallPhase::Thinking;
                         self.audio_level = 0.0;
                         self.send_cmd("PAUSE");
-                        recognized_to_send = Some(text);
+                        out_events.push(VoiceEvent::Recognized(text));
                     }
+                }
+                WorkerEvent::DuplexUser(text) => {
+                    self.live_transcript.clear();
+                    self.ptt_holding = false;
+                    out_events.push(VoiceEvent::DuplexUserMessage(text));
+                }
+                WorkerEvent::DuplexAiDelta(delta) => {
+                    out_events.push(VoiceEvent::DuplexAiDelta(delta));
+                }
+                WorkerEvent::DuplexAiDone(text) => {
+                    out_events.push(VoiceEvent::DuplexAiDone(text));
+                }
+                WorkerEvent::DuplexSpeakStart => {
+                    if !matches!(self.phase, VoiceCallPhase::Off | VoiceCallPhase::Error(_)) {
+                        self.phase = VoiceCallPhase::Speaking;
+                    }
+                }
+                WorkerEvent::DuplexSpeakEnd => {
+                    if matches!(self.phase, VoiceCallPhase::Speaking) {
+                        self.phase = if self.muted && self.input_mode == VoiceInputMode::Vad {
+                            VoiceCallPhase::Muted
+                        } else if self.waiting_ai {
+                            VoiceCallPhase::Thinking
+                        } else {
+                            VoiceCallPhase::Listening
+                        };
+                    }
+                }
+                WorkerEvent::DuplexToolCall(call_id, task) => {
+                    self.waiting_ai = true;
+                    self.phase = VoiceCallPhase::Thinking;
+                    out_events.push(VoiceEvent::DuplexToolCall { call_id, task });
+                }
+                WorkerEvent::DuplexExit => {
+                    out_events.push(VoiceEvent::DuplexExitRequested);
                 }
                 WorkerEvent::AudioLevel(lv) => {
                     // 平滑包络，避免动画抖动
@@ -399,14 +981,17 @@ impl VoiceCallManager {
             }
         }
 
-        recognized_to_send
+        out_events
     }
 
     fn resume_listening_if_unmuted(&mut self) {
         if matches!(self.phase, VoiceCallPhase::Off | VoiceCallPhase::Error(_)) {
             return;
         }
-        if self.muted {
+        if self.input_mode == VoiceInputMode::PushToTalk {
+            self.phase = VoiceCallPhase::Listening;
+            self.send_cmd("PAUSE");
+        } else if self.muted {
             self.phase = VoiceCallPhase::Muted;
             self.send_cmd("PAUSE");
         } else {
@@ -423,6 +1008,41 @@ impl VoiceCallManager {
             }
         }
     }
+}
+
+fn sanitize_tool_result_for_duplex(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "任务已执行完成，但未返回文本内容。".into();
+    }
+    let count = trimmed.chars().count();
+    if count <= 1800 {
+        format!("【以下为本机 Agent 的真实执行结果，请忠实、简洁地用口语向用户转述核心内容，不要编造结果】\n{trimmed}")
+    } else {
+        let head: String = trimmed.chars().take(1800).collect();
+        format!(
+            "【以下为本机 Agent 的真实执行结果（已截断，完整内容已在聊天窗口展示），请忠实、简洁地用口语总结核心结果】\n{head}…"
+        )
+    }
+}
+
+fn sanitize_stream_piece(raw: &str) -> String {
+    let mut parts = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with('|') && trimmed.chars().all(|c| "| -:".contains(c)) {
+            continue;
+        }
+        let cleaned = strip_inline_markdown(trimmed);
+        let cleaned = cleaned.trim();
+        if !cleaned.is_empty() {
+            parts.push(cleaned.to_string());
+        }
+    }
+    parts.join("，")
 }
 
 /// 清洗 Markdown 语法与冗长代码块，让语音朗读自然流畅。
@@ -552,7 +1172,7 @@ fn decode_base64_utf8(input: &str) -> Option<String> {
 }
 
 #[cfg(windows)]
-fn resolve_neural_voice_bridge() -> Option<(PathBuf, PathBuf, PathBuf)> {
+fn resolve_neural_voice_bridge(allow_without_local_models: bool) -> Option<(PathBuf, PathBuf, PathBuf)> {
     let mut base_dirs: Vec<PathBuf> = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
@@ -602,7 +1222,14 @@ fn resolve_neural_voice_bridge() -> Option<(PathBuf, PathBuf, PathBuf)> {
     }
 
     let script = script_found?;
-    let model_dir = model_dir_found?;
+    let model_dir = match model_dir_found {
+        Some(dir) => dir,
+        None if allow_without_local_models => script
+            .parent()
+            .map(|p| p.join("voice-models"))
+            .unwrap_or_else(|| PathBuf::from(".")),
+        None => return None,
+    };
 
     let mut py_cands: Vec<PathBuf> = Vec::new();
     for d in &base_dirs {
@@ -788,3 +1415,55 @@ public static class DaozaiVoiceBridge {
 Add-Type -TypeDefinition $src -ReferencedAssemblies System.Speech, System.Core
 [DaozaiVoiceBridge]::Run()
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stream_chunker_emits_sentences_incrementally_and_skips_code_blocks() {
+        let mut mgr = VoiceCallManager::default();
+        mgr.phase = VoiceCallPhase::Thinking;
+        mgr.neural_bridge = true;
+
+        mgr.stream_buf.push_str("你好，这是第一句。接下来看一段代码：\n```rust\nfn main() { println!(\"hi\"); }\n```\n总结一下！");
+        let mut out = Vec::new();
+        while let Some(s) = mgr.pop_next_stream_sentence(false) {
+            out.push(s);
+        }
+        while let Some(s) = mgr.pop_next_stream_sentence(true) {
+            out.push(s);
+        }
+        assert_eq!(
+            out,
+            vec![
+                "你好，这是第一句。".to_string(),
+                "接下来看一段代码：".to_string(),
+                "代码内容请看屏幕。".to_string(),
+                "总结一下！".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn stream_chunker_handles_split_code_fence_across_deltas() {
+        let mut mgr = VoiceCallManager::default();
+        mgr.phase = VoiceCallPhase::Thinking;
+        mgr.neural_bridge = true;
+
+        let mut out = Vec::new();
+        for piece in ["先说结论！\n``", "`python\nprint(1)\n``", "`\n收尾完成。"] {
+            mgr.stream_buf.push_str(piece);
+            while let Some(s) = mgr.pop_next_stream_sentence(false) {
+                out.push(s);
+            }
+        }
+        while let Some(s) = mgr.pop_next_stream_sentence(true) {
+            out.push(s);
+        }
+        assert!(out.contains(&"先说结论！".to_string()));
+        assert!(out.contains(&"代码内容请看屏幕。".to_string()));
+        assert!(out.contains(&"收尾完成。".to_string()));
+        assert!(!out.iter().any(|s| s.contains("print(1)")), "代码块内容不应被朗读：{out:?}");
+    }
+}

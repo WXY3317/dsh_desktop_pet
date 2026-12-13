@@ -1174,6 +1174,12 @@ impl App {
         }
 
         self.mail_manage_tick();
+        // 顶部「邮箱」标题右侧的快捷「写邮件」按钮。
+        let (compose_r, compose_c) = paint::capsule(c, 52.0, 11.0, 50.0, 19.0, "mail-compose", theme::BTN, theme::BTN_HOVER);
+        compose_c.centered_text(77.0, 20.5, "写邮件", 10.0, W::Semibold, theme::WHITE, H::Center);
+        if compose_r.on_hover_text("写新邮件（可选择已添加的发件邮箱）").clicked() {
+            self.open_mail_composer(None);
+        }
         // v0.5.5：点开某封邮件 → 整块换成正文摘要，左上「返回」回到列表。
         if let Some((account, uid)) = self.mail.open_uid.clone() {
             match self.mail_rows()

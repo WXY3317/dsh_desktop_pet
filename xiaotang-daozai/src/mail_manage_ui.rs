@@ -41,13 +41,21 @@ impl App{
     }
     pub(crate) fn mail_open_reader(&mut self,item:&Item){
         if !self.module_on(crate::app::MAIL_PAGE){return;}
+        self.clear_pending_mail(&item.account,item.uid);
         let folder=self.mail.manage.folder();
         self.mail.manage.reader_trash=folder==Folder::Trash;
         let email=item.account.to_ascii_lowercase();
         self.mail.manage.reader_identity=self.mail.manage.identities.get(&email).cloned().zip(
-            self.mail.manage.data.get(&(email,self.mail_physical_folder(folder)))
+            self.mail.manage.data.get(&(email.clone(),self.mail_physical_folder(folder)))
                 .filter(|s|s.entries.iter().any(|(uid,_)|*uid==item.uid)).map(|s|s.validity));
         self.mail.reading=Some(item.clone());self.mail.reader_focus=true;
+        // 刚收到的新邮件可能尚未进入收件箱快照：立刻拉一次该账号的状态，同步完成后即可启用删除/已读按钮。
+        if self.mail.manage.reader_identity.is_none() {
+            self.mail.manage.next_refresh = 0.0;
+            if !cfg!(test) && self.mail.manage.pending.is_empty() {
+                self.mail_manage_request(Some(&item.account), folder, Action::Load);
+            }
+        }
     }
     pub(crate) fn mail_reader_ready(&self,item:&Item,folder:Folder)->bool{
         let Some((account,validity))=&self.mail.manage.reader_identity else{return false;};
@@ -59,8 +67,15 @@ impl App{
     pub(crate) fn close_mail_module(&mut self){
         self.mail.bell_at=None;
         self.mail.reading=None;
+        self.mail.reader_images.clear();
         self.mail.reader_focus=false;
         self.mail.open_uid=None;
+        self.mail.pending_mails.clear();
+        self.mail.dismissed_pending.clear();
+        self.mail.side_popup=false;
+        self.mail.side_popup_index=0;
+        self.mail.queued_actions.clear();
+        self.mail.compose = Default::default();
         self.mail.testing=None;
         self.mail.note.clear();
         self.mail.form=Default::default();
@@ -92,6 +107,13 @@ impl App{
             match action{Action::Read{seen,..}=>flags.seen=Some(seen),Action::ReadAll=>flags.seen=Some(true),Action::Move{..}=>{flags.removed=folder==Folder::Inbox;if flags.seen.is_none(){flags.seen=seen;}},Action::Load=>{}}
         }
         if let Err(error)=self.save_local_mail(){self.mail.manage.local=before;self.mail.manage.message=error;return;}
+        match action{
+            Action::ReadAll=>self.mail.pending_mails.retain(|(a,_)|account.is_some_and(|target|!a.eq_ignore_ascii_case(target))),
+            Action::Read{uid,seen:true}|Action::Move{uid} if folder==Folder::Inbox=>{
+                if let Some(target)=account{self.clear_pending_mail(target,uid);}
+            },
+            _=>{}
+        }
         if matches!(action,Action::Move{..}){
             for item in candidates{
                 let same=|m:&Item|m.uid==item.uid&&m.account.eq_ignore_ascii_case(&item.account);
@@ -188,9 +210,22 @@ impl App{
         let open_removed=self.mail.open_uid.as_ref().is_some_and(|(a,uid)|a.eq_ignore_ascii_case(&email)&&(changed||!snapshot.entries.iter().any(|(id,_)|id==uid)));
         if request.folder==self.mail_physical_folder(self.mail.manage.folder())&&open_removed{self.mail.open_uid=None;self.mail.manage.auto_read=None;}
         let reader_folder=if self.mail.manage.reader_trash{Folder::Trash}else{Folder::Inbox};
-        if request.folder==self.mail_physical_folder(reader_folder) && self.mail.reading.as_ref().is_some_and(|m|
-            m.account.eq_ignore_ascii_case(&email) && (self.mail.manage.reader_identity.as_ref().is_none_or(|(a,v)|a!=&request.account||*v!=snapshot.validity)
-                || !snapshot.entries.iter().any(|(uid,_)|*uid==m.uid))) {self.mail.reading=None;self.mail.manage.reader_identity=None;}
+        if request.folder==self.mail_physical_folder(reader_folder) {
+            if let Some(m) = self.mail.reading.as_ref().filter(|m| m.account.eq_ignore_ascii_case(&email)) {
+                let in_snapshot = snapshot.entries.iter().any(|(uid,_)| *uid == m.uid);
+                match self.mail.manage.reader_identity.as_ref() {
+                    // 刚打开的新邮件当时快照里还没有 UID：现在同步到了就自动绑定，立刻启用「标为未读 / 移到回收站」。
+                    None if in_snapshot => {
+                        self.mail.manage.reader_identity = Some((request.account.clone(), snapshot.validity));
+                    }
+                    Some((a, v)) if a == &request.account && *v == snapshot.validity && in_snapshot => {}
+                    _ => {
+                        self.mail.reading = None;
+                        self.mail.manage.reader_identity = None;
+                    }
+                }
+            }
+        }
         if matches!(request.action,Action::Move{..}){
             self.mail.manage.message=if request.folder==Folder::Inbox{"已移至回收站"}else{"已恢复到收件箱"}.into();
             if self.mail.manage.folder()!=request.folder{self.mail.manage.next_refresh=0.0;}
@@ -201,10 +236,178 @@ impl App{
         else{self.mail.manage.message=String::new();}
         self.mail.privacy.retain(self.mail.recent.iter().chain(&self.mail.manage.trash).chain(&self.mail.reading));
         self.mail.manage.identities.insert(email.clone(),request.account);
-        self.mail.manage.data.insert((email,request.folder),snapshot);
+        self.mail.manage.data.insert((email.clone(),request.folder),snapshot);
+        if request.folder==Folder::Inbox{
+            // 清理已在服务器标记已读或移除的已忽略记录。
+            let dismissed = std::mem::take(&mut self.mail.dismissed_pending);
+            self.mail.dismissed_pending = dismissed.into_iter().filter(|(a, uid)| {
+                if !a.eq_ignore_ascii_case(&email) { return true; }
+                self.mail.recent.iter().find(|m| m.uid == *uid && m.account.eq_ignore_ascii_case(a))
+                    .is_some_and(|m| self.mail_seen(m, Folder::Inbox) == Some(false))
+            }).collect();
+
+            let pending=std::mem::take(&mut self.mail.pending_mails);
+            let mut next_pending: Vec<(String, u32)> = pending.into_iter().filter(|(a,uid)|{
+                if !a.eq_ignore_ascii_case(&email){return true;}
+                self.mail.recent.iter().find(|m|m.uid==*uid&&m.account.eq_ignore_ascii_case(a))
+                    .is_some_and(|m|self.mail_seen(m,Folder::Inbox)!=Some(true))
+            }).collect();
+
+            // 类似微信未读提醒：同步收件箱中当前未读的最近邮件到侧边红点入口，启动后即可看到。
+            if self.settings.notifications {
+                for item in &self.mail.recent {
+                    if !item.account.eq_ignore_ascii_case(&email) { continue; }
+                    if self.settings.mail_code_only_notifications && item.code.is_none() { continue; }
+                    if self.mail_seen(item, Folder::Inbox) != Some(false) { continue; }
+                    if self.mail.dismissed_pending.contains(&(email.clone(), item.uid)) { continue; }
+                    if next_pending.iter().any(|(a, id)| *id == item.uid && a.eq_ignore_ascii_case(&email)) { continue; }
+                    next_pending.push((item.account.clone(), item.uid));
+                    if next_pending.len() >= 20 { break; }
+                }
+            }
+            self.mail.pending_mails = next_pending;
+            if self.mail.pending_mails.is_empty(){self.mail.side_popup=false;}
+        }
         if !self.mail.manage.errors.is_empty(){self.mail.manage.message=self.mail.manage.errors.join("；");}
+        self.drain_mail_queued_actions();
+    }
+    pub(crate) fn clear_pending_mail(&mut self,account:&str,uid:u32){
+        self.mail.dismissed_pending.insert((account.to_ascii_lowercase(), uid));
+        self.mail.pending_mails.retain(|(a,id)|!(*id==uid && a.eq_ignore_ascii_case(account)));
+        let matches=|alert:&crate::extras::Alert|alert.mail_ref.as_ref().is_some_and(|(a,id)|*id==uid && a.eq_ignore_ascii_case(account))
+            || matches!(&alert.source,crate::extras::AlertSource::MailCode(a,id) if *id==uid && a.eq_ignore_ascii_case(account));
+        self.alerts.retain(|a|!matches(a));
+        if self.notice.as_ref().is_some_and(matches){self.notice=None;}
+        if self.hud_notice.as_ref().is_some_and(matches){self.hud_notice=None;}
+        if self.mail.pending_mails.is_empty(){
+            self.mail.side_popup=false;
+            self.mail.side_popup_index=0;
+        }else if self.mail.side_popup_index>=self.mail.pending_mails.len(){
+            self.mail.side_popup_index=self.mail.pending_mails.len()-1;
+        }
+    }
+    pub(crate) fn mail_quick_action(&mut self,account:&str,action:Action){
+        if !self.module_on(crate::app::MAIL_PAGE){return;}
+        let uid=match action{Action::Read{uid,..}|Action::Move{uid}=>uid,_=>return};
+        self.clear_pending_mail(account,uid);
+        let feedback=match action{
+            Action::Read{seen:true,..}=>"已标为已读",
+            Action::Read{seen:false,..}=>"已标为未读",
+            Action::Move{..}=>if self.settings.mail_sync_operations{"已移到回收站"}else{"已移到本机回收站"},
+            _=>"",
+        };
+        if !self.mail.manage.local_loaded{
+            if !cfg!(test){self.mail_reload_local();}
+            self.mail.manage.local_loaded=true;
+        }
+        if self.mail_ready(account,Folder::Inbox){
+            self.mail_manage_request(Some(account),Folder::Inbox,action);
+        }else{
+            self.mail.queued_actions.retain(|(a,old)|!(a.eq_ignore_ascii_case(account) && matches!((old,&action),(Action::Read{uid:u1,..},Action::Read{uid:u2,..})|(Action::Move{uid:u1},Action::Move{uid:u2}) if u1==u2)));
+            self.mail.queued_actions.push((account.to_string(),action));
+            if self.mail.manage.pending.is_empty(){
+                self.mail_manage_request(Some(account),Folder::Inbox,Action::Load);
+            }
+        }
+        if !feedback.is_empty(){
+            self.say(feedback);
+            self.toast_below=true;
+        }
+    }
+    pub(crate) fn drain_mail_queued_actions(&mut self){
+        if !self.module_on(crate::app::MAIL_PAGE)||!self.mail.manage.pending.is_empty()||self.mail.queued_actions.is_empty(){return;}
+        if let Some(pos)=self.mail.queued_actions.iter().position(|(a,_)|self.mail_ready(a,Folder::Inbox)){
+            let (account,action)=self.mail.queued_actions.remove(pos);
+            self.mail_manage_request(Some(&account),Folder::Inbox,action);
+            return;
+        }
+        if let Some((account,_))=self.mail.queued_actions.first().cloned(){
+            if self.mail.accounts.iter().any(|a|a.enabled&&a.email.eq_ignore_ascii_case(&account)){
+                self.mail_manage_request(Some(&account),Folder::Inbox,Action::Load);
+            }else{
+                self.mail.queued_actions.remove(0);
+            }
+        }
+    }
+    pub(crate) fn sync_pending_mails_from_inbox(&mut self) {
+        if !self.settings.notifications || !self.module_on(crate::app::MAIL_PAGE) {
+            self.mail.pending_mails.clear();
+            self.mail.side_popup = false;
+            return;
+        }
+        let only_codes = self.settings.mail_code_only_notifications;
+        let pending = std::mem::take(&mut self.mail.pending_mails);
+        let mut next_pending: Vec<(String, u32)> = pending
+            .into_iter()
+            .filter(|(a, uid)| {
+                self.mail
+                    .recent
+                    .iter()
+                    .find(|m| m.uid == *uid && m.account.eq_ignore_ascii_case(a))
+                    .is_some_and(|m| {
+                        (!only_codes || m.code.is_some())
+                            && self.mail_seen(m, Folder::Inbox) != Some(true)
+                    })
+            })
+            .collect();
+        for item in &self.mail.recent {
+            if only_codes && item.code.is_none() {
+                continue;
+            }
+            if self.mail_seen(item, Folder::Inbox) != Some(false) {
+                continue;
+            }
+            let email = item.account.to_ascii_lowercase();
+            if self.mail.dismissed_pending.contains(&(email.clone(), item.uid)) {
+                continue;
+            }
+            if next_pending
+                .iter()
+                .any(|(a, id)| *id == item.uid && a.eq_ignore_ascii_case(&email))
+            {
+                continue;
+            }
+            next_pending.push((item.account.clone(), item.uid));
+            if next_pending.len() >= 20 {
+                break;
+            }
+        }
+        self.mail.pending_mails = next_pending;
+        if self.mail.pending_mails.is_empty() {
+            self.mail.side_popup = false;
+            self.mail.side_popup_index = 0;
+        } else if self.mail.side_popup_index >= self.mail.pending_mails.len() {
+            self.mail.side_popup_index = self.mail.pending_mails.len() - 1;
+        }
+    }
+    pub(crate) fn mail_background_manage_tick(&mut self){
+        if !self.module_on(crate::app::MAIL_PAGE){return;}
+        if !self.mail.manage.local_loaded{
+            if !cfg!(test){self.mail_reload_local();}
+            self.mail.manage.local_loaded=true;
+        }
+        if !self.mail.queued_actions.is_empty(){
+            self.drain_mail_queued_actions();
+            return;
+        }
+        let has_enabled = self.mail.accounts.iter().any(|a| a.enabled);
+        if !cfg!(test)
+            && self.settings.notifications
+            && has_enabled
+            && self.mail.manage.pending.is_empty()
+            && self.t >= self.mail.manage.next_refresh
+        {
+            let interval = if self.mail.pending_mails.is_empty() {
+                (self.settings.mail_interval.max(60)) as f64
+            } else {
+                60.0
+            };
+            self.mail.manage.next_refresh = self.t + interval;
+            self.mail_manage_request(None, Folder::Inbox, Action::Load);
+        }
     }
     pub(crate) fn mail_open(&mut self,item:&Item){
+        self.clear_pending_mail(&item.account,item.uid);
         self.mail.open_uid=Some((item.account.clone(),item.uid));
         self.mail.manage.auto_read=Some((item.account.clone(),item.uid));
     }

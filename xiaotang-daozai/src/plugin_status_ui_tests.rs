@@ -166,7 +166,7 @@ fn plugin_settings_pages_gear_routes_by_id_and_sidebar_fits() {
         for (_, name) in standalone { assert!(visible(&output, name, true), "侧栏未完整显示 {name}"); }
         assert!(visible(&output, "插件", true));
         assert_eq!(visible_rows(&output, "插件", false), 1, "独立详情只在标题标记插件来源");
-        assert!(visible(&output, "关于", true));
+        assert!(!visible(&output, "关于", true));
         assert!(visible(&output, "打开功能页", false));
         assert!(visible(&output, "启用金价测试", false));
         assert!(visible(&output, "金价测试专用参数", false));

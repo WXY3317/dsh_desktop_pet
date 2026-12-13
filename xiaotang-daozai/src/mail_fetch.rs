@@ -20,11 +20,13 @@ fn parts(body:&BodyStructure<'_>,path:&mut Vec<u32>,out:&mut Vec<Vec<u32>>){
 }
 
 fn make_item(parsed:Parsed,fetch:&imap::types::Fetch,account:&Account)->Item{
+    let uid = fetch.uid.unwrap_or(0);
+    super::remember_reply_meta(&account.email, uid, &parsed.reply_addr, &parsed.message_id);
     Item {received_unix: fetch.internal_date().map(|d|d.timestamp()), account:account.email.clone(),
         from:if parsed.from.is_empty(){account.email.clone()}else{parsed.from.clone()},
         subject:if parsed.subject.is_empty(){"（无主题）".into()}else{parsed.subject.clone()},
         time:fetch.internal_date().map(|d|d.with_timezone(&chrono::Local).format("%m-%d %H:%M").to_string()).unwrap_or_default(),
-        code:code_of(&parsed),summary:body_of(&parsed).into(),html:parsed.html.clone().into(),links:links_of(&parsed),meeting:meeting_of(&parsed.calendar),uid:fetch.uid.unwrap_or(0)}
+        code:code_of(&parsed),summary:body_of(&parsed).into(),html:parsed.html.clone().into(),links:links_of(&parsed),meeting:meeting_of(&parsed.calendar),uid}
 }
 
 /// 服务器明确拒绝了这条命令（NO / BAD）：连接仍然同步，可以换一种方式读这封信。
@@ -71,6 +73,137 @@ pub(crate) fn item<S:Read+Write>(session:&mut imap::Session<S>,uid:u32,account:&
     }
     if !parsed.text.trim().is_empty(){parsed.emphasized.clear();}
     Ok(Some(make_item(parsed,fetch,account)))
+}
+
+const MAX_CID_IMAGE_OCTETS: u32 = 8 * 1024 * 1024;
+const MAX_CID_IMAGE_PARTS: usize = 16;
+
+pub(crate) fn normalize_cid(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let stripped = trimmed
+        .strip_prefix("cid:")
+        .or_else(|| trimmed.strip_prefix("CID:"))
+        .unwrap_or(trimmed)
+        .trim()
+        .trim_start_matches('<')
+        .trim_end_matches('>')
+        .trim();
+    stripped.to_ascii_lowercase()
+}
+
+fn image_parts(
+    body: &BodyStructure<'_>,
+    path: &mut Vec<u32>,
+    wanted: &std::collections::HashSet<String>,
+    out: &mut Vec<(Vec<u32>, Option<String>)>,
+) {
+    if out.len() >= MAX_CID_IMAGE_PARTS {
+        return;
+    }
+    match body {
+        BodyStructure::Multipart { bodies, .. } => {
+            for (i, sub) in bodies.iter().enumerate() {
+                path.push(i as u32 + 1);
+                image_parts(sub, path, wanted, out);
+                path.pop();
+            }
+        }
+        BodyStructure::Basic { common, other, .. } | BodyStructure::Text { common, other, .. } => {
+            if other.octets > MAX_CID_IMAGE_OCTETS {
+                return;
+            }
+            let cid = other.id.map(normalize_cid).filter(|id| !id.is_empty());
+            let is_image = common.ty.ty.eq_ignore_ascii_case("image");
+            let cid_match = cid.as_ref().is_some_and(|id| wanted.contains(id));
+            if cid_match || (is_image && cid.is_none()) {
+                out.push((if path.is_empty() { vec![1] } else { path.clone() }, cid));
+            }
+        }
+        BodyStructure::Message { .. } => {}
+    }
+}
+
+pub(crate) fn fetch_cid_images_from_session<S: Read + Write>(
+    session: &mut imap::Session<S>,
+    uid: u32,
+    wanted: &[String],
+) -> Result<std::collections::HashMap<String, Vec<u8>>, String> {
+    let wanted_set: std::collections::HashSet<String> = wanted.iter().map(|c| normalize_cid(c)).filter(|c| !c.is_empty()).collect();
+    if wanted_set.is_empty() || uid == 0 {
+        return Ok(std::collections::HashMap::new());
+    }
+    let fetched = session
+        .uid_fetch(uid.to_string(), "(UID BODYSTRUCTURE)")
+        .map_err(|_| "读取邮件图片结构失败".to_string())?;
+    let Some(fetch) = fetched.iter().find(|f| f.uid == Some(uid)) else {
+        return Ok(std::collections::HashMap::new());
+    };
+    let Some(body) = fetch.bodystructure() else {
+        return Ok(std::collections::HashMap::new());
+    };
+    let mut selected = Vec::new();
+    image_parts(body, &mut Vec::new(), &wanted_set, &mut selected);
+    let mut out = std::collections::HashMap::new();
+    for (path, known_cid) in selected {
+        let section = path.iter().map(u32::to_string).collect::<Vec<_>>().join(".");
+        let Ok(part) = session.uid_fetch(uid.to_string(), format!("(UID BODY.PEEK[{section}.MIME] BODY.PEEK[{section}])")) else {
+            continue;
+        };
+        let Some((header, body_bytes)) = part.iter().find(|f| f.uid == Some(uid)).and_then(|f| {
+            Some((
+                f.section(&SectionPath::Part(path.clone(), Some(MessageSection::Mime)))?,
+                f.section(&SectionPath::Part(path, None))?,
+            ))
+        }) else {
+            continue;
+        };
+        let mut raw = Vec::with_capacity(header.len() + body_bytes.len() + 2);
+        raw.extend_from_slice(header);
+        if !header.ends_with(b"\r\n\r\n") {
+            raw.extend_from_slice(b"\r\n");
+        }
+        raw.extend_from_slice(body_bytes);
+        let Ok(parsed) = mailparse::parse_mail(&raw) else { continue };
+        let header_cid = parsed
+            .headers
+            .iter()
+            .find(|h| h.get_key().eq_ignore_ascii_case("Content-ID"))
+            .map(|h| normalize_cid(&h.get_value()))
+            .filter(|id| !id.is_empty());
+        let cid = known_cid.or(header_cid);
+        let Some(cid) = cid.filter(|id| wanted_set.contains(id)) else { continue };
+        if let Ok(decoded) = parsed.get_body_raw() {
+            if !decoded.is_empty() && decoded.len() <= MAX_CID_IMAGE_OCTETS as usize {
+                out.insert(cid, decoded);
+            }
+        }
+    }
+    Ok(out)
+}
+
+pub(crate) fn fetch_cid_images(
+    account: &Account,
+    folder: crate::mail_manage::Folder,
+    uid: u32,
+    wanted: &[String],
+) -> Result<std::collections::HashMap<String, Vec<u8>>, String> {
+    if wanted.is_empty() || uid == 0 {
+        return Ok(std::collections::HashMap::new());
+    }
+    if account.provider == super::Provider::Gmail {
+        return crate::gmail_api::fetch_cid_images(account, folder, uid, wanted);
+    }
+    let password = super::secrets::load(&account.credential_key())?;
+    let mut session = super::net::connect(account, &password)?;
+    let mailbox = if folder == crate::mail_manage::Folder::Trash {
+        crate::mail_manage::find_trash(&mut session)?
+    } else {
+        "INBOX".to_string()
+    };
+    session.examine(&mailbox).map_err(|_| "无法打开邮件文件夹".to_string())?;
+    let result = fetch_cid_images_from_session(&mut session, uid, wanted);
+    let _ = session.logout();
+    result
 }
 
 #[cfg(test)]
@@ -166,6 +299,26 @@ mod tests {
         assert_eq!(item.code.as_deref(),Some("834921"));
         assert_eq!(item.links[0].url,"https://example.com/doc?a=1&b=2");assert_eq!(item.links[0].label,"打开文档");
         assert_eq!(item.meeting.unwrap().title,"项目评审");assert!(!commands.contains("BODY.PEEK[2]"));
+    }
+
+    #[test]
+    fn cid_image_fetch_downloads_only_matching_small_inline_images(){
+        use base64::Engine;
+        let payload = b"\x89PNG\r\n\x1a\nhello";
+        let b64 = base64::engine::general_purpose::STANDARD.encode(payload);
+        let structure = r#"(("TEXT" "HTML" ("CHARSET" "UTF-8") NIL NIL "7BIT" 64 1)("IMAGE" "PNG" NIL "<banner@bank.cn>" NIL "BASE64" 32)("APPLICATION" "ZIP" NIL "<huge@bank.cn>" NIL "BASE64" 20000000) "RELATED")"#;
+        let mime = "Content-Type: image/png\r\nContent-ID: <banner@bank.cn>\r\nContent-Transfer-Encoding: base64\r\n\r\n";
+        let reply = format!(
+            "* 1 FETCH (UID 42 BODYSTRUCTURE {structure})\r\na2 OK fetch\r\n* 1 FETCH (UID 42 BODY[2.MIME] {} BODY[2] {})\r\na3 OK fetch\r\n",
+            literal(mime),
+            literal(&b64)
+        );
+        let (mut session, output) = wire(&reply);
+        let map = fetch_cid_images_from_session(&mut session, 42, &["cid:banner@bank.cn".into(), "huge@bank.cn".into()]).unwrap();
+        assert_eq!(map.get("banner@bank.cn").map(Vec::as_slice), Some(payload.as_slice()));
+        assert!(!map.contains_key("huge@bank.cn"));
+        let commands = String::from_utf8(output.lock().unwrap().clone()).unwrap();
+        assert!(commands.contains("BODY.PEEK[2.MIME]") && !commands.contains("BODY.PEEK[3"));
     }
 
     #[test]

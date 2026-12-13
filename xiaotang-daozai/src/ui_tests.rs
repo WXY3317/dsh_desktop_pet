@@ -8086,59 +8086,6 @@ fn settings_theme_follows_system_and_preserves_island_style() {
 }
 
 #[test]
-#[ignore = "按需导出关于页支持作者预览"]
-fn about_support_preview() {
-    let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
-    let dest=std::path::PathBuf::from(std::env::var_os("DAOZAI_SUPPORT_PREVIEW_DIR").expect("需指定预览目录"));
-    std::fs::create_dir_all(&dest).unwrap();
-    let mut h=H::new();h.app.open_settings();h.app.settings_tab=9;h.ctx.set_embed_viewports(false);
-    let output=std::sync::Arc::new(std::sync::Mutex::new(None));let capture=output.clone();
-    egui::Context::set_immediate_viewport_renderer(move|ctx,mut viewport|{
-        let id=viewport.ids.this;
-        let raw=egui::RawInput{viewport_id:id,screen_rect:Some(Rect::from_min_size(Pos2::ZERO,egui::vec2(690.0,560.0))),
-            viewports:std::iter::once((id,egui::ViewportInfo{native_pixels_per_point:Some(1.0),..Default::default()})).collect(),..Default::default()};
-        *capture.lock().unwrap()=Some(ctx.run(raw,|ctx|(viewport.viewport_ui_cb)(ctx)));
-    });
-    let mut raster=crate::preview_raster::Raster::new(690,560);
-    for dark in [true,false] { for (mode,open,wall) in [("closed",false,false),("open",true,false),("wall",false,true)] {
-        h.app.settings.settings_theme=if dark{crate::settings_theme::SettingsTheme::Dark}else{crate::settings_theme::SettingsTheme::Light};
-        h.ctx.data_mut(|data|{
-            data.insert_temp(egui::Id::new("support-author-open"),open);
-            data.insert_temp(egui::Id::new("support-author-wall"),wall);
-        });
-        for frame in 0..4 {
-            let root=h.ctx.run(Default::default(),|ctx|h.app.settings_ui(ctx,false));
-            let child=output.lock().unwrap().take().unwrap();
-            raster.update_textures(&root.textures_delta);raster.update_textures(&child.textures_delta);
-            if frame==3 {
-                raster.buf.fill([0.0,0.0,0.0,1.0]);
-                raster.draw(&h.ctx.tessellate(child.shapes.clone(),child.pixels_per_point),child.pixels_per_point);
-                let mut rgba=Vec::new();raster.to_rgba8(&mut rgba);
-                image::save_buffer(dest.join(format!("about-{}-{mode}.png",if dark{"dark"}else{"light"})),&rgba,690,560,image::ColorType::Rgba8).unwrap();
-                let has_wechat=child.shapes.iter().any(|shape|matches!(&shape.shape,egui::Shape::Text(text) if text.galley.text()=="微信支付"));
-                assert_eq!(has_wechat,open);
-                if wall {
-                    assert!(child.shapes.iter().any(|shape| matches!(&shape.shape,egui::Shape::Rect(image)
-                        if image.brush.is_some() && image.rect.width()>350.0 && image.rect.height()>450.0)),
-                        "感谢墙应撑满可用宽度，超出窗口的部分可滚动查看");
-                }
-                let labels: &[&str] = match mode {
-                    "closed" => &["请喝咖啡 · 支持作者", "完全自愿 · 感谢每一份支持 · 不影响功能使用", "最近支持", "查看感谢墙 →"],
-                    "open" => &["返回", "完全自愿 · 感谢每一份支持 · 不影响功能使用"],
-                    _ => &["感谢墙", "← 返回", "按累计支持排序"],
-                };
-                for &label in labels {
-                    let shape=child.shapes.iter().find(|shape|matches!(&shape.shape,egui::Shape::Text(text) if text.galley.text()==label)).unwrap_or_else(||panic!("{mode} 状态的控件必须可见：{label}"));
-                    assert!(shape.clip_rect.contains_rect(shape.shape.visual_bounding_rect()),"默认窗口中内容不能被裁切：{label}");
-                }
-            }
-            raster.free_textures(&root.textures_delta);raster.free_textures(&child.textures_delta);
-        }
-    } }
-}
-
-
-#[test]
 fn mail_report_open_settings_matrix() {
     let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
     let mut h=H::new();h.ctx.set_embed_viewports(false);
@@ -8217,21 +8164,40 @@ fn mail_report_save_and_failure_paths() {
     let _cleanup_gmail = Cleanup(gmail.clone());
     h.app.mail.form.provider = crate::mail::Provider::Gmail;
     h.app.mail.form.email = gmail.clone();
-    h.app.mail.form.password = "synthetic-gmail-secret".into();
+    h.app.mail.form.password.clear();
     click(&mut h, "直连（默认）");
     click(&mut h, "使用 Windows 手动代理");
-    click(&mut h, "测试连接");
-    let tested = h.app.pending.iter().find_map(|cmd| match cmd {
-        crate::app::Cmd::MailTest(account, _) if account.email == gmail => Some(account.clone()),
-        _ => None,
-    }).unwrap();
-    assert!(tested.use_windows_proxy);
-    click(&mut h, "保存并开始监控");
+    assert!(h.app.mail.form.use_windows_proxy, "Gmail 弹窗应支持选择 Windows 手动代理");
+    frame(&mut h, vec![]);
+    let has_text = |h: &H, needle: &str| {
+        h.shapes.iter().any(|s| match &s.shape {
+            egui::Shape::Text(t) => t.galley.text().contains(needle),
+            _ => false,
+        })
+    };
+    assert!(has_text(&h, "浏览器登录 Google 邮箱"), "Gmail 弹窗应提供 OAuth 2.0 浏览器登录");
+    assert!(!has_text(&h, "保存并开始监控"), "Gmail 弹窗不应再显示已取消的密码保存按钮");
+    assert!(!has_text(&h, "应用专用密码"), "Gmail 弹窗不应再显示应用专用密码引导");
+
+    let oauth_secret = crate::gmail_oauth::encode_oauth_secret(&crate::gmail_oauth::OAuthSecret {
+        client_id: "cid".into(),
+        client_secret: "csec".into(),
+        refresh_token: "synthetic-gmail-refresh".into(),
+    });
+    let gmail_account = crate::mail::Account {
+        email: gmail.clone(),
+        provider: crate::mail::Provider::Gmail,
+        custom: None,
+        enabled: true,
+        use_windows_proxy: h.app.mail.form.use_windows_proxy,
+    };
+    crate::mail::secrets::save(&gmail_account.credential_key(), &oauth_secret).unwrap();
+    h.app.mail.accounts.push(gmail_account.clone());
+    h.app.mail_accounts_changed();
     let saved = crate::mail::load_accounts();
-    assert_eq!(saved.iter().find(|account| account.email == gmail), Some(&tested));
-    assert!(h.app.mail.form.use_windows_proxy, "账号保存后弹窗里的测试仍应使用原连接方式");
+    assert_eq!(saved.iter().find(|account| account.email == gmail), Some(&gmail_account));
     assert!(!saved[0].use_windows_proxy);
-    assert_eq!(crate::mail::secrets::load(&gmail).unwrap(), "synthetic-gmail-secret");
+    assert_eq!(crate::mail::secrets::load(&gmail).unwrap(), oauth_secret);
 
     h.app.mail.form.open = false;
     click(&mut h, "使用 Windows 手动代理");
@@ -8240,7 +8206,7 @@ fn mail_report_save_and_failure_paths() {
     let changed = crate::mail::load_accounts();
     assert_eq!(changed[0], saved[0]);
     assert!(!changed.iter().find(|account| account.email == gmail).unwrap().use_windows_proxy);
-    assert_eq!(crate::mail::secrets::load(&gmail).unwrap(), "synthetic-gmail-secret");
+    assert_eq!(crate::mail::secrets::load(&gmail).unwrap(), oauth_secret);
 }
 
 #[test]
@@ -11592,6 +11558,367 @@ fn performance_morph_film() {
         for (i,frame) in chunk.iter().enumerate(){image::imageops::replace(&mut sheet,frame,0,560*i as i64);}
         sheet.save(dir.join(format!("morph-{n}.png"))).unwrap();
     }
+}
+
+#[test]
+fn island_lyrics_bar_renders_proxy_led_beside_playback_bars() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut h = H::new();
+    h.app.settings.island_lyrics = true;
+    h.media = crate::smtc::NowPlaying {
+        title: "Track".into(),
+        artist: "Artist".into(),
+        playing: true,
+        position: 7.0,
+        duration: 120.0,
+        ..Default::default()
+    };
+    h.app.set_lyrics("Track", "Artist", 120.0, crate::lyrics::parse_lrc("[00:05]已经慢慢凋谢\n[00:10]下一句"));
+    for _ in 0..60 {
+        h.frame(vec![]);
+    }
+    assert!(!h.app.open);
+    let pet_width = if h.app.pet_enabled() { 48.0 } else { 0.0 };
+    let bar_width = crate::app::LYRIC_BAR_W + pet_width;
+    let expected_led_x = WIN_W / 2.0 + bar_width / 2.0 - 38.0;
+    let expected_led_y = 15.0;
+    let led_circles: Vec<_> = h.shapes.iter().filter_map(|s| match &s.shape {
+        egui::Shape::Circle(c)
+            if (c.center.x - expected_led_x).abs() < 2.0
+                && (c.center.y - expected_led_y).abs() < 2.0
+                && c.fill.a() > 0 =>
+        {
+            Some(c)
+        }
+        _ => None,
+    }).collect();
+    assert!(
+        led_circles.len() >= 2,
+        "音乐歌词状态栏应绘制代理连接呼吸灯（外圈光晕 + 内核圆点），实际找到 {} 个圆",
+        led_circles.len()
+    );
+}
+
+#[test]
+fn new_mail_side_badge_opens_quick_action_popup_for_read_and_delete() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut h = H::new();
+    h.app.settings.mail_sync_operations = true;
+    let account = crate::mail::Account {
+        email: "bank@example.com".into(),
+        provider: crate::mail::Provider::Mail163,
+        custom: None,
+        enabled: true,
+        use_windows_proxy: false,
+    };
+    h.app.mail.accounts = vec![account.clone()];
+    h.app.mail.manage.identities.insert("bank@example.com".into(), account.clone());
+    h.app.mail.manage.data.insert(
+        ("bank@example.com".into(), crate::mail_manage::Folder::Inbox),
+        crate::mail_manage::Snapshot { validity: 7, entries: vec![(101, false), (102, false)], items: vec![] },
+    );
+
+    let mk = |uid: u32, subject: &str| crate::mail::Item {
+        account: "bank@example.com".into(),
+        from: "建设银行".into(),
+        subject: subject.into(),
+        time: "12-12 18:00".into(),
+        code: None,
+        received_unix: Some(1_800_000_000 + uid as i64),
+        summary: "账单正文".into(),
+        html: "<p><img src=\"https://img.example.com/ribbon.png\" alt=\"飘带\">账单正文</p>".into(),
+        links: vec![],
+        meeting: None,
+        uid,
+    };
+    h.app.mail_event(crate::mail::Event::Mail { item: mk(101, "信用卡电子账单"), new: true });
+    h.app.mail_event(crate::mail::Event::Mail { item: mk(102, "还款提醒"), new: true });
+    assert_eq!(h.app.mail.pending_mails.len(), 2);
+
+    // 等两封新邮件的横幅依次收起，验证侧边邮件图标与红点持续保留（类似微信/钉钉）。
+    for _ in 0..3 {
+        h.t += 10.0;
+        h.frame(vec![]);
+    }
+    for _ in 0..30 {
+        h.frame(vec![]);
+    }
+    assert!(h.app.notice.is_none());
+    let stack_resp = h.ctx.read_response(egui::Id::new(("card", true, "mail-unread-stack")))
+        .expect("收起态侧边应显示新邮件图标入口");
+    h.click(stack_resp.interact_rect.center());
+    h.frame(vec![]);
+    assert!(h.app.mail.side_popup, "点击侧边邮件图标应展开快捷操作卡片");
+    assert!(h.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == "标为已读")));
+    assert!(h.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == "删除")));
+
+    // 快捷「标为已读」：处理最新一封 (102)，立即发出 Read 请求并切到下一封 (101)。
+    h.cmds.clear();
+    h.click_text("标为已读");
+    h.frame(vec![]);
+    assert!(
+        h.cmds.iter().any(|cmd| matches!(
+            cmd,
+            crate::app::Cmd::MailManage(req)
+                if req.action == crate::mail_manage::Action::Read { uid: 102, seen: true }
+        )),
+        "侧边快捷标为已读应提交 Read 请求"
+    );
+    assert_eq!(h.app.mail.pending_mails, vec![("bank@example.com".into(), 101)]);
+    assert!(h.app.mail.side_popup, "还有剩余新邮件时保持卡片打开便于连续处理");
+
+    // 模拟上一条服务器操作完成，再点快捷「删除」处理 101。
+    h.app.mail.manage.pending.clear();
+    h.cmds.clear();
+    h.click_text("删除");
+    h.frame(vec![]);
+    assert!(
+        h.cmds.iter().any(|cmd| matches!(
+            cmd,
+            crate::app::Cmd::MailManage(req)
+                if req.action == crate::mail_manage::Action::Move { uid: 101 }
+        )),
+        "侧边快捷删除应提交 Move 到回收站请求"
+    );
+    assert!(h.app.mail.pending_mails.is_empty());
+    assert!(!h.app.mail.side_popup, "全部处理后自动收起卡片");
+}
+
+#[test]
+fn mail_side_quick_action_queues_until_inbox_snapshot_loads() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut h = H::new();
+    h.app.settings.mail_sync_operations = true;
+    let account = crate::mail::Account {
+        email: "fresh@example.com".into(),
+        provider: crate::mail::Provider::Qq,
+        custom: None,
+        enabled: true,
+        use_windows_proxy: false,
+    };
+    h.app.mail.accounts = vec![account.clone()];
+    let item = crate::mail::Item {
+        account: "fresh@example.com".into(),
+        from: "系统通知".into(),
+        subject: "刚到的邮件".into(),
+        time: "18:05".into(),
+        code: None,
+        received_unix: Some(1_800_000_200),
+        summary: "正文".into(),
+        html: String::new().into(),
+        links: vec![],
+        meeting: None,
+        uid: 55,
+    };
+    h.app.mail_event(crate::mail::Event::Mail { item: item.clone(), new: true });
+
+    // 从未打开邮件页（manage.data 为空）时直接点横幅/侧边「标为已读」：先拉取状态再自动执行。
+    h.app.mail_quick_action("fresh@example.com", crate::mail_manage::Action::Read { uid: 55, seen: true });
+    h.frame(vec![]);
+    assert!(h.app.mail.pending_mails.is_empty());
+    let load_req = h.cmds.iter().find_map(|c| match c {
+        crate::app::Cmd::MailManage(r) if r.action == crate::mail_manage::Action::Load => Some(r.clone()),
+        _ => None,
+    }).expect("状态未同步时应先触发一次 Load");
+
+    h.cmds.clear();
+    h.app.mail_managed(crate::mail_manage::Completed {
+        request: load_req,
+        result: Ok(crate::mail_manage::Snapshot { validity: 9, entries: vec![(55, false)], items: vec![] }),
+    });
+    h.frame(vec![]);
+    assert!(
+        h.cmds.iter().any(|c| matches!(
+            c,
+            crate::app::Cmd::MailManage(r) if r.action == crate::mail_manage::Action::Read { uid: 55, seen: true }
+        )),
+        "状态同步完成后应自动执行排队的快捷标为已读"
+    );
+}
+
+#[test]
+fn existing_unread_inbox_mail_shows_side_badge_like_wechat() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut h = H::new();
+    h.app.settings.mail_sync_operations = true;
+    let account = crate::mail::Account {
+        email: "inbox@example.com".into(),
+        provider: crate::mail::Provider::Mail163,
+        custom: None,
+        enabled: true,
+        use_windows_proxy: false,
+    };
+    h.app.mail.accounts = vec![account.clone()];
+    let unread = crate::mail::Item {
+        account: "inbox@example.com".into(),
+        from: "GitHub".into(),
+        subject: "已有未读邮件".into(),
+        time: "19:30".into(),
+        code: None,
+        received_unix: Some(1_800_000_300),
+        summary: "正文".into(),
+        html: String::new().into(),
+        links: vec![],
+        meeting: None,
+        uid: 88,
+    };
+    // 模拟启动后收件箱快照返回已有未读邮件（非新到达）。
+    h.app.mail_managed(crate::mail_manage::Completed {
+        request: crate::mail_manage::Request {
+            account: account.clone(),
+            folder: crate::mail_manage::Folder::Inbox,
+            validity: None,
+            known: vec![],
+            extra: vec![],
+            action: crate::mail_manage::Action::Load,
+        },
+        result: Ok(crate::mail_manage::Snapshot {
+            validity: 12,
+            entries: vec![(88, false)],
+            items: vec![unread],
+        }),
+    });
+    assert_eq!(h.app.mail.pending_mails, vec![("inbox@example.com".into(), 88)]);
+    for _ in 0..20 {
+        h.frame(vec![]);
+    }
+    let stack_resp = h.ctx.read_response(egui::Id::new(("card", true, "mail-unread-stack")))
+        .expect("已有未读邮件也应像微信一样在灵动岛右侧显示邮件图标+红点");
+    h.click(stack_resp.interact_rect.center());
+    h.frame(vec![]);
+    assert!(h.app.mail.side_popup);
+    assert!(h.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == "标为已读")));
+    assert!(h.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == "删除")));
+
+    // 展开态点击外侧未读胶囊时，浮卡应落在胶囊右侧扩展画布区，绝不能盖到主面板上造成重影。
+    h.app.mail.side_popup = false;
+    h.app.show_page(5);
+    for _ in 0..40 {
+        h.t += 0.05;
+        h.frame(vec![]);
+    }
+    let capsule_resp = h.ctx.read_response(egui::Id::new(("card", true, "mail-unread-capsule")))
+        .expect("展开态外侧未读胶囊应显示邮件图标");
+    h.click(capsule_resp.interact_rect.center());
+    h.frame(vec![]);
+    assert!(h.app.mail.side_popup);
+    let read_btn = h.shapes.iter().find_map(|s| match &s.shape {
+        egui::Shape::Text(t) if t.galley.text() == "标为已读" => Some(t.visual_bounding_rect()),
+        _ => None,
+    }).expect("展开态点击邮件图标应显示标为已读按钮");
+    assert!(
+        read_btn.left() > capsule_resp.interact_rect.right(),
+        "展开态侧边邮件浮卡应位于未读胶囊右侧，不能叠在主面板上：popup={read_btn:?}, capsule={:?}",
+        capsule_resp.interact_rect
+    );
+}
+
+#[test]
+fn mail_page_compose_button_and_reader_reply_prefill() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut h = H::new();
+    let acc1 = crate::mail::Account {
+        email: "work@163.com".into(),
+        provider: crate::mail::Provider::Mail163,
+        custom: None,
+        enabled: true,
+        use_windows_proxy: false,
+    };
+    let acc2 = crate::mail::Account {
+        email: "me@gmail.com".into(),
+        provider: crate::mail::Provider::Gmail,
+        custom: None,
+        enabled: true,
+        use_windows_proxy: true,
+    };
+    h.app.mail.accounts = vec![acc1.clone(), acc2.clone()];
+    let item = crate::mail::Item {
+        account: "me@gmail.com".into(),
+        from: "Alice".into(),
+        subject: "项目进度同步".into(),
+        time: "12-12 23:00".into(),
+        code: None,
+        received_unix: Some(1_800_000_900),
+        summary: "请确认本周计划。".into(),
+        html: String::new().into(),
+        links: vec![],
+        meeting: None,
+        uid: 901,
+    };
+    crate::mail::remember_reply_meta("me@gmail.com", 901, "alice@example.com", "<msg-901@example.com>");
+    h.app.mail.recent = vec![item.clone()];
+
+    h.app.show_page(5);
+    h.hover(H::local(220.0, 80.0), 1.0);
+    let compose_resp = h.ctx.read_response(egui::Id::new(("card", true, "mail-compose")))
+        .expect("邮箱页标题右侧应显示写邮件按钮");
+    h.click(compose_resp.interact_rect.center());
+    assert!(h.app.mail.compose.open, "点击写邮件按钮应打开写邮件窗口");
+    assert!(!h.app.mail.compose.reply_mode);
+    assert_eq!(h.app.mail.compose.from_email, "work@163.com");
+
+    // 模拟在全文阅读器里点「回复」：应自动选中收件邮箱作为发件人并填好收件人、主题与引用。
+    h.app.open_mail_composer(Some(&item));
+    assert!(h.app.mail.compose.open && h.app.mail.compose.reply_mode);
+    assert_eq!(h.app.mail.compose.from_email, "me@gmail.com");
+    assert_eq!(h.app.mail.compose.to, "alice@example.com");
+    assert_eq!(h.app.mail.compose.subject, "Re: 项目进度同步");
+    assert_eq!(h.app.mail.compose.in_reply_to.as_deref(), Some("<msg-901@example.com>"));
+    assert!(h.app.mail.compose.body.contains("请确认本周计划。"));
+}
+
+#[test]
+fn opening_fresh_mail_in_reader_enables_delete_after_snapshot() {
+    use crate::mail_manage::{Action, Completed, Folder, Request, Snapshot};
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut h = H::new();
+    h.app.settings.mail_sync_operations = true;
+    let account = crate::mail::Account {
+        email: "inbox@163.com".into(),
+        provider: crate::mail::Provider::Mail163,
+        custom: None,
+        enabled: true,
+        use_windows_proxy: false,
+    };
+    h.app.mail.accounts = vec![account.clone()];
+    // 旧快照里只有 uid 10，尚未包含刚到达的 uid 20。
+    h.app.mail.manage.identities.insert("inbox@163.com".into(), account.clone());
+    h.app.mail.manage.data.insert(
+        ("inbox@163.com".into(), Folder::Inbox),
+        Snapshot { validity: 7, entries: vec![(10, true)], items: vec![] },
+    );
+    let fresh = crate::mail::Item {
+        account: "inbox@163.com".into(),
+        from: "wxy@gmail.com".into(),
+        subject: "test".into(),
+        time: "12-12 23:27".into(),
+        code: None,
+        received_unix: Some(1_800_000_999),
+        summary: "你好啊".into(),
+        html: String::new().into(),
+        links: vec![],
+        meeting: None,
+        uid: 20,
+    };
+    h.app.mail_event(crate::mail::Event::Mail { item: fresh.clone(), new: true });
+    h.app.mail_open_reader(&fresh);
+    assert!(!h.app.mail_reader_ready(&fresh, Folder::Inbox));
+    assert_eq!(h.app.mail.manage.next_refresh, 0.0, "未绑定快照时应立刻触发刷新");
+
+    // 快照同步回包含 uid 20 后，应自动绑定 reader_identity 并启用删除/已读按钮，不能把阅读窗口关掉。
+    h.app.mail_managed(Completed {
+        request: Request {
+            account: account.clone(),
+            folder: Folder::Inbox,
+            validity: Some(7),
+            known: vec![10, 20],
+            extra: vec![],
+            action: Action::Load,
+        },
+        result: Ok(Snapshot { validity: 7, entries: vec![(20, false), (10, true)], items: vec![] }),
+    });
+    assert!(h.app.mail.reading.is_some(), "新邮件进入快照后应保持全文窗口打开");
+    assert!(h.app.mail_reader_ready(&fresh, Folder::Inbox), "同步完成后移到回收站与标为未读按钮必须恢复可用");
 }
 
 #[cfg(all(windows, feature = "sdk-js"))]

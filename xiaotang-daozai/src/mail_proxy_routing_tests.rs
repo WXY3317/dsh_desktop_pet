@@ -37,8 +37,14 @@ fn gmail_proxy_routes_connection_test_background_mail_and_management() {
     };
     let account = decode_accounts(&encode_accounts(&[account])).pop().unwrap();
     let _connection = TestConnection { credential: account.credential_key() };
-    let password = "synthetic-imap-password";
-    secrets::save(&account.credential_key(), password).unwrap();
+    let oauth_secret = crate::gmail_oauth::encode_oauth_secret(&crate::gmail_oauth::OAuthSecret {
+        client_id: "synthetic-client-id".into(),
+        client_secret: "synthetic-client-secret".into(),
+        refresh_token: "synthetic-refresh-token".into(),
+    });
+    let access_token = "synthetic-access-token";
+    crate::gmail_oauth::cache_access_token(&account.credential_key(), access_token.into(), 3600);
+    secrets::save(&account.credential_key(), &oauth_secret).unwrap();
     *TEST_PROXY.lock().unwrap() = Some(proxy_url);
 
     let server = std::thread::spawn(move || {
@@ -59,18 +65,19 @@ fn gmail_proxy_routes_connection_test_background_mail_and_management() {
             let mut request = BufReader::new(&mut socket);
             let mut line = String::new();
             request.read_line(&mut line).unwrap();
-            assert_eq!(line.trim_end(), "CONNECT imap.gmail.com:993 HTTP/1.1");
+            assert_eq!(line.trim_end(), "CONNECT gmail.googleapis.com:443 HTTP/1.1");
             while !line.is_empty() && line != "\r\n" {
                 line.clear();
                 request.read_line(&mut line).unwrap();
-                assert!(!line.contains(password));
+                assert!(!line.contains("synthetic-refresh-token"));
+                assert!(!line.contains(access_token));
             }
             socket.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n").unwrap();
         }
     });
 
     let service = Service::start();
-    service.test(account.clone(), password.into());
+    service.test(account.clone(), oauth_secret);
     service.sync(std::slice::from_ref(&account), 120);
     service.manage(Request {
         account: account.clone(), folder: Folder::Inbox, validity: None,
@@ -84,17 +91,18 @@ fn gmail_proxy_routes_connection_test_background_mail_and_management() {
         match service.try_recv() {
             Some(Event::Test { account: email, ok, note }) => {
                 assert_eq!(email, account.email);
-                assert!(!ok && note.contains("403"));
+                assert!(!ok && (note.contains("403") || note.contains("代理")), "unexpected note: {note}");
                 tested = true;
             }
             Some(Event::Status { account: email, status: Status::Failed(error) }) => {
                 assert_eq!(email, account.email);
-                assert!(error.contains("403"));
+                assert!(error.contains("403") || error.contains("代理"), "unexpected error: {error}");
                 synced = true;
             }
             Some(Event::Managed(completed)) => {
                 assert_eq!(completed.request.account, account);
-                assert!(completed.result.unwrap_err().contains("403"));
+                let err = completed.result.unwrap_err();
+                assert!(err.contains("403") || err.contains("代理"), "unexpected managed error: {err}");
                 managed = true;
             }
             _ => std::thread::sleep(Duration::from_millis(5)),
@@ -125,6 +133,6 @@ fn gmail_proxy_routes_connection_test_background_mail_and_management() {
             std::thread::sleep(Duration::from_millis(5));
         }
     });
-    assert!(net::probe(&custom, password).unwrap_err().contains("TLS"));
+    assert!(net::probe(&custom, "synthetic-imap-password").unwrap_err().contains("TLS"));
     direct_request.join().unwrap();
 }

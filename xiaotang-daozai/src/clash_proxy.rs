@@ -8,6 +8,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -213,6 +214,8 @@ pub struct ClashService {
     last_auto_test: Arc<Mutex<Option<Instant>>>,
     last_traffic: Arc<Mutex<Option<(Instant, u64, u64)>>>,
     last_traffic_poll: Arc<Mutex<Option<Instant>>>,
+    last_tun_retry: Arc<Mutex<Option<Instant>>>,
+    tun_retrying: Arc<AtomicBool>,
     pub ui: ProxyUiState,
 }
 
@@ -263,17 +266,32 @@ impl ClashService {
             last_auto_test: Arc::new(Mutex::new(if connected { Some(Instant::now()) } else { None })),
             last_traffic: Arc::new(Mutex::new(None)),
             last_traffic_poll: Arc::new(Mutex::new(None)),
+            last_tun_retry: Arc::new(Mutex::new(None)),
+            tun_retrying: Arc::new(AtomicBool::new(false)),
             ui: ProxyUiState {
                 add_country_code: "HK".into(),
                 ..Default::default()
             },
         };
-        // 若代理已在运行，启动时后台拉取一次节点与延迟
+        // 若代理已在运行，启动时后台拉取一次节点与延迟；若开启了 TUN 模式但当前未激活，自动尝试重新开启
         if connected {
             let bg = svc.clone();
             std::thread::Builder::new()
                 .name("daozai-clash-init".into())
-                .spawn(move || bg.refresh_nodes_blocking())
+                .spawn(move || {
+                    bg.refresh_nodes_blocking();
+                    let snap = bg.snapshot();
+                    if snap.connected && snap.tun_mode && !snap.tun_active {
+                        if let Some(dir) = snap.engine_dir {
+                            let (_port, ctrl, secret) = read_engine_params(&dir);
+                            let active = patch_mihomo_tun(&ctrl, &secret, true);
+                            let mut st = bg.state.lock().unwrap_or_else(|e| e.into_inner());
+                            if st.connected && st.tun_mode {
+                                st.tun_active = active;
+                            }
+                        }
+                    }
+                })
                 .ok();
         }
         svc
@@ -447,8 +465,88 @@ impl ClashService {
             .ok();
     }
 
+    /// 当代理已连接且开启了 TUN 模式、但虚拟网卡未激活时，后台按节流间隔自动重新打开 TUN。
+    pub fn maybe_auto_retry_tun(&self, ctx: &eframe::egui::Context) {
+        const TUN_RETRY_INTERVAL: Duration = Duration::from_secs(10);
+        let dir = {
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if !st.connected || !st.tun_mode || st.tun_active || st.busy || st.refreshing_nodes {
+                return;
+            }
+            st.engine_dir.clone()
+        };
+        let Some(dir) = dir else {
+            return;
+        };
+        if self.tun_retrying.load(Ordering::Acquire) {
+            return;
+        }
+        let due = {
+            let mut guard = self.last_tun_retry.lock().unwrap_or_else(|e| e.into_inner());
+            match *guard {
+                Some(t0) if t0.elapsed() < TUN_RETRY_INTERVAL => false,
+                _ => {
+                    *guard = Some(Instant::now());
+                    true
+                }
+            }
+        };
+        if !due {
+            return;
+        }
+        if self
+            .tun_retrying
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let me = self.clone();
+        let ctx = ctx.clone();
+        if std::thread::Builder::new()
+            .name("daozai-clash-tun-retry".into())
+            .spawn(move || {
+                struct ResetGuard(Arc<AtomicBool>);
+                impl Drop for ResetGuard {
+                    fn drop(&mut self) {
+                        self.0.store(false, Ordering::Release);
+                    }
+                }
+                let _guard = ResetGuard(me.tun_retrying.clone());
+                let (_port, ctrl, secret) = read_engine_params(&dir);
+                if !controller_alive(&ctrl, &secret) {
+                    return;
+                }
+                let active = if query_mihomo_tun(&ctrl, &secret) == Some(true) {
+                    true
+                } else {
+                    patch_mihomo_tun(&ctrl, &secret, true)
+                };
+                {
+                    let mut st = me.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if st.connected && st.tun_mode {
+                        st.tun_active = active;
+                        if active {
+                            if st.status_text.contains("TUN 未能激活") {
+                                st.status_text = format!("代理已连接（127.0.0.1:{}），TUN 已激活", st.port);
+                            }
+                            if st.action_tip.contains("TUN 未能激活") {
+                                st.action_tip = "虚拟网卡 TUN 已自动重新开启".into();
+                            }
+                        }
+                    }
+                }
+                ctx.request_repaint();
+            })
+            .is_err()
+        {
+            self.tun_retrying.store(false, Ordering::Release);
+        }
+    }
+
     /// 每隔 10 分钟在已连接状态下自动测速并切换到当前所选国家（或全局）内延迟最低的节点。
     pub fn maybe_auto_test(&self, ctx: &eframe::egui::Context) {
+        self.maybe_auto_retry_tun(ctx);
         const AUTO_TEST_INTERVAL: Duration = Duration::from_secs(600);
         let due = {
             let mut guard = self.last_auto_test.lock().unwrap_or_else(|e| e.into_inner());
@@ -731,6 +829,8 @@ impl ClashService {
         let direct_cn = st.direct_cn;
         let prio = st.country_priority.clone();
         let connected = st.connected;
+        let prev_mode = st.mode.clone();
+        let tun_mode = st.tun_mode;
         // 立刻清空旧订阅的节点列表与延迟，避免切换期间界面残留上一个订阅的节点
         st.nodes.clear();
         st.node_delays.clear();
@@ -763,6 +863,15 @@ impl ClashService {
                         }
                         if reloaded {
                             std::thread::sleep(Duration::from_millis(500));
+                            // config.yaml 默认写死 tun.enable: false 与 mode: rule，热重载后需恢复运行态
+                            if !prev_mode.is_empty() && prev_mode != "rule" {
+                                let _ = patch_mihomo_mode(&ctrl, &secret, &prev_mode);
+                            }
+                            if tun_mode {
+                                let active = patch_mihomo_tun(&ctrl, &secret, true);
+                                let mut st = me.state.lock().unwrap_or_else(|e| e.into_inner());
+                                st.tun_active = active;
+                            }
                         }
                         me.refresh_nodes_blocking();
                         {
@@ -1756,24 +1865,65 @@ fn patch_mihomo_mode(ctrl: &str, secret: &str, mode: &str) -> bool {
         .is_ok()
 }
 
-fn patch_mihomo_tun(ctrl: &str, secret: &str, enable: bool) -> bool {
+fn send_mihomo_tun_patch(ctrl: &str, secret: &str, enable: bool) -> bool {
     let url = format!("http://{ctrl}/configs");
     let mut req = ureq::request("PATCH", &url).timeout(Duration::from_secs(4));
     if !secret.is_empty() {
         req = req.set("Authorization", &format!("Bearer {secret}"));
     }
     let body = serde_json::json!({ "tun": { "enable": enable } }).to_string();
-    let _ = req.set("Content-Type", "application/json").send_string(&body);
-    // TUN 虚拟网卡的启停可能晚于 PATCH 响应；等待实际状态收敛，避免误报。
-    for attempt in 0..16 {
-        if query_mihomo_tun(ctrl, secret) == Some(enable) {
-            return enable;
+    req.set("Content-Type", "application/json")
+        .send_string(&body)
+        .is_ok()
+}
+
+fn patch_tun_with_retry<S, Q, W>(enable: bool, mut send: S, mut query: Q, mut sleep: W) -> bool
+where
+    S: FnMut(bool) -> bool,
+    Q: FnMut() -> Option<bool>,
+    W: FnMut(Duration),
+{
+    if !enable {
+        let _ = send(false);
+        for attempt in 0..10 {
+            if query() == Some(false) {
+                return false;
+            }
+            if attempt < 9 {
+                sleep(Duration::from_millis(200));
+            }
         }
-        if attempt < 15 {
-            std::thread::sleep(Duration::from_millis(300));
+        return query().unwrap_or(false);
+    }
+
+    // 开启 TUN 失败时，自动先关闭重置再重新打开，最多重试 3 轮
+    const MAX_ROUNDS: usize = 3;
+    const POLL_ATTEMPTS: usize = 12;
+    for round in 0..MAX_ROUNDS {
+        if round > 0 {
+            let _ = send(false);
+            sleep(Duration::from_millis(400));
+        }
+        let _ = send(true);
+        for attempt in 0..POLL_ATTEMPTS {
+            if query() == Some(true) {
+                return true;
+            }
+            if attempt + 1 < POLL_ATTEMPTS {
+                sleep(Duration::from_millis(250));
+            }
         }
     }
     false
+}
+
+fn patch_mihomo_tun(ctrl: &str, secret: &str, enable: bool) -> bool {
+    patch_tun_with_retry(
+        enable,
+        |val| send_mihomo_tun_patch(ctrl, secret, val),
+        || query_mihomo_tun(ctrl, secret),
+        std::thread::sleep,
+    )
 }
 
 fn query_mihomo_tun(ctrl: &str, secret: &str) -> Option<bool> {
@@ -2218,5 +2368,62 @@ mod engine_path_tests {
         assert_eq!(find_clash_engine_dir_from(stale.to_str().unwrap(), Some(&exe_dir), None), Some(engine.clone()));
         assert_eq!(find_clash_engine_dir_from("clash_engine", Some(&exe_dir), None), Some(engine.clone()));
         std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod tun_retry_tests {
+    use super::*;
+
+    #[test]
+    fn retries_tun_enable_with_reset_until_active() {
+        let mut sent = Vec::new();
+        let enable_rounds = std::cell::Cell::new(0usize);
+        let ok = patch_tun_with_retry(
+            true,
+            |v| {
+                sent.push(v);
+                if v {
+                    enable_rounds.set(enable_rounds.get() + 1);
+                }
+                true
+            },
+            || Some(enable_rounds.get() >= 2),
+            |_| {},
+        );
+        assert!(ok);
+        assert_eq!(sent, vec![true, false, true]);
+    }
+
+    #[test]
+    fn returns_false_after_exhausting_tun_enable_retries() {
+        let mut sent = Vec::new();
+        let ok = patch_tun_with_retry(
+            true,
+            |v| {
+                sent.push(v);
+                true
+            },
+            || Some(false),
+            |_| {},
+        );
+        assert!(!ok);
+        assert_eq!(sent, vec![true, false, true, false, true]);
+    }
+
+    #[test]
+    fn disables_tun_without_re_enabling() {
+        let mut sent = Vec::new();
+        let ok = patch_tun_with_retry(
+            false,
+            |v| {
+                sent.push(v);
+                true
+            },
+            || Some(false),
+            |_| {},
+        );
+        assert!(!ok);
+        assert_eq!(sent, vec![false]);
     }
 }
