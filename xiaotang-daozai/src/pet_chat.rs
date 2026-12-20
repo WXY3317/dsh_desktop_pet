@@ -575,7 +575,14 @@ impl PetChatWindow {
                 }
             }
         }
+        #[cfg(windows)]
         cands.push(PathBuf::from(r"G:\dsh_codex\dsh_codex\characters\deepseek\avatar.webp"));
+        #[cfg(not(windows))]
+        if let Ok(home) = std::env::var("HOME") {
+            let h = PathBuf::from(home);
+            cands.push(h.join(".local/share/daozai/characters/deepseek/avatar.webp"));
+            cands.push(h.join(".config/daozai/characters/deepseek/avatar.webp"));
+        }
         for p in cands {
             if let Ok(bytes) = std::fs::read(&p) {
                 if let Ok(img) = image::load_from_memory(&bytes) {
@@ -3554,8 +3561,19 @@ impl PetChatWindow {
 // ---- WorkBuddy CLI 探测与流式执行（1:1 对齐 workbuddy_provider.py） ----
 
 fn dsh_config_path() -> Option<PathBuf> {
-    let appdata = std::env::var_os("APPDATA")?;
-    Some(PathBuf::from(appdata).join("dsh-pet-standalone").join("config.json"))
+    #[cfg(windows)]
+    {
+        let appdata = std::env::var_os("APPDATA")?;
+        Some(PathBuf::from(appdata).join("dsh-pet-standalone").join("config.json"))
+    }
+    #[cfg(not(windows))]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|s| !s.is_empty()) {
+            return Some(PathBuf::from(xdg).join("dsh-pet-standalone").join("config.json"));
+        }
+        let home = std::env::var_os("HOME")?;
+        Some(PathBuf::from(home).join(".config").join("dsh-pet-standalone").join("config.json"))
+    }
 }
 
 fn workbuddy_home_dir() -> Option<PathBuf> {
@@ -3746,16 +3764,20 @@ fn find_exe_in_path(names: &[&str]) -> Option<PathBuf> {
 }
 
 fn resolve_node_exe() -> String {
-    if let Some(home) = std::env::var_os("USERPROFILE") {
-        let versions = PathBuf::from(&home)
+    if let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) {
+        let home_p = PathBuf::from(&home);
+        let versions = home_p
             .join(".workbuddy")
             .join("binaries")
             .join("node")
             .join("versions");
+        let node_names: &[&str] = if cfg!(windows) { &["node.exe"] } else { &["bin/node", "node"] };
         if let Ok(cur) = std::fs::read_to_string(versions.join("current")) {
-            let cand = versions.join(cur.trim()).join("node.exe");
-            if cand.is_file() {
-                return cand.to_string_lossy().to_string();
+            for rel in node_names {
+                let cand = versions.join(cur.trim()).join(rel);
+                if cand.is_file() {
+                    return cand.to_string_lossy().to_string();
+                }
             }
         }
         if let Ok(rd) = std::fs::read_dir(&versions) {
@@ -3770,13 +3792,35 @@ fn resolve_node_exe() -> String {
                 .collect();
             dirs.sort_by(|a, b| compare_version_names_desc(&a.0, &b.0));
             for (_, d) in dirs {
-                let cand = d.join("node.exe");
-                if cand.is_file() {
-                    return cand.to_string_lossy().to_string();
+                for rel in node_names {
+                    let cand = d.join(rel);
+                    if cand.is_file() {
+                        return cand.to_string_lossy().to_string();
+                    }
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let nvm_dir = home_p.join(".nvm").join("versions").join("node");
+            if let Ok(rd) = std::fs::read_dir(&nvm_dir) {
+                let mut dirs: Vec<(String, PathBuf)> = rd
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| p.is_dir())
+                    .filter_map(|p| Some((p.file_name()?.to_string_lossy().to_string(), p)))
+                    .collect();
+                dirs.sort_by(|a, b| compare_version_names_desc(&a.0, &b.0));
+                for (_, d) in dirs {
+                    let cand = d.join("bin").join("node");
+                    if cand.is_file() {
+                        return cand.to_string_lossy().to_string();
+                    }
                 }
             }
         }
     }
+    #[cfg(windows)]
     for env_key in ["ProgramFiles", "LOCALAPPDATA"] {
         if let Some(base) = std::env::var_os(env_key) {
             let base = PathBuf::from(base);
@@ -3881,6 +3925,24 @@ fn resolve_workbuddy_cmd(custom_bin: &str) -> Result<(String, Vec<String>), Stri
         let npm = PathBuf::from(appdata).join("npm");
         for name in ["workbuddy.cmd", "codebuddy.cmd"] {
             extra_bins.push(npm.join(name));
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        for base in ["/opt/WorkBuddy", "/opt/CodeBuddy", "/opt/CodeBuddy CN"] {
+            roots.push(PathBuf::from(base));
+        }
+        if let Ok(home) = std::env::var("HOME") {
+            let h = PathBuf::from(home);
+            for dir in [
+                h.join(".local/bin"),
+                h.join(".npm-global/bin"),
+                PathBuf::from("/usr/local/bin"),
+            ] {
+                for name in ["workbuddy", "codebuddy"] {
+                    extra_bins.push(dir.join(name));
+                }
+            }
         }
     }
     resolve_workbuddy_cmd_with_roots(custom_bin, &roots, &extra_bins)
@@ -4188,7 +4250,9 @@ fn resolve_workbuddy_workspace(prof: &DshProviderProfile) -> Option<PathBuf> {
     if !ws.is_empty() && Path::new(ws).is_dir() {
         return Some(PathBuf::from(ws));
     }
-    std::env::var_os("USERPROFILE").map(PathBuf::from)
+    std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -4755,7 +4819,7 @@ fn run_workbuddy_once(
     let ws = prof.workbuddy_workspace.trim();
     if !ws.is_empty() && Path::new(ws).is_dir() {
         cmd.current_dir(ws);
-    } else if let Some(home) = std::env::var_os("USERPROFILE") {
+    } else if let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) {
         cmd.current_dir(home);
     }
     if let Some(wb_home) = workbuddy_home_dir() {
@@ -4769,6 +4833,11 @@ fn run_workbuddy_once(
     {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
     }
 
     let mut child = match cmd.spawn() {
@@ -4813,16 +4882,7 @@ fn run_workbuddy_once(
         let reader = BufReader::new(stdout);
         for line_res in reader.lines() {
             if cancel.load(Ordering::Relaxed) {
-                #[cfg(windows)]
-                {
-                    use std::os::windows::process::CommandExt;
-                    let _ = Command::new("taskkill")
-                        .args(["/PID", &child_pid.to_string(), "/T", "/F"])
-                        .creation_flags(0x0800_0000)
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .status();
-                }
+                kill_process_tree(child_pid);
                 let _ = child.kill();
                 break;
             }
@@ -5284,6 +5344,18 @@ fn kill_process_tree(pid: u32) {
             .stderr(Stdio::null())
             .status();
     }
+    #[cfg(target_os = "linux")]
+    unsafe {
+        let p = pid as libc::pid_t;
+        // 优先终止进程组，再兜底直接终止单进程
+        if libc::kill(-p, libc::SIGTERM) != 0 {
+            let _ = libc::kill(p, libc::SIGTERM);
+        }
+        std::thread::sleep(Duration::from_millis(60));
+        if libc::kill(-p, libc::SIGKILL) != 0 {
+            let _ = libc::kill(p, libc::SIGKILL);
+        }
+    }
 }
 
 fn is_dsh_session_lock_or_invalid_error(err: &str) -> bool {
@@ -5353,6 +5425,16 @@ fn resolve_dsh_cmd(custom: &str) -> Result<(PathBuf, Vec<String>, bool), String>
                 .join("dsh.cmd"),
         );
     }
+    #[cfg(not(windows))]
+    {
+        if let Some(home) = std::env::var_os("HOME") {
+            let h = PathBuf::from(home);
+            candidates.push(h.join(".local/bin/dsh"));
+            candidates.push(h.join(".npm-global/bin/dsh"));
+        }
+        candidates.push(PathBuf::from("/usr/local/bin/dsh"));
+        candidates.push(PathBuf::from("/opt/DeepSeek Harness/resources/runtime/cli/bin/dsh"));
+    }
     if let Some(path_var) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&path_var) {
             for name in ["dsh.cmd", "dsh.exe", "dsh"] {
@@ -5368,7 +5450,7 @@ fn resolve_dsh_cmd(custom: &str) -> Result<(PathBuf, Vec<String>, bool), String>
             return Ok((cand, Vec::new(), false));
         }
     }
-    Err("未找到本机 DeepSeek Harness CLI（dsh.cmd），请确认已安装 DeepSeek Harness 或在配置中填写 dsh_bin 路径".into())
+    Err("未找到本机 DeepSeek Harness CLI（dsh），请确认已安装 DeepSeek Harness 或在配置中填写 dsh_bin 路径".into())
 }
 
 fn apply_profile_api_key_fields(
@@ -6547,8 +6629,11 @@ fn build_multimodal_user_content(text: &str, attached: &[PathBuf]) -> serde_json
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 fn read_dsh_keyring_secret(key_ref: &str) -> Option<String> {
+    #[cfg(target_os = "linux")]
+    return crate::linux_secrets::get("dsh-pet-standalone", key_ref).filter(|s| !s.trim().is_empty());
+    #[cfg(windows)]
     keyring::Entry::new("dsh-pet-standalone", key_ref)
         .ok()?
         .get_password()
@@ -6556,7 +6641,7 @@ fn read_dsh_keyring_secret(key_ref: &str) -> Option<String> {
         .filter(|s| !s.trim().is_empty())
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 fn read_dsh_keyring_secret(_key_ref: &str) -> Option<String> {
     None
 }
@@ -6602,7 +6687,12 @@ fn pick_files_native() -> Vec<PathBuf> {
     out
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+fn pick_files_native() -> Vec<PathBuf> {
+    crate::system::pick_files_for("选择附件或图片", true).unwrap_or_default()
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 fn pick_files_native() -> Vec<PathBuf> {
     Vec::new()
 }
@@ -7253,7 +7343,57 @@ fn decode_bmp_to_rgba(bytes: &[u8]) -> Option<image::RgbaImage> {
     Some(out)
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+fn try_paste_clipboard_attachments() -> Vec<PathBuf> {
+    // 1. 尝试读取文件管理器复制的 text/uri-list（支持 X11 xclip 与 Wayland wl-paste）
+    for (prog, args) in [
+        ("wl-paste", &["--no-newline", "--type", "text/uri-list"][..]),
+        ("xclip", &["-selection", "clipboard", "-t", "text/uri-list", "-o"][..]),
+    ] {
+        if let Ok(out) = Command::new(prog)
+            .args(args)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+        {
+            if out.status.success() {
+                let valid: Vec<PathBuf> = String::from_utf8_lossy(&out.stdout)
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty() && !l.starts_with('#'))
+                    .filter_map(|l| url::Url::parse(l).ok()?.to_file_path().ok())
+                    .filter(|p| p.is_file())
+                    .collect();
+                if !valid.is_empty() {
+                    return valid;
+                }
+            }
+        }
+    }
+
+    // 2. 通过 arboard 读取剪贴板截图并存为 PNG
+    let Some(home) = std::env::var_os("HOME") else {
+        return Vec::new();
+    };
+    let dir = PathBuf::from(home).join(".dsh-pet").join("workbuddy-images");
+    let _ = std::fs::create_dir_all(&dir);
+    let ts = chrono::Utc::now().timestamp_millis();
+    if let Ok(mut cb) = arboard::Clipboard::new() {
+        if let Ok(img) = cb.get_image() {
+            if let Some(rgba) =
+                image::RgbaImage::from_raw(img.width as u32, img.height as u32, img.bytes.into_owned())
+            {
+                let out = dir.join(format!("clip-{ts}.png"));
+                if rgba.save(&out).is_ok() {
+                    return vec![out];
+                }
+            }
+        }
+    }
+    Vec::new()
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 fn try_paste_clipboard_attachments() -> Vec<PathBuf> {
     Vec::new()
 }
@@ -7736,20 +7876,27 @@ fn normalize_dsh_permission_mode(raw: &str) -> &'static str {
 }
 
 fn path_contains_temp_dir(dir: &Path, temp_dir: &Path) -> bool {
+    #[cfg(windows)]
     let norm = |p: &Path| {
-        let s = p
-            .to_string_lossy()
+        p.to_string_lossy()
             .replace('/', "\\")
             .trim_end_matches('\\')
-            .to_ascii_lowercase();
-        s
+            .to_ascii_lowercase()
     };
+    #[cfg(not(windows))]
+    let norm = |p: &Path| {
+        p.to_string_lossy()
+            .replace('\\', "/")
+            .trim_end_matches('/')
+            .to_string()
+    };
+    let sep = if cfg!(windows) { '\\' } else { '/' };
     let d = norm(dir);
     let t = norm(temp_dir);
     if d.is_empty() || t.is_empty() {
         return false;
     }
-    t == d || t.starts_with(&format!("{d}\\"))
+    t == d || t.starts_with(&format!("{d}{sep}"))
 }
 
 fn resolve_dsh_workspace(configured: &str) -> Option<PathBuf> {
@@ -7763,17 +7910,24 @@ fn resolve_dsh_workspace(configured: &str) -> Option<PathBuf> {
             return Some(p);
         }
     }
-    if let Some(home) = std::env::var_os("USERPROFILE") {
+    if let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) {
         let home_p = PathBuf::from(home);
-        for sub in ["Desktop", "Documents"] {
+        for sub in ["Desktop", "Documents", "桌面", "文档"] {
             let cand = home_p.join(sub);
             if is_safe_dir(&cand) {
                 return Some(cand);
             }
         }
+        if is_safe_dir(&home_p) {
+            return Some(home_p);
+        }
     }
-    if let Some(appdata) = std::env::var_os("APPDATA") {
-        let ws_dir = PathBuf::from(appdata).join("dsh-pet-standalone").join("workspace");
+    if let Some(cfg_root) = std::env::var_os("APPDATA")
+        .or_else(|| std::env::var_os("XDG_CONFIG_HOME"))
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+    {
+        let ws_dir = cfg_root.join("dsh-pet-standalone").join("workspace");
         let _ = std::fs::create_dir_all(&ws_dir);
         if is_safe_dir(&ws_dir) {
             return Some(ws_dir);

@@ -35,28 +35,28 @@ struct Shell {
     placed: bool,
     placement_at: PollClock,
     placement_scale: f32,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     placed_bounds: Option<daozai::display_layout::Bounds>,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     horizontal_width: f32,
     /// 上次定位时的目标屏幕、水平位置与 OLED 像素偏移；变化后立即重新定位，不等下一次轮询。
     placement_key: (String, i32, daozai::model::Dock, bool, (i32, i32)),
     /// OLED 像素偏移当前实际使用的位移；展开、拖拽、隐藏时保持不变。
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     oled_shift: (i32, i32),
     win_x: f32,
     sys: (Option<u8>, bool, PollClock),
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     system_state: daozai::system::Snapshot,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     system_ready: bool,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     system_rx: std::sync::mpsc::Receiver<daozai::system::Observation>,
     fullscreen: Option<daozai::display_layout::Bounds>,
     input_state:daozai::input::Monitor,
     #[cfg(windows)]
     input_keys:Option<daozai::input::Shortcuts>,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     incoming: Option<daozai::system::Notifications>,
     #[cfg(windows)]
     messengers:messenger::Runtime,
@@ -67,12 +67,12 @@ struct Shell {
     /// 后台线程正在唤起消息客户端。
     #[cfg(windows)]
     tray_opening:Option<(app::Unread,std::sync::mpsc::Receiver<Result<messenger::Target,OpenError>>)>,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     hidden: bool,
     /// 毛玻璃皮肤的背景亮度采样（仅毛玻璃皮肤运行）。
     #[cfg(windows)]
     backdrop: Option<daozai::backdrop::Sampler>,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     native: Option<daozai::native::Window>,
     #[cfg(all(windows, feature = "sdk-material"))]
     material: Option<daozai::material::Runtime>,
@@ -84,16 +84,16 @@ struct Shell {
     material_source: Option<String>,
     #[cfg(all(windows, feature = "sdk-js", feature = "sdk-material"))]
     material_failed: bool,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     tray: Option<daozai::tray::Tray>,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     autostart: bool,
     /// v0.5.4：蓝牙音频设备（后台线程推送）与音量回声的静默窗口。
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     bt_rx: Option<daozai::bt::Service>,
     bt: Vec<daozai::bt::Device>,
     bt_ready: bool,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     receiver_rx: Option<daozai::bt::Service>,
     receivers: Vec<daozai::bt::Device>,
     volume_quiet: PollClock,
@@ -275,9 +275,9 @@ impl Shell {
         let media = smtc::shared();
         let media_enabled=smtc::spawn_poller(media.clone(),cc.egui_ctx.clone());
         media_enabled.store(app.settings.visible_pages[0],std::sync::atomic::Ordering::Relaxed);
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         let autostart = daozai::tray::autostart_enabled();
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         let tray = if profiling_island(){None}else{app.start_tray(daozai::tray::State {
             pet: app.settings.pet,
             minimal: app.settings.minimal,
@@ -286,15 +286,17 @@ impl Shell {
         diagnostics::startup("初始化通知监听");
         #[cfg(windows)]
         app.start_plugin_notices(&cc.egui_ctx);
-        #[cfg(windows)]
-        let incoming=if app.settings.read_notifications {match daozai::system::connect_with_settings(cc.egui_ctx.clone(),&app.settings){Ok(rx)=>Some(rx),Err(e)=>{app.listener_status=format!("Windows 无法读取通知：{}",e.code());None}}}else{None};
+        #[cfg(any(windows, target_os = "linux"))]
+        let incoming=if app.settings.read_notifications {match daozai::system::connect_with_settings(cc.egui_ctx.clone(),&app.settings){Ok(rx)=>Some(rx),Err(e)=>{app.listener_status=format!("无法读取系统通知：{}",e.code());None}}}else{None};
         // 音频、网络与输入法查询由后台完成，避免首帧等待系统服务。
         diagnostics::startup("创建后台采样与窗口");
         let initial_input=None;
-        #[cfg(windows)] let system_state=daozai::system::Snapshot::default();
-        #[cfg(windows)] let system_rx=daozai::system::observe(cc.egui_ctx.clone(),system_state.clone(),initial_input);
+        #[cfg(any(windows, target_os = "linux"))] let system_state=daozai::system::Snapshot::default();
+        #[cfg(any(windows, target_os = "linux"))] let system_rx=daozai::system::observe(cc.egui_ctx.clone(),system_state.clone(),initial_input);
         // 岛体大小只作用于主窗口，在首帧之前生效，避免启动时先按 100% 闪一下。
         #[cfg(windows)] eframe::set_root_viewport_scale(app.settings.island_scale());
+        #[cfg(target_os = "linux")]
+        let native = daozai::native::Window::new(cc);
         #[cfg(windows)]
         let native = {
             let mut window = daozai::native::Window::new(cc);
@@ -368,28 +370,28 @@ impl Shell {
             placed: false,
             placement_at: PollClock::default(),
             placement_scale: 0.0,
-            #[cfg(windows)] placed_bounds:None,
-            #[cfg(windows)] horizontal_width:app::WIN_W,
+            #[cfg(any(windows, target_os = "linux"))] placed_bounds:None,
+            #[cfg(any(windows, target_os = "linux"))] horizontal_width:app::WIN_W,
             placement_key: (String::new(), 0, daozai::model::Dock::Top, true, (0, 0)),
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             oled_shift: (0, 0),
             win_x: 0.0,
             sys: (None, false, PollClock::default()),
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             system_state,
-            #[cfg(windows)] system_ready:false,
-            #[cfg(windows)] system_rx,
+            #[cfg(any(windows, target_os = "linux"))] system_ready:false,
+            #[cfg(any(windows, target_os = "linux"))] system_rx,
             fullscreen:None,
             input_state:daozai::input::Monitor::new(initial_input),
             #[cfg(windows)] input_keys:daozai::input::Shortcuts::start(),
-            #[cfg(windows)] incoming,
+            #[cfg(any(windows, target_os = "linux"))] incoming,
             #[cfg(windows)] messengers:Default::default(),
             #[cfg(windows)] unread_at:PollClock::default(),
             #[cfg(windows)] opening_messenger:None,
             #[cfg(windows)] tray_opening:None,
-            #[cfg(windows)] hidden:false,
+            #[cfg(any(windows, target_os = "linux"))] hidden:false,
             #[cfg(windows)] backdrop:None,
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             native,
             #[cfg(all(windows, feature = "sdk-material"))]
             material,
@@ -401,15 +403,15 @@ impl Shell {
             material_source: None,
             #[cfg(all(windows, feature = "sdk-js", feature = "sdk-material"))]
             material_failed: false,
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             tray,
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             autostart,
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             bt_rx: None,
             bt: Vec::new(),
             bt_ready: false,
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             receiver_rx: None,
             receivers: Vec::new(),
             volume_quiet: PollClock::default(),
@@ -422,7 +424,7 @@ impl Shell {
         }
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     fn poll_tray(&mut self) {
         use daozai::tray::{self, Event};
         let events = self.tray.as_ref().map(|t| t.poll()).unwrap_or_default();
@@ -455,7 +457,7 @@ impl Shell {
         }
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     fn next_horizontal_width(&self, scale: f32) -> f32 {
         let available = self.placed_bounds.map_or(app::WIN_W, |bounds| {
             ((bounds.right - bounds.left) as f32 / scale).floor().max(app::WIN_W)
@@ -484,26 +486,26 @@ impl Shell {
         }
         let ppp = ctx.pixels_per_point();
         let origin = ctx.input(|i| i.viewport().outer_rect).map(|r| r.min).unwrap_or(Pos2::new(self.win_x, 0.0));
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         let origin=self.native.as_ref().and_then(|w|w.logical_origin(ppp)).unwrap_or(origin);
         let desktop_cursor=desktop_cursor();
         let cursor=desktop_cursor.map(|(x,y)|Pos2::new(x as f32/ppp-origin.x,y as f32/ppp-origin.y));
         #[cfg(windows)]
         let cursor=cursor.filter(|_|!self.native.as_ref().is_some_and(|w|w.holding_through_strip()));
         // 所在屏幕换算到窗口逻辑坐标，供通知详情等浮层避开屏幕边缘。
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         let screen=self.placed_bounds.map(|b|{
             egui::Rect::from_min_max(Pos2::new(b.left as f32/ppp-origin.x,b.top as f32/ppp-origin.y),Pos2::new(b.right as f32/ppp-origin.x,b.bottom as f32/ppp-origin.y))
         });
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "linux")))]
         let screen=None;
         #[cfg(windows)]
         let (backdrop,glass_blur)=(self.backdrop.as_ref().and_then(|b|b.color()),self.native.as_ref().is_some_and(|w|w.blur_active()));
         #[cfg(not(windows))]
         let (backdrop,glass_blur)=(None,false);
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         let screen_locked=daozai::system::screen_locked();
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "linux")))]
         let screen_locked=false;
         Env {
             t: self.t0.elapsed().as_secs_f64(),
@@ -512,7 +514,10 @@ impl Shell {
             date,
             battery: self.sys.0,
             charging: self.sys.1,
+            #[cfg(any(windows, target_os = "linux"))]
             network: Some(self.system_state.network),
+            #[cfg(not(any(windows, target_os = "linux")))]
+            network: None,
             cursor,
             desktop_cursor,
             primary_down:{
@@ -521,31 +526,36 @@ impl Shell {
                     let key=if GetSystemMetrics(SM_SWAPBUTTON)!=0 {VK_RBUTTON}else{VK_LBUTTON};
                     GetAsyncKeyState(key.0 as i32)<0
                 })}
-                #[cfg(not(windows))] {None}
+                #[cfg(target_os = "linux")] {self.app.dragging_position().then(||daozai::linux_x11::is_vk_down(0x01))}
+                #[cfg(not(any(windows, target_os = "linux")))] {None}
             },
             cancel_position_drag:{
                 #[cfg(windows)] {self.app.dragging_position() && unsafe {
                     use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState,VK_ESCAPE};
                     GetAsyncKeyState(VK_ESCAPE.0 as i32)<0
                 }}
-                #[cfg(not(windows))] {false}
+                #[cfg(target_os = "linux")] {self.app.dragging_position() && daozai::linux_x11::is_vk_down(0x1B)}
+                #[cfg(not(any(windows, target_os = "linux")))] {false}
             },
             idle_seconds: {
-                #[cfg(windows)] {Some(daozai::system::idle_seconds())}
-                #[cfg(not(windows))] {None}
+                #[cfg(any(windows, target_os = "linux"))] {Some(daozai::system::idle_seconds())}
+                #[cfg(not(any(windows, target_os = "linux")))] {None}
             },
             screen_locked,
             recording: false,
             fullscreen_hidden: {
-                #[cfg(windows)] {self.hidden}
-                #[cfg(not(windows))] {false}
+                #[cfg(any(windows, target_os = "linux"))] {self.hidden}
+                #[cfg(not(any(windows, target_os = "linux")))] {false}
             },
             browser_at_top: {
-                #[cfg(windows)] {if self.app.settings.browser_minimal {self.native.as_mut().and_then(|native|native.browser_at_top(&self.app.settings))}else{None}}
-                #[cfg(not(windows))] {None}
+                #[cfg(any(windows, target_os = "linux"))] {if self.app.settings.browser_minimal {self.native.as_mut().and_then(|native|native.browser_at_top(&self.app.settings))}else{None}}
+                #[cfg(not(any(windows, target_os = "linux")))] {None}
             },
             media: self.media.lock().map(|m| m.clone()).unwrap_or_default(),
+            #[cfg(any(windows, target_os = "linux"))]
             volume: self.system_state.volume,
+            #[cfg(not(any(windows, target_os = "linux")))]
+            volume: None,
             bt: self.bt.clone(),
             bt_ready: self.bt_ready,
             receivers: self.receivers.clone(),
@@ -636,40 +646,40 @@ impl eframe::App for Shell {
             self.frame_at=Instant::now();
         }
         mark!("帧间隔等待");
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         self.poll_tray();
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         let foreground_changed=self.native.as_mut().is_some_and(|window|window.take_foreground_change());
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         if foreground_changed {
             // 切到别的程序：收起，并在光标离开前不再自动展开
             self.app.foreground_changed(ctx);
         }
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         let offset=self.app.placement_offset();
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         let shift=self.oled_shift;
         // 拖动时位置不取整，按万分之一比例比较，窗口逐帧平滑跟随。
-        #[cfg(windows)]
-        if self.native.as_ref().is_some_and(|w|w.take_display_change()) {self.placement_at=PollClock::default();}
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
+        if self.native.as_mut().is_some_and(|w|w.take_display_change()) {self.placement_at=PollClock::default();}
+        #[cfg(any(windows, target_os = "linux"))]
         let placement_key=(self.app.settings.display_id.clone(),(offset*10000.0).round() as i32,self.app.settings.dock,self.app.settings.avoids_top_bar(),shift);
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         let refresh=self.placement_at.ready(Duration::from_secs(1));
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         if refresh || self.placement_key.0!=placement_key.0 {
             self.placement_at=PollClock::now();
             self.app.displays=daozai::display_layout::connected();
         }
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         let display=daozai::display_layout::selected(&self.app.displays,&self.app.settings.display_id);
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         let bounds=display.map(|d|d.dock_bounds(self.app.settings.dock,self.app.settings.avoids_top_bar()));
         #[cfg(windows)]
         if self.app.settings.dock==daozai::model::Dock::Bottom && display.is_some_and(|d|d.auto_bottom!=0) && !self.hidden {
             ctx.request_repaint_after(Duration::from_millis(32));
         }
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         if !self.placed || refresh || self.placed_bounds!=bounds || self.placement_scale!=ctx.pixels_per_point() || self.placement_key!=placement_key {
             self.placement_scale=ctx.pixels_per_point();
             let moving_display=self.placed && (self.app.dragging_position() || self.placement_key.0!=placement_key.0);
@@ -683,17 +693,68 @@ impl eframe::App for Shell {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                 }
             } else if self.t0.elapsed()>=Duration::from_secs(2) {
-                // Do not leave a hidden startup window forever when monitor discovery fails.
+                // Do not leave a hidden startup window forever when monitor discovery fails (or pure Wayland).
+                self.placed=true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
             }
         }
         mark!("定位");
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "linux")))]
         if !self.placed {
             if let Some(mon)=ctx.input(|i|i.viewport().monitor_size) {
                 self.placed=true;self.win_x=((mon.x-app::WIN_W)/2.0).round();
                 ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(self.win_x,0.0)));
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            while let Ok(observation)=self.system_rx.try_recv(){
+                if let Some(label)=self.input_state.observe(observation.input,true){
+                    if self.app.settings.system_hud{self.app.alert("键盘输入语言",label,5,false);}
+                }
+                let new=observation.system;
+                if new.audio_endpoint!=self.system_state.audio_endpoint {self.volume_quiet=PollClock::now();}
+                if self.system_ready && self.app.settings.system_hud {
+                    for (title,body) in new.changes(&self.system_state) {
+                        if title=="系统音量" && !self.volume_quiet.ready(Duration::from_millis(900)) { continue; }
+                        self.app.alert(title,body,5,false);
+                    }
+                }
+                self.system_state=new;
+                self.system_ready=true;
+                self.fullscreen=observation.fullscreen;
+            }
+            self.hidden=!self.app.dragging_position() && daozai::display_layout::hide_for_fullscreen(self.app.settings.hide_fullscreen,self.fullscreen,daozai::display_layout::selected(&self.app.displays,&self.app.settings.display_id).map(|d|d.bounds));
+            let wireless_on=self.app.module_on(app::BLUETOOTH_PAGE);
+            if self.app.settings.bluetooth_notifications || wireless_on {
+                if self.bt_rx.is_none() {self.bt_rx=Some(daozai::bt::spawn());}
+            } else {
+                self.bt_rx=None;
+                self.bt.clear();
+                self.bt_ready=false;
+            }
+            if let Some(service)=&self.bt_rx {
+                while let Ok(found)=service.rx.try_recv(){ self.bt=found; self.bt_ready=true; }
+            }
+            if wireless_on {
+                let service=self.receiver_rx.get_or_insert_with(||{
+                    let ctx=ctx.clone();
+                    daozai::bt::spawn_receivers(self.app.wireless_compat_store(),move||ctx.request_repaint())
+                });
+                while let Ok(found)=service.rx.try_recv(){self.receivers=found;}
+            } else {
+                self.receiver_rx=None;
+                self.receivers.clear();
+            }
+            if let Some(rx)=&self.incoming {
+                while let Ok(event)=rx.try_recv(){match event {
+                    daozai::system::Incoming::Revoked=>{self.app.settings.read_notifications=false;self.app.settings.save();},
+                    daozai::system::Incoming::Status(s)=>self.app.listener_status=s,
+                    daozai::system::Incoming::Message(a,id,b,unread)=>{
+                        self.app.receive_notification_from(a,id,b,unread);
+                    }
+                }}
             }
         }
         #[cfg(windows)]
@@ -900,9 +961,9 @@ impl eframe::App for Shell {
             .frame(egui::Frame::new().fill(Color32::TRANSPARENT))
             .show(ctx, |ui| {
                 // 左右停靠时画布是竖向的 SIDE_W × SIDE_H。
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "linux"))]
                 let width = self.horizontal_width;
-                #[cfg(not(windows))]
+                #[cfg(not(any(windows, target_os = "linux")))]
                 let width = app::WIN_W;
                 let size=if self.app.settings.dock.is_side() {egui::vec2(daozai::side_dock::SIDE_W,daozai::side_dock::SIDE_H)} else {egui::vec2(width,app::WIN_H)};
                 let win = egui::Rect::from_min_size(ui.max_rect().min,size);
@@ -915,7 +976,7 @@ impl eframe::App for Shell {
                 out = Some(draw());
             });
         let Some(out) = out else { return };
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         if !self.app.settings.dock.is_side() && self.next_horizontal_width(ctx.pixels_per_point()) != self.horizontal_width {
             ctx.request_repaint();
         }
@@ -934,7 +995,7 @@ impl eframe::App for Shell {
         #[cfg(windows)]
         let last_transition_frame = std::mem::replace(&mut self.was_interactive_transition,interactive_transition);
 
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         {
             // 先处理本帧输入和动画，再决定是否移动，避免悬停或按下的首帧仍使用旧状态。
             let hovering=env.cursor.is_some_and(|p|out.hit.contains(p)||out.notice_hit.is_some_and(|r|r.contains(p)));
@@ -952,6 +1013,28 @@ impl eframe::App for Shell {
                 }
                 ctx.request_repaint();
             }
+        }
+
+        #[cfg(target_os = "linux")]
+        if let Some(native) = &mut self.native {
+            let r = |r: egui::Rect| (r.left(), r.top(), r.width(), r.height());
+            let region = if self.hidden { (0.0, 0.0, 0.0, 0.0) } else { r(out.region) };
+            let hit = if self.hidden || (out.click_through && out.notice_hit.is_none()) {
+                (0.0, 0.0, 0.0, 0.0)
+            } else {
+                r(out.hit)
+            };
+            let ppp = ctx.pixels_per_point();
+            let native_start = Instant::now();
+            native.update(
+                region,
+                hit,
+                if self.hidden { None } else { out.notice_hit.map(r) },
+                if self.hidden { None } else { out.file_drop_zone.map(r) },
+                ppp,
+                out.editing && !self.hidden,
+            );
+            native_cost = native_start.elapsed();
         }
 
         #[cfg(windows)]
@@ -1075,6 +1158,8 @@ impl eframe::App for Shell {
                     self.app.request_plugin_notice_open(&source,&id,&session);
                 }
                 Cmd::ViewMessenger(unread)=>{
+                    #[cfg(not(windows))]
+                    let _ = unread;
                     #[cfg(windows)] {
                         let was_pending=self.app.pending_messengers.contains(&unread);
                         self.clear_exited_messengers(ctx);
@@ -1103,18 +1188,24 @@ impl eframe::App for Shell {
                     // 先拉起新进程（它会等本进程退出），再像托盘「退出」一样摘图标后结束。
                     if diagnostics::spawn_replacement(){
                         self.app.save_window_before_exit();
-                        #[cfg(windows)] if let Some(tray)=&self.tray {tray.exit_process();}
+                        #[cfg(any(windows, target_os = "linux"))] if let Some(tray)=&self.tray {tray.exit_process();}
                         std::process::exit(0);
                     }else{self.app.say("无法重新启动岛仔，请从托盘退出后手动打开");}
                 }
                 Cmd::Open(p) => {if let Err(e)=open_path(&p){self.app.say(e);}},
                 Cmd::OpenUrl(url)=>{
                     if let Some(url)=daozai::mail::web_url(&url) {
-                        if open_path(std::path::Path::new(&url)).is_err(){self.app.say("无法打开默认浏览器，请检查 Windows 默认应用设置");}
+                        if open_path(std::path::Path::new(&url)).is_err(){
+                            self.app.say(if cfg!(target_os = "linux") {
+                                "无法打开默认浏览器，请检查系统 xdg-open / 默认应用设置"
+                            } else {
+                                "无法打开默认浏览器，请检查 Windows 默认应用设置"
+                            });
+                        }
                     }
                 },
                 Cmd::CalendarImport=>{
-                    #[cfg(windows)] match daozai::system::pick_files_for("选择要导入的日历文件（.ics）",true){
+                    #[cfg(any(windows, target_os = "linux"))] match daozai::system::pick_files_for("选择要导入的日历文件（.ics）",true){
                         Ok(files)=>if !files.is_empty(){
                             let read:Vec<(String,String)>=files.iter().map(|path|{
                                 let name=path.file_name().map(|n|n.to_string_lossy().to_string()).unwrap_or_default();
@@ -1127,16 +1218,24 @@ impl eframe::App for Shell {
                     }
                 },
                 Cmd::AddFiles=>{
-                    #[cfg(windows)] match daozai::system::pick_files(){Ok(files)=>if !files.is_empty(){self.app.on_drop(files);self.app.show_page(3);},Err(e)=>self.app.say(format!("无法选择文件：{}",e.code()))}
+                    #[cfg(any(windows, target_os = "linux"))] match daozai::system::pick_files(){Ok(files)=>if !files.is_empty(){self.app.on_drop(files);self.app.show_page(3);},Err(e)=>self.app.say(format!("无法选择文件：{}",e.code()))}
                 },
                 Cmd::DragFile(p)=>{
                     #[cfg(windows)] if let Err(e)=daozai::system::drag_file(&p){self.app.say(format!("无法拖出文件：{}",e.code()));}
+                    #[cfg(target_os = "linux")] {
+                        let _ = p;
+                        self.app.say("Linux 暂不支持从置物架拖出文件，请点击打开或定位原文件");
+                    }
                     ctx.input_mut(|i| i.pointer=Default::default());
                 },
-                Cmd::DisconnectNotifications=>{#[cfg(windows)]{self.incoming=None;self.app.settings.read_notifications=false;self.app.settings.save();self.app.listener_status="已断开，不再读取 Windows 通知".into();}},
-                Cmd::Reveal(p)=>{let _=daozai::child_process::spawn(std::process::Command::new("explorer.exe").arg(format!("/select,{}",p.display())));},
+                Cmd::DisconnectNotifications=>{#[cfg(any(windows, target_os = "linux"))]{self.incoming=None;self.app.settings.read_notifications=false;self.app.settings.save();self.app.listener_status=if cfg!(target_os = "linux") { "已断开，不再读取桌面通知" } else { "已断开，不再读取 Windows 通知" }.into();}},
+                Cmd::Reveal(p)=>{
+                    #[cfg(windows)] { let _=daozai::child_process::spawn(std::process::Command::new("explorer.exe").arg(format!("/select,{}",p.display()))); }
+                    #[cfg(target_os = "linux")] { daozai::system::reveal_path(&p); }
+                    #[cfg(not(any(windows, target_os = "linux")))] { let _ = p; }
+                },
                 Cmd::QuotaChooseFile=>{
-                    #[cfg(windows)] match daozai::system::pick_files_for("选择 AI 账号的登录 JSON 文件",false){Ok(files)=>if let Some(path)=files.into_iter().next(){self.app.quota_set_source(path);},Err(_)=>self.app.say("无法选择登录文件")}
+                    #[cfg(any(windows, target_os = "linux"))] match daozai::system::pick_files_for("选择 AI 账号的登录 JSON 文件",false){Ok(files)=>if let Some(path)=files.into_iter().next(){self.app.quota_set_source(path);},Err(_)=>self.app.say("无法选择登录文件")}
                 },
                 Cmd::QuotaRefresh=>{
                     if self.quota_at.ready(Duration::from_secs(15)) {
@@ -1146,25 +1245,25 @@ impl eframe::App for Shell {
                 },
                 Cmd::QuotaConnected=>{self.quota_sig=None;},
                 Cmd::ToggleAutostart=>{
-                    #[cfg(windows)] {let want=!self.autostart;match daozai::tray::set_autostart(want){Ok(())=>self.autostart=want,Err(e)=>self.app.say(e)}}
+                    #[cfg(any(windows, target_os = "linux"))] {let want=!self.autostart;match daozai::tray::set_autostart(want){Ok(())=>self.autostart=want,Err(e)=>self.app.say(e)}}
                 },
                 Cmd::SetVolume(v)=>{
-                    #[cfg(windows)] daozai::system::set_volume(v);
+                    #[cfg(any(windows, target_os = "linux"))] daozai::system::set_volume(v);
                     self.volume_quiet=PollClock::now();
                 },
                 Cmd::ToggleMute=>{
-                    #[cfg(windows)] daozai::system::toggle_mute();
+                    #[cfg(any(windows, target_os = "linux"))] daozai::system::toggle_mute();
                     self.volume_quiet=PollClock::now();
                 },
                 Cmd::Copy(text)=>{ctx.copy_text(text);self.app.say("已复制");},
                 Cmd::Notify(title,body,sound)=>{
-                    #[cfg(windows)] {
+                    #[cfg(any(windows, target_os = "linux"))] {
                         if sound==app::NotificationSound::Health {daozai::tray::play_health_sound();}
                         if let Some(tray)=&self.tray {tray.notify(&title,&body,sound==app::NotificationSound::System);}
                     }
                 },
                 cmd @ (Cmd::RequestNotifications|Cmd::RequestQqNotifications)=>{
-                    #[cfg(windows)] {self.app.settings.qq_only=matches!(cmd,Cmd::RequestQqNotifications);self.app.settings.read_notifications=true;self.app.settings.save();self.incoming=None;match daozai::system::connect_with_settings(ctx.clone(),&self.app.settings){Ok(rx)=>{self.incoming=Some(rx);self.app.listener_status="正在请求 Windows 通知权限…".into();},Err(e)=>self.app.listener_status=format!("Windows 未允许读取通知：{}。需要相应的系统权限或应用身份。",e.code())}}
+                    #[cfg(any(windows, target_os = "linux"))] {self.app.settings.qq_only=matches!(cmd,Cmd::RequestQqNotifications);self.app.settings.read_notifications=true;self.app.settings.save();self.incoming=None;match daozai::system::connect_with_settings(ctx.clone(),&self.app.settings){Ok(rx)=>{self.incoming=Some(rx);self.app.listener_status=if cfg!(target_os = "linux"){"正在连接 Linux 桌面通知监听…"}else{"正在请求 Windows 通知权限…"}.into();},Err(e)=>self.app.listener_status=format!("系统未允许读取通知：{}。",e.code())}}
                 },
                 // 模块关闭时设置项已置灰；万一仍有命令到达，只提示，不为它临时启动服务。
                 Cmd::MailSync=>if let Some(mail)=&self.mail {
@@ -1192,8 +1291,8 @@ impl eframe::App for Shell {
         }
 
 
-        #[cfg(windows)] let autostart = self.autostart;
-        #[cfg(not(windows))] let autostart = false;
+        #[cfg(any(windows, target_os = "linux"))] let autostart = self.autostart;
+        #[cfg(not(any(windows, target_os = "linux")))] let autostart = false;
         let settings_start=Instant::now();
         self.app.poll_global_hotkeys(ctx);
         // 拦截主窗口（灵动岛）意外收到的 CloseRequested（如误按 Alt+F4），避免整应用静默退出；
@@ -1390,9 +1489,22 @@ fn local_now() -> (String, String, String) {
 
 #[cfg(not(windows))]
 fn local_now() -> (String, String, String) {
-    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-    let (h, m, s) = ((secs / 3600) % 24, (secs / 60) % 60, secs % 60);
-    (format!("{h:02}:{m:02}:{s:02}"), "1970-01-01".into(), "1月1日 周四".into())
+    use chrono::Datelike;
+    let now = chrono::Local::now();
+    let wd = match now.weekday() {
+        chrono::Weekday::Sun => "周日",
+        chrono::Weekday::Mon => "周一",
+        chrono::Weekday::Tue => "周二",
+        chrono::Weekday::Wed => "周三",
+        chrono::Weekday::Thu => "周四",
+        chrono::Weekday::Fri => "周五",
+        chrono::Weekday::Sat => "周六",
+    };
+    (
+        now.format("%H:%M:%S").to_string(),
+        now.format("%Y-%m-%d").to_string(),
+        format!("{}月{}日 {}", now.month(), now.day(), wd),
+    )
 }
 
 #[cfg(windows)]
@@ -1407,7 +1519,12 @@ fn read_power() -> (Option<u8>, bool) {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+fn read_power() -> (Option<u8>, bool) {
+    daozai::system::read_power()
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 fn read_power() -> (Option<u8>, bool) {
     (None, true)
 }
@@ -1421,7 +1538,12 @@ fn desktop_cursor() -> Option<(i32,i32)> {
     Some((p.x,p.y))
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+fn desktop_cursor() -> Option<(i32, i32)> {
+    daozai::linux_x11::desktop_cursor()
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 fn desktop_cursor() -> Option<(i32,i32)> {
     None
 }
@@ -1453,7 +1575,12 @@ fn open_path_result(p:&std::path::Path,result:windows::core::Result<()>,choose:i
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+fn open_path(p: &std::path::Path) -> Result<(), String> {
+    daozai::system::open_path(p)
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 fn open_path(_p: &std::path::Path)->Result<(),String> {Ok(())}
 
 #[cfg(all(test,windows))]
@@ -1583,11 +1710,16 @@ fn disable_material(app: &mut App, ctx: &egui::Context, error: String, _installe
 fn run() -> eframe::Result<()> {
     // 自动重启或「立即重启」拉起的新进程：先等旧进程退出，再做单实例检查。
     diagnostics::wait_for_previous_instance();
-    // 单实例（与原版同名互斥体）
-    #[cfg(windows)]
+    // 单实例（Windows 互斥体 / Linux flock + Unix Socket）
+    #[cfg(any(windows, target_os = "linux"))]
     if !profiling_island() && !daozai::tray::single_instance() {
         if !daozai::tray::activate_existing(std::env::args().any(|arg|arg=="--calendar")) {
-            diagnostics::report("岛仔已在运行，但暂时无法打开窗口。\n请稍后重试；若仍无法打开，请在任务管理器的“详细信息”中结束 daozai.exe 后重试。", "已有实例可能正在启动或已无响应。请稍后重试；若仍无法打开，请在任务管理器的“详细信息”中结束 daozai.exe，再重新启动。");
+            let hint = if cfg!(target_os = "linux") {
+                "岛仔已在运行，但暂时无法打开窗口。\n请稍后重试；若仍无法打开，请在系统监视器或终端执行 pkill daozai 后重试。"
+            } else {
+                "岛仔已在运行，但暂时无法打开窗口。\n请稍后重试；若仍无法打开，请在任务管理器的“详细信息”中结束 daozai.exe 后重试。"
+            };
+            diagnostics::report(hint, hint);
         }
         return Ok(());
     }

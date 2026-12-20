@@ -34,7 +34,21 @@ pub(crate) fn animations_enabled()->bool {
             enabled.as_bool()
         })
     }
-    #[cfg(not(windows))] {true}
+    #[cfg(target_os = "linux")] {
+        static ENABLED:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
+        *ENABLED.get_or_init(||{
+            let out = std::process::Command::new("gsettings")
+                .args(["get", "org.gnome.desktop.interface", "enable-animations"])
+                .stdin(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .output();
+            match out {
+                Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).trim() != "false",
+                _ => true,
+            }
+        })
+    }
+    #[cfg(not(any(windows, target_os = "linux")))] {true}
 }
 
 #[derive(Clone, Debug)]

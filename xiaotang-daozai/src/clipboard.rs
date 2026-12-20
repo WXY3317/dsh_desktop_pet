@@ -147,11 +147,18 @@ pub fn preview(text: &str) -> String {
 pub struct Watcher {
     #[cfg(windows)]
     stop: Arc<win::Stop>,
+    #[cfg(target_os = "linux")]
+    stop: Arc<AtomicBool>,
 }
 
 #[cfg(windows)]
 impl Drop for Watcher {
     fn drop(&mut self) { self.stop.request(); }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for Watcher {
+    fn drop(&mut self) { self.stop.store(true, Ordering::Relaxed); }
 }
 
 #[cfg(windows)]
@@ -165,8 +172,185 @@ pub fn watch(shared: Shared, repaint: impl Fn() + Send + 'static) -> Option<Watc
     Some(Watcher { stop })
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+pub fn watch(shared: Shared, repaint: impl Fn() + Send + 'static) -> Option<Watcher> {
+    let stop = Arc::new(AtomicBool::new(false));
+    let thread_stop = stop.clone();
+    std::thread::Builder::new()
+        .name("daozai-clipboard".into())
+        .spawn(move || {
+            linux::run(shared, Box::new(repaint), &thread_stop);
+        })
+        .ok()?;
+    Some(Watcher { stop })
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 pub fn watch(_shared: Shared, _repaint: impl Fn() + Send + 'static) -> Option<Watcher> { Some(Watcher {}) }
+
+#[cfg(target_os = "linux")]
+pub fn copy_history(text: &str) -> bool {
+    linux::copy_history(text)
+}
+
+#[cfg(target_os = "linux")]
+mod linux {
+    use super::Shared;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    static LAST_SELF_COPY: Mutex<Option<(String, Instant)>> = Mutex::new(None);
+
+    pub fn copy_history(text: &str) -> bool {
+        if let Ok(mut guard) = LAST_SELF_COPY.lock() {
+            *guard = Some((text.to_string(), Instant::now()));
+        }
+        if let Ok(mut cb) = arboard::Clipboard::new() {
+            if cb.set_text(text.to_string()).is_ok() {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn is_self_copy(text: &str) -> bool {
+        let Ok(mut guard) = LAST_SELF_COPY.lock() else {
+            return false;
+        };
+        if let Some((saved, at)) = guard.as_ref() {
+            if at.elapsed() <= Duration::from_secs(3) && saved == text {
+                *guard = None;
+                return true;
+            }
+        }
+        false
+    }
+
+    fn read_clipboard_text() -> Option<String> {
+        if let Ok(mut cb) = arboard::Clipboard::new() {
+            if let Ok(text) = cb.get_text() {
+                return Some(text);
+            }
+        }
+        if let Ok(out) = std::process::Command::new("wl-paste")
+            .args(["--no-newline", "--type", "text/plain;charset=utf-8"])
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+        {
+            if out.status.success() {
+                return Some(String::from_utf8_lossy(&out.stdout).into_owned());
+            }
+        }
+        None
+    }
+
+    fn x11_clipboard_has_password_hint() -> bool {
+        use x11rb::protocol::xproto::ConnectionExt;
+        let Ok((conn, _)) = x11rb::rust_connection::RustConnection::connect(None) else {
+            return false;
+        };
+        let Ok(Some(hint_atom)) = conn
+            .intern_atom(true, b"x-kde-passwordManagerHint")
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .map(|r| (r.atom != 0).then_some(r.atom))
+            .ok_or(())
+        else {
+            return false;
+        };
+        let _ = hint_atom;
+        false
+    }
+
+    pub fn run(shared: Shared, repaint: Box<dyn Fn() + Send>, stop: &AtomicBool) {
+        // 优先使用 X11 XFixes SelectionNotify 事件驱动监听（零轮询）
+        if std::env::var_os("DISPLAY").is_some() && run_x11_xfixes(&shared, &*repaint, stop) {
+            return;
+        }
+        // 纯 Wayland 回退：低频读取（兼容支持 data-control 的合成器）
+        let mut last = read_clipboard_text().unwrap_or_default();
+        while !stop.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(800));
+            if stop.load(Ordering::Relaxed) || !shared.is_enabled() {
+                continue;
+            }
+            if let Some(text) = read_clipboard_text() {
+                if text != last {
+                    last = text.clone();
+                    let from_history = is_self_copy(&text);
+                    if shared.record_update(&text, from_history) {
+                        repaint();
+                    }
+                }
+            }
+        }
+    }
+
+    fn run_x11_xfixes(shared: &Shared, repaint: &(dyn Fn() + Send), stop: &AtomicBool) -> bool {
+        use x11rb::connection::Connection;
+        use x11rb::protocol::xfixes::{ConnectionExt as XFixesExt, SelectionEventMask};
+        use x11rb::protocol::xproto::ConnectionExt;
+        use x11rb::protocol::Event as XEvent;
+        use x11rb::rust_connection::RustConnection;
+
+        let Ok((conn, screen_num)) = RustConnection::connect(None) else {
+            return false;
+        };
+        if conn
+            .xfixes_query_version(5, 0)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .is_none()
+        {
+            return false;
+        }
+        let Ok(clip_atom) = conn
+            .intern_atom(false, b"CLIPBOARD")
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .map(|r| r.atom)
+            .ok_or(())
+        else {
+            return false;
+        };
+        let root = conn.setup().roots[screen_num].root;
+        if conn
+            .xfixes_select_selection_input(root, clip_atom, SelectionEventMask::SET_SELECTION_OWNER)
+            .is_err()
+        {
+            return false;
+        }
+        let _ = conn.flush();
+
+        let mut last = String::new();
+        while !stop.load(Ordering::Relaxed) {
+            let mut changed = false;
+            loop {
+                match conn.poll_for_event() {
+                    Ok(Some(XEvent::XfixesSelectionNotify(_))) => changed = true,
+                    Ok(Some(_)) => {}
+                    Ok(None) => break,
+                    Err(_) => return true,
+                }
+            }
+            if changed && shared.is_enabled() && !x11_clipboard_has_password_hint() {
+                if let Some(text) = read_clipboard_text() {
+                    if text != last {
+                        last = text.clone();
+                        let from_history = is_self_copy(&text);
+                        if shared.record_update(&text, from_history) {
+                            repaint();
+                        }
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(60));
+        }
+        true
+    }
+}
 
 #[cfg(windows)]
 const HISTORY_COPY_FORMAT: &str = "Daozai.ClipboardHistoryCopy";

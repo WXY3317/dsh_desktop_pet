@@ -981,7 +981,11 @@ impl App {
                     .min_size(egui::vec2(0.0, 28.0));
                 if ui
                     .add(tun_btn)
-                    .on_hover_text("连接代理时默认开启规则模式与虚拟网卡 TUN 模式（接管终端与非系统代理应用流量；Windows 需管理员权限激活）")
+                    .on_hover_text(if cfg!(target_os = "linux") {
+                        "连接代理时默认开启规则模式与虚拟网卡 TUN 模式（接管终端与非系统代理应用流量；Linux 首次启用将通过 pkexec 授予 mihomo 网络能力）"
+                    } else {
+                        "连接代理时默认开启规则模式与虚拟网卡 TUN 模式（接管终端与非系统代理应用流量；Windows 需管理员权限激活）"
+                    })
                     .clicked()
                 {
                     let retry_tun = snap.connected && snap.tun_mode && !snap.tun_active;
@@ -2055,7 +2059,11 @@ impl App {
                                         let has = !self.pet_chat.doubao_key_draft.trim().is_empty();
                                         self.pet_chat.doubao_key_present = has;
                                         self.pet_chat.doubao_key_status = if has {
-                                            "已安全保存到 Windows 凭据管理器（下次通话生效）".into()
+                                            if cfg!(target_os = "linux") {
+                                                "已安全保存到 Linux 系统钥匙串（下次通话生效）".into()
+                                            } else {
+                                                "已安全保存到 Windows 凭据管理器（下次通话生效）".into()
+                                            }
                                         } else {
                                             "已清除豆包 API Key".into()
                                         };
@@ -2373,7 +2381,11 @@ impl App {
                                 })
                                 .response
                                 .interact(egui::Sense::click())
-                                .on_hover_text("点击后按下组合键进行录制（需包含 Ctrl/Alt/Shift/Win 或使用 F1-F12）")
+                                .on_hover_text(if cfg!(target_os = "linux") {
+                                    "点击后按下组合键进行录制（需包含 Ctrl/Alt/Shift/Super 或使用 F1-F12）"
+                                } else {
+                                    "点击后按下组合键进行录制（需包含 Ctrl/Alt/Shift/Win 或使用 F1-F12）"
+                                })
                                 .on_hover_cursor(egui::CursorIcon::PointingHand);
                             if cap_resp.clicked() {
                                 self.hotkeys.recording = if is_rec { None } else { Some(act) };

@@ -2605,9 +2605,13 @@ impl App {
                             });
                             if gmail {
                                 mail_connection_choice(ui, "mail-form-connection", &mut self.mail.form.use_windows_proxy);
-                                #[cfg(windows)]
+                                #[cfg(any(windows, target_os = "linux"))]
                                 if !self.mail.form.use_windows_proxy && crate::quota::system_proxy().is_some() {
-                                    ui.label(egui::RichText::new("提示：检测到当前已开启 Windows 系统代理（如 Clash），访问 Google 建议上方选择「使用 Windows 手动代理」。").size(11.5).color(settings_color(ctx, Color32::from_rgb(130, 185, 255), Color32::from_rgb(37, 99, 235))));
+                                    ui.label(egui::RichText::new(if cfg!(target_os = "linux") {
+                                        "提示：检测到当前已开启系统代理（如 Clash），访问 Google 建议上方选择使用系统手动代理。"
+                                    } else {
+                                        "提示：检测到当前已开启 Windows 系统代理（如 Clash），访问 Google 建议上方选择「使用 Windows 手动代理」。"
+                                    }).size(11.5).color(settings_color(ctx, Color32::from_rgb(130, 185, 255), Color32::from_rgb(37, 99, 235))));
                                 }
                                 if !self.mail.form.oauth_loaded {
                                     self.mail.form.oauth_loaded = true;

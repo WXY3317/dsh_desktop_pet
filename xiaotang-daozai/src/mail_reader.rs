@@ -299,7 +299,7 @@ impl ImageCache {
 
         if !cid_batch.is_empty() && !self.cid_requested {
             self.cid_requested = true;
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             if let Some(account) = account {
                 let nonce = self.nonce;
                 let tx_cid = tx;
@@ -335,7 +335,7 @@ impl ImageCache {
                     self.entries.insert(src, ImageEntry::Failed("账号未配置，无法读取内嵌图片".into()));
                 }
             }
-            #[cfg(not(windows))]
+            #[cfg(not(any(windows, target_os = "linux")))]
             {
                 let _ = (account, physical_folder, uid, tx);
                 for src in cid_batch {
@@ -358,7 +358,7 @@ fn fetch_remote_image(url: &str) -> Result<Vec<u8>, String> {
     let mut builder = ureq::AgentBuilder::new()
         .timeout(Duration::from_secs(12))
         .redirects(5);
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     if let Some(proxy_url) = crate::quota::system_proxy() {
         if let Ok(proxy) = ureq::Proxy::new(&proxy_url) {
             builder = builder.proxy(proxy);

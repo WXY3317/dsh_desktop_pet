@@ -217,7 +217,100 @@ pub(crate) fn shell_icon(path: &Path) -> Option<ColorImage> {
     Some(img)
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+fn file_icon(path: &Path, is_dir: bool) -> Option<ColorImage> {
+    if !path.exists() {
+        return None;
+    }
+    // 1. 图片文件直接生成内容缩略图
+    if !is_dir {
+        let ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp") {
+            if std::fs::metadata(path).is_ok_and(|m| m.len() <= 20 * 1024 * 1024) {
+                if let Ok(img) = image::open(path) {
+                    let thumb = img.thumbnail(96, 96).to_rgba8();
+                    return Some(ColorImage::from_rgba_unmultiplied(
+                        [thumb.width() as usize, thumb.height() as usize],
+                        thumb.as_raw(),
+                    ));
+                }
+            }
+        }
+    }
+    // 2. Freedesktop 图标主题（Ubuntu Yaru / Adwaita / hicolor）
+    let icon_name = if is_dir {
+        "folder"
+    } else {
+        match path
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "pdf" => "application-pdf",
+            "zip" | "tar" | "gz" | "xz" | "7z" | "rar" => "package-x-generic",
+            "mp3" | "flac" | "wav" | "ogg" | "m4a" => "audio-x-generic",
+            "mp4" | "mkv" | "webm" | "mov" | "avi" => "video-x-generic",
+            "txt" | "md" | "log" | "rs" | "py" | "js" | "ts" | "json" | "toml" | "yaml" | "yml" => "text-x-generic",
+            _ => {
+                // 若是可执行程序，尝试按文件名查找同名应用图标
+                if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                    if let Some(img) = load_theme_png(stem) {
+                        return Some(img);
+                    }
+                }
+                "text-x-generic"
+            }
+        }
+    };
+    load_theme_png(icon_name)
+}
+
+#[cfg(target_os = "linux")]
+fn load_theme_png(icon_name: &str) -> Option<ColorImage> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if let Ok(home) = std::env::var("HOME") {
+        let h = PathBuf::from(home);
+        for sub in [
+            ".local/share/icons/hicolor/48x48/apps",
+            ".local/share/icons/hicolor/64x64/apps",
+            ".local/share/icons/hicolor/128x128/apps",
+        ] {
+            dirs.push(h.join(sub));
+        }
+    }
+    for base in [
+        "/usr/share/icons/Yaru/48x48/places",
+        "/usr/share/icons/Yaru/48x48/mimetypes",
+        "/usr/share/icons/Yaru/48x48/apps",
+        "/usr/share/icons/hicolor/48x48/apps",
+        "/usr/share/icons/hicolor/64x64/apps",
+        "/usr/share/icons/hicolor/128x128/apps",
+        "/usr/share/pixmaps",
+    ] {
+        dirs.push(PathBuf::from(base));
+    }
+    for dir in dirs {
+        let p = dir.join(format!("{icon_name}.png"));
+        if p.is_file() {
+            if let Ok(img) = image::open(&p) {
+                let thumb = img.thumbnail(96, 96).to_rgba8();
+                return Some(ColorImage::from_rgba_unmultiplied(
+                    [thumb.width() as usize, thumb.height() as usize],
+                    thumb.as_raw(),
+                ));
+            }
+        }
+    }
+    None
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 fn file_icon(_path: &Path, _is_dir: bool) -> Option<ColorImage> {
     None
 }

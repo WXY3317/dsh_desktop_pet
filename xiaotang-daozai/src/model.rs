@@ -19,9 +19,31 @@ fn env_dir(key: &str) -> PathBuf {
 
 pub fn config_dir() -> PathBuf {
     if let Ok(root) = std::env::var("DAOZAI_DATA_DIR") {
-        return PathBuf::from(root);
+        let trimmed = root.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
     }
-    env_dir("APPDATA").join("Daozai")
+    #[cfg(windows)]
+    {
+        env_dir("APPDATA").join("Daozai")
+    }
+    #[cfg(not(windows))]
+    {
+        if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
+            let trimmed = xdg.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed).join("daozai");
+            }
+        }
+        if let Ok(home) = std::env::var("HOME") {
+            let trimmed = home.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed).join(".config").join("daozai");
+            }
+        }
+        env_dir("APPDATA").join("Daozai")
+    }
 }
 
 fn read_kv(path: &Path) -> Vec<(String, String)> {

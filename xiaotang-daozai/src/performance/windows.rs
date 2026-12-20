@@ -351,7 +351,7 @@ fn volumes() -> Vec<Volume> {
             }
             let (mut total, mut free) = (0u64, 0u64);
             unsafe { GetDiskFreeSpaceExW(PCWSTR(root.as_ptr()), None, Some(&mut total), Some(&mut free)) }.ok()?;
-            (total > 0).then(|| Volume { letter, used: total.saturating_sub(free), total })
+            (total > 0).then(|| Volume { letter, label: format!("{letter}:"), used: total.saturating_sub(free), total })
         })
         .collect()
 }

@@ -149,7 +149,7 @@ pub fn smtp_endpoint(account: &Account) -> Result<(String, u16, bool), String> {
 }
 
 /// 发送邮件（按服务商自动走 Gmail REST API 或 SMTP TLS）。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub fn send(account: &Account, draft: &OutgoingMail) -> Result<String, String> {
     let from = account.email.trim();
     if !is_valid_email(from) {
@@ -180,12 +180,12 @@ pub fn send(account: &Account, draft: &OutgoingMail) -> Result<String, String> {
     Ok(format!("已通过 {} 发送邮件", account.email))
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 pub fn send(_account: &Account, _draft: &OutgoingMail) -> Result<String, String> {
     Err("当前平台不支持发送邮件".into())
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 fn send_smtp(
     host: &str,
     port: u16,
@@ -237,7 +237,7 @@ impl<S: Read + Write> SmtpConn<S> {
         }
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     fn into_inner(self) -> S {
         self.reader.into_inner()
     }

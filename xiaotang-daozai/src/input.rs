@@ -44,7 +44,75 @@ impl State {
         if current_focus!=focus{return None;}
         Some(Self{context:(foreground.0 as usize,focus.0 as usize),layout,profile,native})
     }}
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    pub fn read() -> Option<Self> {
+        let active_win = crate::linux_x11::active_window_info().map(|i| i.window as usize).unwrap_or(1);
+        // 优先查询 Fcitx5 当前输入法状态（Ubuntu 常见中文输入法）
+        if let Ok(out) = std::process::Command::new("fcitx5-remote")
+            .arg("-n")
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+        {
+            if out.status.success() {
+                let name = String::from_utf8_lossy(&out.stdout).trim().to_ascii_lowercase();
+                if !name.is_empty() {
+                    let (layout, native) = if name.contains("pinyin") || name.contains("rime") || name.contains("wubi") || name.contains("shuangpin") || name.contains("zh") {
+                        (4, Some(true))
+                    } else if name.contains("mozc") || name.contains("anthy") || name.contains("kkc") {
+                        (17, Some(true))
+                    } else if name.contains("hangul") {
+                        (18, Some(true))
+                    } else {
+                        (9, Some(false))
+                    };
+                    return Some(Self {
+                        context: (active_win, active_win),
+                        layout,
+                        profile: None,
+                        native,
+                    });
+                }
+            }
+        }
+        // 回退 IBus（Ubuntu 24.04 默认输入法框架）
+        if let Ok(out) = std::process::Command::new("ibus")
+            .arg("engine")
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+        {
+            if out.status.success() {
+                let name = String::from_utf8_lossy(&out.stdout).trim().to_ascii_lowercase();
+                if !name.is_empty() {
+                    let (layout, native) = if name.contains("pinyin") || name.contains("rime") || name.contains("libpinyin") || name.contains("chewing") || name.contains("wubi") {
+                        (4, Some(true))
+                    } else if name.contains("mozc") || name.contains("anthy") || name.contains("kkc") {
+                        (17, Some(true))
+                    } else if name.contains("hangul") {
+                        (18, Some(true))
+                    } else {
+                        (9, Some(false))
+                    };
+                    return Some(Self {
+                        context: (active_win, active_win),
+                        layout,
+                        profile: None,
+                        native,
+                    });
+                }
+            }
+        }
+        // 最后回退 XKB 键盘布局组
+        let group = crate::linux_x11::xkb_layout_group()?;
+        Some(Self {
+            context: (active_win, active_win),
+            layout: if group == 0 { 9 } else { 4 },
+            profile: None,
+            native: Some(group != 0),
+        })
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     pub fn read()->Option<Self>{None}
 }
 #[cfg(windows)]

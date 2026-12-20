@@ -133,7 +133,37 @@ def float32_to_pcm16le(samples: np.ndarray) -> bytes:
 
 
 def detect_windows_http_proxy() -> str | None:
-    """读取 Windows 手动系统代理供 Edge-TTS 使用（豆包国内端点直连，不走代理）。"""
+    """读取系统手动 HTTP 代理供 Edge-TTS 使用（支持 Windows 注册表与 Ubuntu/Linux 环境变量及 GNOME gsettings）。"""
+    if sys.platform != "win32":
+        for key in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"):
+            val = os.environ.get(key, "").strip()
+            if val:
+                return val
+        try:
+            mode = subprocess.check_output(
+                ["gsettings", "get", "org.gnome.system.proxy", "mode"],
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=1.5,
+            ).strip().strip("'")
+            if mode == "manual":
+                host = subprocess.check_output(
+                    ["gsettings", "get", "org.gnome.system.proxy.http", "host"],
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                    timeout=1.5,
+                ).strip().strip("'")
+                port = subprocess.check_output(
+                    ["gsettings", "get", "org.gnome.system.proxy.http", "port"],
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                    timeout=1.5,
+                ).strip()
+                if host and port.isdigit() and int(port) > 0:
+                    return f"http://{host}:{port}"
+        except Exception:
+            pass
+        return None
     try:
         import winreg
 
@@ -1126,16 +1156,65 @@ class MciPlayer:
     """使用 Windows 内置 winmm.dll (MCI) 播放 MP3（线程亲和 + 毫秒级打断）。"""
 
     def __init__(self) -> None:
-        self._winmm = ctypes.windll.winmm
+        self._winmm = ctypes.windll.winmm if sys.platform == "win32" else None
         self._seq = 0
         self._seq_lock = threading.Lock()
 
     def _mci(self, cmd: str) -> tuple[int, str]:
+        if self._winmm is None:
+            return 1, ""
         buf = ctypes.create_unicode_buffer(256)
         err = self._winmm.mciSendStringW(cmd, buf, len(buf) - 1, 0)
         return err, buf.value
 
+    def _play_linux(self, path: str, cancel_ev: threading.Event) -> bool:
+        import shutil
+        if cancel_ev.is_set():
+            return False
+        # 优先 ffmpeg 解码到 PCM 后通过 sounddevice 毫秒级可打断播放
+        ffmpeg = shutil.which("ffmpeg")
+        if ffmpeg:
+            try:
+                proc = subprocess.Popen(
+                    [ffmpeg, "-v", "error", "-i", path, "-f", "s16le", "-ac", "1", "-ar", "24000", "pipe:1"],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                )
+                raw, _ = proc.communicate(timeout=10)
+                if proc.returncode == 0 and raw and not cancel_ev.is_set():
+                    samples = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
+                    return play_pcm_interruptible(samples, 24000, cancel_ev)
+            except Exception:
+                pass
+        for cmd in (
+            ["ffplay", "-nodisp", "-autoexit", "-loglevel", "quiet", path],
+            ["mpg123", "-q", path],
+            ["gst-play-1.0", "--quiet", path],
+        ):
+            if not shutil.which(cmd[0]):
+                continue
+            try:
+                proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                while proc.poll() is None:
+                    if cancel_ev.wait(0.02):
+                        try:
+                            proc.terminate()
+                            proc.wait(timeout=0.3)
+                        except Exception:
+                            try:
+                                proc.kill()
+                            except Exception:
+                                pass
+                        return False
+                return proc.returncode == 0 and not cancel_ev.is_set()
+            except Exception:
+                continue
+        return False
+
     def play_file(self, path: str, cancel_ev: threading.Event) -> bool:
+        if sys.platform != "win32":
+            return self._play_linux(path, cancel_ev)
         with self._seq_lock:
             self._seq += 1
             alias = f"daozai_tts_{os.getpid()}_{self._seq}"
@@ -1162,6 +1241,56 @@ class MciPlayer:
         finally:
             self._mci(f"stop {alias}")
             self._mci(f"close {alias}")
+
+
+class LinuxOfflineSpeaker:
+    """Ubuntu / Linux 离线语音兜底（依次尝试 espeak-ng、spd-say，支持毫秒级打断）。"""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._proc: subprocess.Popen | None = None
+
+    def stop_current(self) -> None:
+        with self._lock:
+            if self._proc is not None and self._proc.poll() is None:
+                try:
+                    self._proc.terminate()
+                except Exception:
+                    pass
+                try:
+                    self._proc.kill()
+                except Exception:
+                    pass
+            self._proc = None
+
+    def speak(self, text: str, cancel_ev: threading.Event) -> bool:
+        import shutil
+        if cancel_ev.is_set() or not text.strip():
+            return False
+        cmds = []
+        if shutil.which("espeak-ng"):
+            cmds.append(["espeak-ng", "-v", "cmn", "-s", "175", text])
+        if shutil.which("spd-say"):
+            cmds.append(["spd-say", "-w", "-l", "zh", text])
+        for cmd in cmds:
+            try:
+                proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            except Exception:
+                continue
+            with self._lock:
+                self._proc = proc
+            while proc.poll() is None:
+                if cancel_ev.wait(0.03):
+                    self.stop_current()
+                    return False
+            with self._lock:
+                if self._proc is proc:
+                    self._proc = None
+            return not cancel_ev.is_set()
+        return False
+
+    def shutdown(self) -> None:
+        self.stop_current()
 
 
 class PersistentSapiSpeaker:
@@ -1295,7 +1424,7 @@ class StreamingTtsPipeline:
     def __init__(self, model_dir: Path, doubao_api_key: str, doubao_speaker: str) -> None:
         self._local_tts = LocalSherpaTts(model_dir)
         self._player = MciPlayer()
-        self._sapi = PersistentSapiSpeaker()
+        self._sapi = PersistentSapiSpeaker() if sys.platform == "win32" else LinuxOfflineSpeaker()
         self._lock = threading.Lock()
         self._gen = 0
         self._cancel = threading.Event()
@@ -1323,7 +1452,7 @@ class StreamingTtsPipeline:
             return f"本地离线 TTS ({self._local_tts.name})"
         if edge_tts is not None:
             return "流式 Edge-TTS"
-        return "Windows SAPI"
+        return "Windows SAPI" if sys.platform == "win32" else "Linux 离线语音"
 
     def _fallback_from_doubao(self, sentences: list[str], ended: bool) -> None:
         for s in sentences:

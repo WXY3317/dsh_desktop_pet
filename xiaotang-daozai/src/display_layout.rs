@@ -132,7 +132,10 @@ pub fn connected()->Vec<Display>{
     displays.sort_by(|a,b|a.label.cmp(&b.label));displays
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+pub fn connected()->Vec<Display>{crate::linux_x11::connected_displays()}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 pub fn connected()->Vec<Display>{Vec::new()}
 
 pub fn island_origin(m:Bounds, island_width:f32, scale:f32)->Option<(i32,i32)> {

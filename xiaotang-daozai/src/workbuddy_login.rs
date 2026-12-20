@@ -31,8 +31,13 @@ fn open_browser(url:&str)->Result<(),String>{
     if result.0 as isize<=32{return Err("无法打开默认浏览器，请检查 Windows 默认应用设置".into());}
     Ok(())
 }
-#[cfg(not(windows))]
-fn open_browser(_url:&str)->Result<(),String>{Err("WorkBuddy 登录暂仅支持 Windows".into())}
+#[cfg(target_os = "linux")]
+fn open_browser(url: &str) -> Result<(), String> {
+    crate::system::open_path(std::path::Path::new(url))
+        .map_err(|_| "无法打开默认浏览器，请检查系统 xdg-open 默认应用设置".into())
+}
+#[cfg(not(any(windows, target_os = "linux")))]
+fn open_browser(_url:&str)->Result<(),String>{Err("WorkBuddy 登录暂不支持当前平台".into())}
 
 pub(super) fn connect(expected:Option<&str>,cancel:Arc<AtomicBool>)->Result<(String,Snapshot),String>{
     let agent=super::super::http_agent();

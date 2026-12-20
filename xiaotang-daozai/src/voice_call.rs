@@ -80,8 +80,16 @@ pub const DOUBAO_SPEAKERS: &[(&str, &str)] = &[
 const DOUBAO_KEYRING_SERVICE: &str = "Daozai.DoubaoVoice";
 const DOUBAO_KEYRING_USER: &str = "api-key";
 
-/// 从 Windows 凭据管理器读取豆包语音 API Key（无凭据时回退环境变量 `DAOZAI_DOUBAO_API_KEY`）。
+/// 从系统凭据管理器读取豆包语音 API Key（无凭据时回退环境变量 `DAOZAI_DOUBAO_API_KEY`）。
 pub fn load_doubao_api_key() -> Option<String> {
+    #[cfg(target_os = "linux")]
+    if let Some(secret) = crate::linux_secrets::get(DOUBAO_KEYRING_SERVICE, DOUBAO_KEYRING_USER) {
+        let trimmed = secret.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    #[cfg(windows)]
     if let Ok(entry) = keyring::Entry::new(DOUBAO_KEYRING_SERVICE, DOUBAO_KEYRING_USER) {
         if let Ok(secret) = entry.get_password() {
             let trimmed = secret.trim();
@@ -96,20 +104,38 @@ pub fn load_doubao_api_key() -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-/// 将豆包语音 API Key 安全存入 Windows 凭据管理器（传空字符串表示清除）。
+/// 将豆包语音 API Key 安全存入系统凭据管理器（传空字符串表示清除）。
 pub fn save_doubao_api_key(key: &str) -> Result<(), String> {
-    let entry = keyring::Entry::new(DOUBAO_KEYRING_SERVICE, DOUBAO_KEYRING_USER)
-        .map_err(|e| format!("无法打开 Windows 凭据管理器：{e}"))?;
     let trimmed = key.trim();
-    if trimmed.is_empty() {
-        match entry.delete_credential() {
-            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-            Err(e) => Err(format!("清除豆包 API Key 失败：{e}")),
+    #[cfg(target_os = "linux")]
+    {
+        return if trimmed.is_empty() {
+            crate::linux_secrets::delete(DOUBAO_KEYRING_SERVICE, DOUBAO_KEYRING_USER)
+                .map_err(|e| format!("清除豆包 API Key 失败：{e}"))
+        } else {
+            crate::linux_secrets::set(DOUBAO_KEYRING_SERVICE, DOUBAO_KEYRING_USER, trimmed)
+                .map_err(|e| format!("保存豆包 API Key 失败：{e}"))
+        };
+    }
+    #[cfg(windows)]
+    {
+        let entry = keyring::Entry::new(DOUBAO_KEYRING_SERVICE, DOUBAO_KEYRING_USER)
+            .map_err(|e| format!("无法打开 Windows 凭据管理器：{e}"))?;
+        if trimmed.is_empty() {
+            match entry.delete_credential() {
+                Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+                Err(e) => Err(format!("清除豆包 API Key 失败：{e}")),
+            }
+        } else {
+            entry
+                .set_password(trimmed)
+                .map_err(|e| format!("保存豆包 API Key 失败：{e}"))
         }
-    } else {
-        entry
-            .set_password(trimmed)
-            .map_err(|e| format!("保存豆包 API Key 失败：{e}"))
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = trimmed;
+        Err("当前系统暂不支持安全保存 API Key".into())
     }
 }
 
@@ -299,15 +325,16 @@ impl VoiceCallManager {
         self.live_transcript.clear();
         self.status_hint = "正在初始化麦克风与中文语音引擎…".into();
 
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "linux")))]
         {
             let _ = (engine, speaker, instructions);
             self.phase = VoiceCallPhase::Error("当前平台暂不支持内置语音通话".into());
             return;
         }
 
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         {
+            #[cfg(windows)]
             use std::os::windows::process::CommandExt;
             let doubao_key = if engine != "local" {
                 load_doubao_api_key()
@@ -362,23 +389,34 @@ impl VoiceCallManager {
                 }
                 c
             } else {
-                self.neural_bridge = false;
-                self.duplex_mode = false;
-                let encoded = encode_powershell_utf16le(PS_VOICE_HELPER);
-                let mut c = Command::new("powershell.exe");
-                c.args([
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-STA",
-                    "-EncodedCommand",
-                    &encoded,
-                ]);
-                c
+                #[cfg(windows)]
+                {
+                    self.neural_bridge = false;
+                    self.duplex_mode = false;
+                    let encoded = encode_powershell_utf16le(PS_VOICE_HELPER);
+                    let mut c = Command::new("powershell.exe");
+                    c.args([
+                        "-NoProfile",
+                        "-NonInteractive",
+                        "-STA",
+                        "-EncodedCommand",
+                        &encoded,
+                    ]);
+                    c
+                }
+                #[cfg(not(windows))]
+                {
+                    self.phase = VoiceCallPhase::Error(
+                        "未找到语音桥脚本或 Python 环境（请运行 scripts/install-ubuntu24-deps.sh --voice 或配置豆包 API Key）".into(),
+                    );
+                    return;
+                }
             };
             cmd.stdin(Stdio::piped())
                 .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+                .stderr(Stdio::piped());
+            #[cfg(windows)]
+            cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
 
             match cmd.spawn() {
                 Ok(mut child) => {
@@ -1171,7 +1209,7 @@ fn decode_base64_utf8(input: &str) -> Option<String> {
     String::from_utf8(buf).ok()
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 fn resolve_neural_voice_bridge(allow_without_local_models: bool) -> Option<(PathBuf, PathBuf, PathBuf)> {
     let mut base_dirs: Vec<PathBuf> = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
@@ -1188,8 +1226,25 @@ fn resolve_neural_voice_bridge(allow_without_local_models: bool) -> Option<(Path
             }
         }
     }
-    base_dirs.push(PathBuf::from(r"G:\dsh_codex\xiaotang-daozai"));
-    base_dirs.push(PathBuf::from(r"G:\dsh_codex"));
+    if let Ok(cwd) = std::env::current_dir() {
+        base_dirs.push(cwd.clone());
+        if let Some(p) = cwd.parent() {
+            base_dirs.push(p.to_path_buf());
+        }
+    }
+    #[cfg(windows)]
+    {
+        base_dirs.push(PathBuf::from(r"G:\dsh_codex\xiaotang-daozai"));
+        base_dirs.push(PathBuf::from(r"G:\dsh_codex"));
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(home) = std::env::var("HOME") {
+            let h = PathBuf::from(home);
+            base_dirs.push(h.join(".local/share/daozai"));
+            base_dirs.push(h.join(".config/daozai"));
+        }
+    }
 
     let mut script_found: Option<PathBuf> = None;
     let mut model_dir_found: Option<PathBuf> = None;
@@ -1232,11 +1287,32 @@ fn resolve_neural_voice_bridge(allow_without_local_models: bool) -> Option<(Path
     };
 
     let mut py_cands: Vec<PathBuf> = Vec::new();
-    for d in &base_dirs {
-        py_cands.push(d.join(".venv").join("Scripts").join("python.exe"));
-        py_cands.push(d.join("dsh_codex").join(".venv").join("Scripts").join("python.exe"));
+    #[cfg(windows)]
+    {
+        for d in &base_dirs {
+            py_cands.push(d.join(".venv").join("Scripts").join("python.exe"));
+            py_cands.push(d.join("dsh_codex").join(".venv").join("Scripts").join("python.exe"));
+        }
+        py_cands.push(PathBuf::from(r"G:\dsh_codex\dsh_codex\.venv\Scripts\python.exe"));
     }
-    py_cands.push(PathBuf::from(r"G:\dsh_codex\dsh_codex\.venv\Scripts\python.exe"));
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(custom) = std::env::var("DAOZAI_VOICE_PYTHON") {
+            let trimmed = custom.trim();
+            if !trimmed.is_empty() {
+                py_cands.push(PathBuf::from(trimmed));
+            }
+        }
+        for d in &base_dirs {
+            py_cands.push(d.join(".venv").join("bin").join("python3"));
+            py_cands.push(d.join(".venv").join("bin").join("python"));
+        }
+        if let Ok(path_env) = std::env::var("PATH") {
+            for dir in std::env::split_paths(&path_env) {
+                py_cands.push(dir.join("python3"));
+            }
+        }
+    }
 
     let py_exe = py_cands.into_iter().find(|p| p.is_file())?;
     Some((py_exe, script, model_dir))

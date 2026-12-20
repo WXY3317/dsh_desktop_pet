@@ -5,6 +5,8 @@ use std::time::{Duration, Instant};
 
 #[cfg(windows)]
 mod windows;
+#[cfg(target_os = "linux")]
+mod linux;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Metric {
@@ -191,6 +193,7 @@ pub(crate) struct Process {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Volume {
     pub letter: char,
+    pub label: String,
     pub used: u64,
     pub total: u64,
 }
@@ -271,18 +274,18 @@ pub(crate) struct Monitor {
     /// CPU、内存详情的程序列表滚过了几名；`list_view` 记着是哪一页的，换页时回到顶部。
     pub list_first: usize,
     pub list_view: View,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     worker: Option<Worker>,
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 struct Worker {
     stop: std::sync::mpsc::Sender<()>,
     visible: std::sync::Arc<std::sync::atomic::AtomicBool>,
     detail: std::sync::Arc<std::sync::atomic::AtomicBool>,
     samples: std::sync::Arc<std::sync::Mutex<VecDeque<(Instant, Reading)>>>,
 }
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 impl Worker {
     fn start(ctx: egui::Context, visible: bool) -> Self {
         use std::sync::{
@@ -297,7 +300,10 @@ impl Worker {
         let detail = Arc::new(AtomicBool::new(false));
         let wants_detail = Arc::clone(&detail);
         std::thread::spawn(move || {
+            #[cfg(windows)]
             let mut sampler = windows::Sampler::default();
+            #[cfg(target_os = "linux")]
+            let mut sampler = linux::Sampler::default();
             loop {
                 let at = Instant::now();
                 let reading = sampler.read(at, wants_detail.load(Ordering::Relaxed));
@@ -320,7 +326,7 @@ impl Worker {
         Self { stop, visible, detail, samples }
     }
 }
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 impl Drop for Worker {
     fn drop(&mut self) {
         let _ = self.stop.send(());
@@ -330,7 +336,7 @@ impl Drop for Worker {
 impl Monitor {
     /// `detail`：展开页正在显示，需要逐核、程序排行等较重的统计。
     pub fn tick(&mut self, enabled: bool, visible: bool, detail: bool, ctx: &egui::Context) {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         {
             if !enabled {
                 if self.worker.take().is_some() {
@@ -358,7 +364,7 @@ impl Monitor {
                 self.history.pop_front();
             }
         }
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "linux")))]
         let _ = (enabled, visible, detail, ctx);
     }
 }

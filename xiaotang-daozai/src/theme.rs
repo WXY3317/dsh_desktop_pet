@@ -101,17 +101,62 @@ fn font_dirs() -> Vec<PathBuf> {
         }
     }
     v.push(PathBuf::from("assets/fonts"));
-    let windir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into());
-    v.push(PathBuf::from(windir).join("Fonts"));
-    for d in [
-        "/usr/share/fonts/google-noto-cjk",
-        "/usr/share/fonts/opentype/noto",
-        "/usr/share/fonts/noto-cjk",
-        "/usr/share/fonts/truetype",
-    ] {
-        v.push(PathBuf::from(d));
+    #[cfg(windows)]
+    {
+        let windir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into());
+        v.push(PathBuf::from(windir).join("Fonts"));
+    }
+    #[cfg(not(windows))]
+    {
+        if let Ok(home) = std::env::var("HOME") {
+            let h = PathBuf::from(home);
+            v.push(h.join(".local/share/fonts"));
+            v.push(h.join(".fonts"));
+        }
+        for d in [
+            "/usr/share/fonts/truetype/ubuntu",
+            "/usr/share/fonts/truetype/ubuntu-sans",
+            "/usr/share/fonts/opentype/noto",
+            "/usr/share/fonts/truetype/noto",
+            "/usr/share/fonts/google-noto-cjk",
+            "/usr/share/fonts/noto-cjk",
+            "/usr/share/fonts/truetype/wqy",
+            "/usr/share/fonts/truetype/dejavu",
+            "/usr/share/fonts/truetype/liberation",
+            "/usr/share/fonts/truetype/freefont",
+            "/usr/share/fonts/truetype",
+            "/usr/share/fonts/opentype",
+            "/usr/local/share/fonts",
+        ] {
+            v.push(PathBuf::from(d));
+        }
     }
     v
+}
+
+#[cfg(target_os = "linux")]
+fn fc_match(pattern: &str) -> Option<Face> {
+    let out = std::process::Command::new("fc-match")
+        .args(["-f", "%{file}\t%{index}\n", pattern])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let line = String::from_utf8_lossy(&out.stdout);
+    let line = line.lines().next()?.trim();
+    let (file, idx) = line.split_once('\t').unwrap_or((line, "0"));
+    let path = PathBuf::from(file.trim());
+    if !path.is_file() {
+        return None;
+    }
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    if !matches!(ext.as_str(), "ttf" | "otf" | "ttc") {
+        return None;
+    }
+    Some(Face { path, index: idx.trim().parse().unwrap_or(0) })
 }
 
 /// 装载三档字重。每档 = 拉丁字体 + 中文回退 + 韩文回退；缺哪个就跳过，最后兜底 egui 内置字体。
@@ -185,25 +230,30 @@ fn shared_fonts()->&'static FontDefinitions {
     FONTS.get_or_init(build_fonts)
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 struct MappedFont {
     _source:std::fs::File,
     bytes:memmap2::Mmap,
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 impl MappedFont {
     fn open(path:&Path)->std::io::Result<Self>{
-        use std::os::windows::fs::OpenOptionsExt;
-        // 保留文件句柄并禁止原地写入；允许系统以替换文件的方式更新字体。
-        let source=std::fs::OpenOptions::new().read(true).share_mode(0x1|0x4).open(path)?;
+        #[cfg(windows)]
+        let source = {
+            use std::os::windows::fs::OpenOptionsExt;
+            // 保留文件句柄并禁止原地写入；允许系统以替换文件的方式更新字体。
+            std::fs::OpenOptions::new().read(true).share_mode(0x1|0x4).open(path)?
+        };
+        #[cfg(not(windows))]
+        let source = std::fs::OpenOptions::new().read(true).open(path)?;
         let bytes=unsafe{memmap2::Mmap::map(&source)?};
         Ok(Self{_source:source,bytes})
     }
 }
 
 fn font_bytes(path:&Path)->Option<&'static [u8]>{
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     if let Ok(mapped)=MappedFont::open(path){
         // 所有字体由进程级 OnceLock 持有，映射和只读句柄与排版器同寿命。
         let mapped=Box::leak(Box::new(mapped));return Some(&mapped.bytes);
@@ -217,24 +267,33 @@ const TIBETAN_SCALE: f32 = 1.35;
 fn build_fonts()->FontDefinitions {
     let dirs = font_dirs();
     let latin = [
-        find(&[("segoeui.ttf", 0), ("selawk.ttf", 0)], &dirs),
-        find(&[("seguisb.ttf", 0), ("selawksb.ttf", 0), ("segoeuib.ttf", 0)], &dirs),
-        find(&[("segoeuib.ttf", 0), ("selawkb.ttf", 0)], &dirs),
+        find(&[("segoeui.ttf", 0), ("selawk.ttf", 0), ("Ubuntu-R.ttf", 0), ("Ubuntu[wdth,wght].ttf", 0), ("NotoSans-Regular.ttf", 0), ("DejaVuSans.ttf", 0), ("LiberationSans-Regular.ttf", 0)], &dirs)
+            .or_else(|| { #[cfg(target_os = "linux")] { fc_match("Ubuntu:style=Regular").or_else(|| fc_match("sans-serif:style=Regular")) } #[cfg(not(target_os = "linux"))] { None } }),
+        find(&[("seguisb.ttf", 0), ("selawksb.ttf", 0), ("segoeuib.ttf", 0), ("Ubuntu-M.ttf", 0), ("Ubuntu-B.ttf", 0), ("NotoSans-Medium.ttf", 0), ("DejaVuSans-Bold.ttf", 0), ("LiberationSans-Bold.ttf", 0)], &dirs)
+            .or_else(|| { #[cfg(target_os = "linux")] { fc_match("Ubuntu:style=Medium").or_else(|| fc_match("sans-serif:style=Medium")) } #[cfg(not(target_os = "linux"))] { None } }),
+        find(&[("segoeuib.ttf", 0), ("selawkb.ttf", 0), ("Ubuntu-B.ttf", 0), ("NotoSans-Bold.ttf", 0), ("DejaVuSans-Bold.ttf", 0), ("LiberationSans-Bold.ttf", 0)], &dirs)
+            .or_else(|| { #[cfg(target_os = "linux")] { fc_match("Ubuntu:style=Bold").or_else(|| fc_match("sans-serif:style=Bold")) } #[cfg(not(target_os = "linux"))] { None } }),
     ];
     let cjk = [
-        find(&[("msyh.ttc", 1), ("NotoSansSC-Regular.otf", 0), ("NotoSansCJK-Regular.ttc", 2)], &dirs),
-        find(&[("msyhbd.ttc", 1), ("NotoSansSC-Medium.otf", 0), ("NotoSansCJK-Medium.ttc", 2)], &dirs),
-        find(&[("msyhbd.ttc", 1), ("NotoSansSC-Bold.otf", 0), ("NotoSansCJK-Bold.ttc", 2)], &dirs),
+        find(&[("msyh.ttc", 1), ("NotoSansSC-Regular.otf", 0), ("NotoSansCJK-Regular.ttc", 2), ("wqy-microhei.ttc", 0), ("wqy-zenhei.ttc", 0)], &dirs)
+            .or_else(|| { #[cfg(target_os = "linux")] { fc_match("sans-serif:lang=zh-cn:style=Regular") } #[cfg(not(target_os = "linux"))] { None } }),
+        find(&[("msyhbd.ttc", 1), ("NotoSansSC-Medium.otf", 0), ("NotoSansCJK-Medium.ttc", 2), ("NotoSansCJK-Bold.ttc", 2), ("wqy-microhei.ttc", 0), ("wqy-zenhei.ttc", 0)], &dirs)
+            .or_else(|| { #[cfg(target_os = "linux")] { fc_match("sans-serif:lang=zh-cn:style=Medium").or_else(|| fc_match("sans-serif:lang=zh-cn:style=Bold")) } #[cfg(not(target_os = "linux"))] { None } }),
+        find(&[("msyhbd.ttc", 1), ("NotoSansSC-Bold.otf", 0), ("NotoSansCJK-Bold.ttc", 2), ("wqy-microhei.ttc", 0), ("wqy-zenhei.ttc", 0)], &dirs)
+            .or_else(|| { #[cfg(target_os = "linux")] { fc_match("sans-serif:lang=zh-cn:style=Bold") } #[cfg(not(target_os = "linux"))] { None } }),
     ];
 
     let korean = [
-        find(&[("malgun.ttf", 0), ("NotoSansKR-Regular.otf", 0), ("NotoSansCJK-Regular.ttc", 1)], &dirs),
-        find(&[("malgunbd.ttf", 0), ("malgun.ttf", 0), ("NotoSansKR-Bold.otf", 0), ("NotoSansCJK-Bold.ttc", 1)], &dirs),
+        find(&[("malgun.ttf", 0), ("NotoSansKR-Regular.otf", 0), ("NotoSansCJK-Regular.ttc", 1)], &dirs)
+            .or_else(|| { #[cfg(target_os = "linux")] { fc_match("sans-serif:lang=ko:style=Regular") } #[cfg(not(target_os = "linux"))] { None } }),
+        find(&[("malgunbd.ttf", 0), ("malgun.ttf", 0), ("NotoSansKR-Bold.otf", 0), ("NotoSansCJK-Bold.ttc", 1)], &dirs)
+            .or_else(|| { #[cfg(target_os = "linux")] { fc_match("sans-serif:lang=ko:style=Bold") } #[cfg(not(target_os = "linux"))] { None } }),
     ];
 
     // 藏文：前面几种字体都没有藏文字形（#200）。微软喜马拉雅体的下加字、元音符号本身不占宽度、叠在前一个字上，
     // 不做复杂排版也能拼出常见的叠字；它的字形偏小，放大到与中文大致等高。只有一档字重，三档共用。
-    let tibetan = find(&[("himalaya.ttf", 0), ("NotoSerifTibetan-Regular.ttf", 0), ("NotoSansTibetan-Regular.ttf", 0)], &dirs);
+    let tibetan = find(&[("himalaya.ttf", 0), ("NotoSerifTibetan-Regular.ttf", 0), ("NotoSansTibetan-Regular.ttf", 0)], &dirs)
+        .or_else(|| { #[cfg(target_os = "linux")] { fc_match("sans-serif:lang=bo") } #[cfg(not(target_os = "linux"))] { None } });
 
     let mut fonts = FontDefinitions::default();
     let mut cache: Vec<(PathBuf, u32, String)> = Vec::new();
@@ -279,16 +338,23 @@ fn build_fonts()->FontDefinitions {
 
     // 对话窗口专用清透细体族（Segoe UI Semilight + 微软雅黑 Light index=0），
     // 补偿 egui/ab_glyph 在浅色白底上的笔画发粗，视觉字重与行间距贴近 Codex / DirectWrite 微软雅黑常规体。
-    let chat_latin = find(&[("segoeuisl.ttf", 0), ("segoeui.ttf", 0), ("selawk.ttf", 0)], &dirs);
+    let chat_latin = find(
+        &[("segoeuisl.ttf", 0), ("segoeui.ttf", 0), ("selawk.ttf", 0), ("Ubuntu-L.ttf", 0), ("Ubuntu-R.ttf", 0), ("NotoSans-Regular.ttf", 0), ("DejaVuSans.ttf", 0)],
+        &dirs,
+    )
+    .or_else(|| { #[cfg(target_os = "linux")] { fc_match("Ubuntu:style=Regular").or_else(|| fc_match("sans-serif:style=Regular")) } #[cfg(not(target_os = "linux"))] { None } });
     let chat_cjk = find(
         &[
             ("msyhl.ttc", 0),
             ("msyh.ttc", 0),
             ("NotoSansSC-Regular.otf", 0),
             ("NotoSansCJK-Regular.ttc", 2),
+            ("wqy-microhei.ttc", 0),
+            ("wqy-zenhei.ttc", 0),
         ],
         &dirs,
-    );
+    )
+    .or_else(|| { #[cfg(target_os = "linux")] { fc_match("sans-serif:lang=zh-cn:style=Regular") } #[cfg(not(target_os = "linux"))] { None } });
     let mut chat_list = Vec::new();
     if let Some(k) = add(&mut fonts, &chat_latin, "chat_latin".into()) {
         chat_list.push(k);

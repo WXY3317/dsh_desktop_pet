@@ -4,7 +4,7 @@ use super::{Account,Snapshot,Window};
 use serde_json::{json,Value};
 use std::{fs,io::Read,path::PathBuf,sync::{mpsc,Arc,atomic::{AtomicBool,Ordering}}};
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 #[path="gemini_browser.rs"]
 mod browser;
 
@@ -84,7 +84,77 @@ pub(super) fn protect(raw:&[u8],encrypt:bool)->Result<Vec<u8>,String>{
         let bytes=std::slice::from_raw_parts(output.pbData,output.cbData as usize).to_vec();let _=LocalFree(HLOCAL(output.pbData.cast()));Ok(bytes)
     }
 }
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+pub(super) fn protect(raw: &[u8], encrypt: bool) -> Result<Vec<u8>, String> {
+    use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM};
+    use ring::rand::{SecureRandom, SystemRandom};
+
+    const MAGIC: &[u8; 4] = b"DZL1";
+    let key_bytes = linux_master_key()?;
+    let unbound = UnboundKey::new(&AES_256_GCM, &key_bytes)
+        .map_err(|_| "无法初始化 Linux 会话加密密钥".to_string())?;
+    let key = LessSafeKey::new(unbound);
+    let rng = SystemRandom::new();
+
+    if encrypt {
+        let mut nonce_bytes = [0u8; 12];
+        rng.fill(&mut nonce_bytes)
+            .map_err(|_| "无法生成加密随机数".to_string())?;
+        let mut buf = raw.to_vec();
+        key.seal_in_place_append_tag(
+            Nonce::assume_unique_for_key(nonce_bytes),
+            Aad::empty(),
+            &mut buf,
+        )
+        .map_err(|_| "无法加密保存登录会话".to_string())?;
+        let mut out = Vec::with_capacity(4 + 12 + buf.len());
+        out.extend_from_slice(MAGIC);
+        out.extend_from_slice(&nonce_bytes);
+        out.extend_from_slice(&buf);
+        Ok(out)
+    } else {
+        if raw.len() < 4 + 12 + 16 || &raw[..4] != MAGIC {
+            return Err("无法读取已保存的登录会话（格式不匹配）".into());
+        }
+        let mut nonce_bytes = [0u8; 12];
+        nonce_bytes.copy_from_slice(&raw[4..16]);
+        let mut buf = raw[16..].to_vec();
+        let plain = key
+            .open_in_place(
+                Nonce::assume_unique_for_key(nonce_bytes),
+                Aad::empty(),
+                &mut buf,
+            )
+            .map_err(|_| "无法解密已保存的登录会话，请重新连接".to_string())?;
+        Ok(plain.to_vec())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_master_key() -> Result<[u8; 32], String> {
+    use base64::Engine;
+    use ring::rand::{SecureRandom, SystemRandom};
+
+    if let Some(b64) = crate::linux_secrets::get("Daozai.SessionVault", "master-key") {
+        if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64.trim()) {
+            if bytes.len() == 32 {
+                let mut arr = [0u8; 32];
+                arr.copy_from_slice(&bytes);
+                return Ok(arr);
+            }
+        }
+    }
+    let mut arr = [0u8; 32];
+    SystemRandom::new()
+        .fill(&mut arr)
+        .map_err(|_| "无法生成会话主密钥".to_string())?;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(arr);
+    crate::linux_secrets::set("Daozai.SessionVault", "master-key", &b64)
+        .map_err(|_| "无法保存会话主密钥".to_string())?;
+    Ok(arr)
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 pub(super) fn protect(_raw:&[u8],_encrypt:bool)->Result<Vec<u8>,String>{Err("当前系统暂不支持安全保存登录会话".into())}
 fn save(session:&Session)->Result<String,String>{
     let slot=slot(&session.email);let path=session_path(&slot)?;
@@ -113,8 +183,8 @@ impl Connect {
         let(tx,rx)=mpsc::channel();let cancel=Arc::new(AtomicBool::new(false));let stopped=cancel.clone();
         std::thread::spawn(move||{let result=(||{
             let session=if let Some(header)=header{Session{email:email(&address)?,cookie:cookie(&header)?}}else{
-                #[cfg(windows)]{browser::login(&address,&stopped)?}
-                #[cfg(not(windows))]{return Err("Chrome 原生连接暂仅支持 Windows，可使用手动 Cookie 连接".into());}
+                #[cfg(any(windows, target_os = "linux"))]{browser::login(&address,&stopped)?}
+                #[cfg(not(any(windows, target_os = "linux")))]{return Err("Chrome 原生连接暂不支持当前平台，可使用手动 Cookie 连接".into());}
             };
             if stopped.load(Ordering::Relaxed){return Err("已取消 Gemini 连接".into());}
             if expected.as_deref().is_some_and(|s|s!=slot(&session.email)){return Err("当前浏览器是另一个 Google 账号，请切回原账号后重新连接".into());}
@@ -146,7 +216,7 @@ mod tests {
     #[test] fn gemini_unknown_plan_and_reset_stay_unknown(){let mut v=response(json!(0.1),Value::Null);let usage=&mut v[0]["data"]["viewer"]["rpcs"]["getUsageInfo"];usage["subscriptionTier"]=json!("NEW_TIER");usage["pools"][0]["gxu"]["windowRefreshesAt"]=json!("unknown");let s=parse(&v).unwrap();assert!(s.plan.is_empty());assert!(s.windows[0].reset.is_none());}
     #[test] fn gemini_account_selection_and_cookie_validation(){let e=email(" Personal@Example.COM ").unwrap();assert_eq!(e,"personal@example.com");let u=url::Url::parse(&request_url(&e)).unwrap();let pairs=u.query_pairs().collect::<std::collections::HashMap<_,_>>();assert_eq!(pairs["authuser"],e);assert_eq!(pairs["query_signature"],SIGNATURE);assert_eq!(u.host_str(),Some("gemini.google.com"));assert_ne!(slot(&e),slot("work@example.com"));for bad in ["", "test", "a@b\r\nInjected: yes"]{assert!(email(bad).is_err());}assert_eq!(cookie("Cookie: SID=test; SAPISID=other").unwrap(),"SID=test; SAPISID=other");for bad in ["", "SID=test\r\nX: bad", "foo=bar"]{assert!(cookie(bad).is_err());}assert!(session_path("../../other").is_err());}
     #[test] fn gemini_account_redirects_never_forward_cookies_to_another_site(){let url=request_url("personal@example.com");let target=redirect_target(&url,"?authuser=0").unwrap();assert_eq!(url::Url::parse(&target).unwrap().query(),Some("authuser=0"));for to in ["https://accounts.google.com/signin","https://gemini.google.com.evil.invalid/","http://gemini.google.com/","https://gemini.google.com:444/","https://user@gemini.google.com/","/app"]{assert!(redirect_target(&url,to).is_none());}}
-    #[cfg(windows)] #[test] fn gemini_windows_storage_is_encrypted_and_roundtrips(){let raw=b"{\"email\":\"synthetic@example.com\",\"cookie\":\"SID=synthetic-secret\"}";let sealed=protect(raw,true).unwrap();assert!(!sealed.windows(16).any(|w|w==b"synthetic-secret"));assert_eq!(protect(&sealed,false).unwrap(),raw);let mut corrupt=sealed;corrupt[24]^=1;assert!(protect(&corrupt,false).is_err());}
+    #[cfg(any(windows, target_os = "linux"))] #[test] fn gemini_windows_storage_is_encrypted_and_roundtrips(){let raw=b"{\"email\":\"synthetic@example.com\",\"cookie\":\"SID=synthetic-secret\"}";let sealed=protect(raw,true).unwrap();assert!(!sealed.windows(16).any(|w|w==b"synthetic-secret"));assert_eq!(protect(&sealed,false).unwrap(),raw);let mut corrupt=sealed;corrupt[24]^=1;assert!(protect(&corrupt,false).is_err());}
     #[test] fn gemini_read_only_request_does_not_echo_private_errors(){
         use std::net::TcpListener;let server=TcpListener::bind("127.0.0.1:0").unwrap();let url=format!("http://{}/quota",server.local_addr().unwrap());
         let task=std::thread::spawn(move||{let(mut stream,_)=server.accept().unwrap();let mut bytes=[0u8;4096];let n=stream.read(&mut bytes).unwrap();let raw=String::from_utf8_lossy(&bytes[..n]);assert!(raw.starts_with("GET /quota HTTP/1.1"));assert!(raw.to_ascii_lowercase().contains("cookie: sid=synthetic"));use std::io::Write;stream.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 14\r\nConnection: close\r\n\r\nprivate-secret").unwrap();});

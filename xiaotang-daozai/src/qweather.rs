@@ -122,20 +122,37 @@ impl Client {
         parse_current(&self.weather(&location,false)?,&location,chrono::Utc::now().timestamp())?;
         parse_daily(&self.weather(&location,true)?,&location)?;Ok(())
     }
-    #[cfg(all(windows,not(test)))]
-    pub fn store(&self,slot:&str)->Result<(),Error> {keyring::Entry::new("Daozai.Weather.QWeather",slot).map_err(|_|Error::Storage)?.set_password(&self.key).map_err(|_|Error::Storage)}
-    #[cfg(any(not(windows),test))]
+    #[cfg(all(any(windows, target_os = "linux"), not(test)))]
+    pub fn store(&self,slot:&str)->Result<(),Error> {
+        #[cfg(target_os = "linux")]
+        return crate::linux_secrets::set("Daozai.Weather.QWeather", slot, &self.key).map_err(|_|Error::Storage);
+        #[cfg(windows)]
+        keyring::Entry::new("Daozai.Weather.QWeather",slot).map_err(|_|Error::Storage)?.set_password(&self.key).map_err(|_|Error::Storage)
+    }
+    #[cfg(any(not(any(windows, target_os = "linux")), test))]
     pub fn store(&self,_slot:&str)->Result<(),Error> {if cfg!(test){Ok(())}else{Err(Error::Storage)}}
     pub fn load(host:&str,slot:&str,gate:Arc<AtomicBool>)->Option<Self> {
-        #[cfg(all(windows,not(test)))]
-        {if slot.is_empty(){return None;}let key=keyring::Entry::new("Daozai.Weather.QWeather",slot).ok()?.get_password().ok()?;Self::new(host,&key,gate).ok()}
-        #[cfg(any(not(windows),test))]
+        #[cfg(all(any(windows, target_os = "linux"), not(test)))]
+        {
+            if slot.is_empty(){return None;}
+            #[cfg(target_os = "linux")]
+            let key=crate::linux_secrets::get("Daozai.Weather.QWeather", slot)?;
+            #[cfg(windows)]
+            let key=keyring::Entry::new("Daozai.Weather.QWeather",slot).ok()?.get_password().ok()?;
+            Self::new(host,&key,gate).ok()
+        }
+        #[cfg(any(not(any(windows, target_os = "linux")), test))]
         {let _=(host,slot,gate);None}
     }
     pub fn delete(host:&str)->Result<(),Error> {
-        #[cfg(all(windows,not(test)))]
-        {let entry=keyring::Entry::new("Daozai.Weather.QWeather",host).map_err(|_|Error::Storage)?;match entry.delete_credential(){Ok(())|Err(keyring::Error::NoEntry)=>Ok(()),Err(_)=>Err(Error::Storage)}}
-        #[cfg(any(not(windows),test))]
+        #[cfg(all(any(windows, target_os = "linux"), not(test)))]
+        {
+            #[cfg(target_os = "linux")]
+            return crate::linux_secrets::delete("Daozai.Weather.QWeather", host).map_err(|_|Error::Storage);
+            #[cfg(windows)]
+            {let entry=keyring::Entry::new("Daozai.Weather.QWeather",host).map_err(|_|Error::Storage)?;match entry.delete_credential(){Ok(())|Err(keyring::Error::NoEntry)=>Ok(()),Err(_)=>Err(Error::Storage)}}
+        }
+        #[cfg(any(not(any(windows, target_os = "linux")), test))]
         {let _=host;Ok(())}
     }
 }

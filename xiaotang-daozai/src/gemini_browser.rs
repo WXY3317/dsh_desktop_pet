@@ -86,9 +86,44 @@ fn cookie_header(value:&Value)->Result<String,String>{
 }
 pub(super) fn login(address:&str,cancel:&AtomicBool)->Result<Session,String>{
     let target=if address.trim().is_empty(){None}else{Some(email(address)?)};
-    let path=std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from).ok_or(ERROR)?.join("Google/Chrome/User Data/DevToolsActivePort");
-    let endpoint=fs::read_to_string(path).ok().and_then(|raw|Endpoint::parse(&raw)).ok_or("请先打开 Chrome，并在 chrome://inspect/#remote-debugging 开启原生连接")?;
+    let endpoint = find_devtools_port()
+        .ok_or("请先打开 Chrome/Chromium，并在 chrome://inspect/#remote-debugging 开启原生连接")?;
     login_at(&endpoint,target,cancel)
+}
+
+fn find_devtools_port() -> Option<Endpoint> {
+    let mut cands: Vec<std::path::PathBuf> = Vec::new();
+    #[cfg(windows)]
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        let l = std::path::PathBuf::from(local);
+        cands.push(l.join("Google/Chrome/User Data/DevToolsActivePort"));
+        cands.push(l.join("Microsoft/Edge/User Data/DevToolsActivePort"));
+    }
+    #[cfg(not(windows))]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
+            let x = std::path::PathBuf::from(xdg);
+            cands.push(x.join("google-chrome/DevToolsActivePort"));
+            cands.push(x.join("chromium/DevToolsActivePort"));
+            cands.push(x.join("microsoft-edge/DevToolsActivePort"));
+        }
+        if let Some(home) = std::env::var_os("HOME") {
+            let h = std::path::PathBuf::from(home);
+            cands.push(h.join(".config/google-chrome/DevToolsActivePort"));
+            cands.push(h.join(".config/chromium/DevToolsActivePort"));
+            cands.push(h.join(".config/microsoft-edge/DevToolsActivePort"));
+            cands.push(h.join("snap/chromium/common/chromium/DevToolsActivePort"));
+            cands.push(h.join(".var/app/com.google.Chrome/config/google-chrome/DevToolsActivePort"));
+        }
+    }
+    for path in cands {
+        if let Ok(raw) = fs::read_to_string(&path) {
+            if let Some(ep) = Endpoint::parse(&raw) {
+                return Some(ep);
+            }
+        }
+    }
+    None
 }
 fn login_at(endpoint:&Endpoint,target:Option<String>,cancel:&AtomicBool)->Result<Session,String>{
     let mut socket=Socket::open(endpoint,cancel,Duration::from_secs(300))?;

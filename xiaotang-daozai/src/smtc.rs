@@ -42,6 +42,10 @@ mod music_gaps;
 #[path="cover_search.rs"]
 mod cover_search;
 
+#[cfg(target_os = "linux")]
+#[path="smtc_linux.rs"]
+pub(crate) mod linux_mpris;
+
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -114,7 +118,7 @@ impl ArtworkWorker {
 }
 
 #[derive(Default)]
-struct ArtworkCache {
+pub(crate) struct ArtworkCache {
     #[cfg(windows)]
     kugou:kugou_metadata::Cache,
     #[cfg(windows)]
@@ -149,7 +153,7 @@ impl ArtworkCache {
             Err(())=>self.system.as_ref().filter(|(_,at)|now.duration_since(*at)<=Duration::from_secs(2)).map(|(media,_)|media.clone()),
         }
     }
-    fn poll(&mut self,key:String,load:impl FnOnce()->Option<Vec<u8>>+Send+'static)->Option<Arc<eframe::egui::ColorImage>> {
+    pub(crate) fn poll(&mut self,key:String,load:impl FnOnce()->Option<Vec<u8>>+Send+'static)->Option<Arc<eframe::egui::ColorImage>> {
         self.poll_at(key,load,std::time::Instant::now())
     }
     fn poll_at(&mut self,key:String,load:impl FnOnce()->Option<Vec<u8>>+Send+'static,now:std::time::Instant)->Option<Arc<eframe::egui::ColorImage>> {
@@ -508,7 +512,12 @@ fn read_session(session:&windows::Media::Control::GlobalSystemMediaTransportCont
     Some(NowPlaying { title, artist, album, source, song_id:None, playing, position, sampled_at, event_time_ms, duration, artwork:None, playback_type, volume:None })
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+fn query(artwork:&mut ArtworkCache) -> Option<NowPlaying> {
+    linux_mpris::query(artwork)
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 fn query(_artwork:&mut ArtworkCache) -> Option<NowPlaying> {
     None
 }
@@ -588,7 +597,12 @@ pub fn control(cmd: Transport,source:&str) {
     });
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+pub fn control(cmd: Transport, source: &str) {
+    linux_mpris::control(cmd, source);
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 pub fn control(_cmd: Transport,_source:&str) {}
 
 /// QQ 音乐自带的 `/seekto <秒>` 命令：由客户端的单实例通道转交给正在运行的 QQ 音乐，不依赖窗口和界面结构，
@@ -711,7 +725,12 @@ fn seek_apple(session:&windows::Media::Control::GlobalSystemMediaTransportContro
     success
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+pub fn seek(seconds: f64, source: &str) -> bool {
+    linux_mpris::seek(seconds, source)
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 pub fn seek(_seconds:f64,_source:&str)->bool {false}
 
 fn seek_arrived(current:f64,target:f64,elapsed:f64)->bool {

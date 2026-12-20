@@ -92,7 +92,19 @@ fn work_areas()->Vec<Area>{
     let mut areas:Vec<(bool,Area)>=Vec::new();unsafe{let _=EnumDisplayMonitors(None,None,Some(visit),LPARAM((&mut areas as *mut Vec<(bool,Area)>)as isize));}
     areas.sort_by_key(|(primary,_)|!*primary);areas.into_iter().map(|(_,area)|area).collect()
 }
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+fn work_areas()->Vec<Area>{
+    let mut displays = crate::display_layout::connected();
+    displays.sort_by_key(|d| !d.primary);
+    displays.into_iter().map(|d| Area {
+        rect: Rect::from_min_max(
+            egui::pos2(d.work.left as f32, d.work.top as f32),
+            egui::pos2(d.work.right as f32, d.work.bottom as f32),
+        ),
+        scale: d.scale(1.0),
+    }).collect()
+}
+#[cfg(not(any(windows, target_os = "linux")))]
 fn work_areas()->Vec<Area>{Vec::new()}
 
 #[cfg(test)]

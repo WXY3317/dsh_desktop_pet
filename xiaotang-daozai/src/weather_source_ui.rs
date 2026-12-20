@@ -292,7 +292,11 @@ impl App {
                     }
                 });
                 self.weather_source.connection_status(ui);
-                settings_hint(ui,"Key 安全保存在 Windows 凭据管理器。");
+                settings_hint(ui, if cfg!(target_os = "linux") {
+                    "Key 安全保存在 Linux 系统钥匙串。"
+                } else {
+                    "Key 安全保存在 Windows 凭据管理器。"
+                });
                 ui.add_space(4.0);
                 qweather_step(ui,3,"选择城市并启用");
                 step_body(ui,|ui|{settings_hint(ui,"在下方「和风城市」搜索并添加城市，然后点「保存并启用」。和风暂不支持自动定位。");});

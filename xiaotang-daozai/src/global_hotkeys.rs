@@ -72,7 +72,17 @@ impl GlobalHotkeyManager {
                     win32::run_hotkey_loop(st, action_tx, update_rx, tid_arc, ctx_arc);
                 });
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "linux")]
+        {
+            let st = status.clone();
+            let ctx_arc = ctx_slot.clone();
+            let _ = std::thread::Builder::new()
+                .name("daozai-global-hotkeys".into())
+                .spawn(move || {
+                    x11_hotkeys::run_hotkey_loop(st, action_tx, update_rx, ctx_arc);
+                });
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
         {
             let _ = (action_tx, update_rx);
         }
@@ -193,7 +203,7 @@ pub fn capture_egui_hotkey(ctx: &egui::Context) -> CaptureResult {
                     parts.push("Shift");
                 }
                 if m.mac_cmd || (m.command && !m.ctrl) {
-                    parts.push("Win");
+                    parts.push(if cfg!(target_os = "linux") { "Super" } else { "Win" });
                 }
                 parts.push(key_name);
                 result = CaptureResult::Captured(parts.join("+"));
@@ -493,6 +503,238 @@ mod win32 {
         unsafe {
             UnregisterHotKey(std::ptr::null_mut(), ID_SETTINGS);
             UnregisterHotKey(std::ptr::null_mut(), ID_CHAT);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod x11_hotkeys {
+    use super::*;
+    use std::time::Duration;
+    use x11rb::connection::Connection;
+    use x11rb::protocol::xproto::{ConnectionExt, GrabMode, ModMask};
+    use x11rb::protocol::Event as XEvent;
+    use x11rb::rust_connection::RustConnection;
+
+    const MOD_ALT: u32 = 0x0001;
+    const MOD_CONTROL: u32 = 0x0002;
+    const MOD_SHIFT: u32 = 0x0004;
+    const MOD_WIN: u32 = 0x0008;
+
+    #[derive(Clone, Copy)]
+    struct Binding {
+        action: HotkeyAction,
+        keycode: u8,
+        mods: u16,
+    }
+
+    fn vk_to_keysym(vk: u32) -> Option<u32> {
+        match vk {
+            0x41..=0x5A => Some(vk + 0x20), // 'a'..='z'
+            0x30..=0x39 => Some(vk),        // '0'..='9'
+            0x20 => Some(0x0020),           // Space
+            0x09 => Some(0xFF09),           // Tab
+            0x70..=0x7B => Some(0xFFBE + (vk - 0x70)), // F1..F12
+            0xC0 => Some(b'`' as u32),
+            0xBD => Some(b'-' as u32),
+            0xBB => Some(b'=' as u32),
+            0xDB => Some(b'[' as u32),
+            0xDD => Some(b']' as u32),
+            0xBA => Some(b';' as u32),
+            0xDE => Some(b'\'' as u32),
+            0xBC => Some(b',' as u32),
+            0xBE => Some(b'.' as u32),
+            0xBF => Some(b'/' as u32),
+            _ => None,
+        }
+    }
+
+    fn keysym_to_keycode(conn: &RustConnection, target: u32) -> Option<u8> {
+        let min_kc = conn.setup().min_keycode;
+        let max_kc = conn.setup().max_keycode;
+        let count = max_kc.saturating_sub(min_kc).saturating_add(1);
+        let reply = conn.get_keyboard_mapping(min_kc, count).ok()?.reply().ok()?;
+        let per = reply.keysyms_per_keycode as usize;
+        if per == 0 {
+            return None;
+        }
+        for (idx, chunk) in reply.keysyms.chunks(per).enumerate() {
+            if chunk.iter().take(2).any(|&ks| ks == target) {
+                return Some(min_kc.saturating_add(idx as u8));
+            }
+        }
+        None
+    }
+
+    fn mods_to_x11(mods: u32) -> u16 {
+        let mut mask = 0u16;
+        if (mods & MOD_SHIFT) != 0 {
+            mask |= u16::from(ModMask::SHIFT);
+        }
+        if (mods & MOD_CONTROL) != 0 {
+            mask |= u16::from(ModMask::CONTROL);
+        }
+        if (mods & MOD_ALT) != 0 {
+            mask |= u16::from(ModMask::M1);
+        }
+        if (mods & MOD_WIN) != 0 {
+            mask |= u16::from(ModMask::M4);
+        }
+        mask
+    }
+
+    fn lock_variants(base: u16) -> [u16; 4] {
+        let caps = u16::from(ModMask::LOCK);
+        let num = u16::from(ModMask::M2);
+        [base, base | caps, base | num, base | caps | num]
+    }
+
+    fn ungrab_all(conn: &RustConnection, root: u32, bindings: &mut Vec<Binding>) {
+        for b in bindings.drain(..) {
+            for m in lock_variants(b.mods) {
+                let _ = conn.ungrab_key(b.keycode, root, ModMask::from(m));
+            }
+        }
+        let _ = conn.flush();
+    }
+
+    fn try_grab(conn: &RustConnection, root: u32, spec: &str, action: HotkeyAction) -> Result<Option<Binding>, String> {
+        let trimmed = spec.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        let Some((mods, vk)) = parse_hotkey(trimmed) else {
+            return Err("快捷键格式无效（需包含修饰键或 F1-F12）".into());
+        };
+        let Some(keysym) = vk_to_keysym(vk) else {
+            return Err("暂不支持该按键映射".into());
+        };
+        let Some(keycode) = keysym_to_keycode(conn, keysym) else {
+            return Err("当前键盘布局未找到对应键码".into());
+        };
+        let xmods = mods_to_x11(mods);
+        for m in lock_variants(xmods) {
+            if conn
+                .grab_key(false, root, ModMask::from(m), keycode, GrabMode::ASYNC, GrabMode::ASYNC)
+                .ok()
+                .and_then(|c| c.check().ok())
+                .is_none()
+            {
+                for m2 in lock_variants(xmods) {
+                    let _ = conn.ungrab_key(keycode, root, ModMask::from(m2));
+                }
+                let _ = conn.flush();
+                return Err("该快捷键已被系统或其他程序占用".into());
+            }
+        }
+        let _ = conn.flush();
+        Ok(Some(Binding { action, keycode, mods: xmods }))
+    }
+
+    pub fn run_hotkey_loop(
+        status: Arc<Mutex<HotkeyStatus>>,
+        action_tx: mpsc::Sender<HotkeyAction>,
+        update_rx: mpsc::Receiver<HotkeyConfig>,
+        ctx_slot: Arc<Mutex<Option<egui::Context>>>,
+    ) {
+        let conn_res = std::env::var_os("DISPLAY").and_then(|_| RustConnection::connect(None).ok());
+        let Some((conn, screen_num)) = conn_res else {
+            while let Ok(cfg) = update_rx.recv() {
+                let mut st = HotkeyStatus::default();
+                if cfg.enabled {
+                    let msg = "当前为纯 Wayland 会话，X11 全局快捷键暂不可用".to_string();
+                    if !cfg.open_settings.is_empty() {
+                        st.settings_ok = Some(false);
+                        st.settings_err = msg.clone();
+                    }
+                    if !cfg.open_chat.is_empty() {
+                        st.chat_ok = Some(false);
+                        st.chat_err = msg;
+                    }
+                }
+                if let Ok(mut guard) = status.lock() {
+                    *guard = st;
+                }
+                if let Ok(guard) = ctx_slot.lock() {
+                    if let Some(ctx) = guard.as_ref() {
+                        ctx.request_repaint();
+                    }
+                }
+            }
+            return;
+        };
+
+        let root = conn.setup().roots[screen_num].root;
+        let mut bindings: Vec<Binding> = Vec::new();
+        let clean_mask = u16::from(ModMask::SHIFT)
+            | u16::from(ModMask::CONTROL)
+            | u16::from(ModMask::M1)
+            | u16::from(ModMask::M4);
+
+        loop {
+            while let Ok(cfg) = update_rx.try_recv() {
+                ungrab_all(&conn, root, &mut bindings);
+                let mut st = HotkeyStatus::default();
+                if cfg.enabled {
+                    match try_grab(&conn, root, &cfg.open_settings, HotkeyAction::OpenSettings) {
+                        Ok(Some(b)) => {
+                            bindings.push(b);
+                            st.settings_ok = Some(true);
+                        }
+                        Ok(None) => {}
+                        Err(e) => {
+                            st.settings_ok = Some(false);
+                            st.settings_err = e;
+                        }
+                    }
+                    match try_grab(&conn, root, &cfg.open_chat, HotkeyAction::OpenChat) {
+                        Ok(Some(b)) => {
+                            bindings.push(b);
+                            st.chat_ok = Some(true);
+                        }
+                        Ok(None) => {}
+                        Err(e) => {
+                            st.chat_ok = Some(false);
+                            st.chat_err = e;
+                        }
+                    }
+                }
+                if let Ok(mut guard) = status.lock() {
+                    *guard = st;
+                }
+                if let Ok(guard) = ctx_slot.lock() {
+                    if let Some(ctx) = guard.as_ref() {
+                        ctx.request_repaint();
+                    }
+                }
+            }
+
+            loop {
+                match conn.poll_for_event() {
+                    Ok(Some(XEvent::KeyPress(ev))) => {
+                        let ev_mods = u16::from(ev.state) & clean_mask;
+                        if let Some(b) = bindings
+                            .iter()
+                            .find(|b| b.keycode == ev.detail && b.mods == ev_mods)
+                        {
+                            let _ = action_tx.send(b.action);
+                            if let Ok(guard) = ctx_slot.lock() {
+                                if let Some(ctx) = guard.as_ref() {
+                                    ctx.request_repaint();
+                                }
+                            }
+                        }
+                    }
+                    Ok(Some(_)) => {}
+                    Ok(None) => break,
+                    Err(_) => {
+                        ungrab_all(&conn, root, &mut bindings);
+                        return;
+                    }
+                }
+            }
+
+            std::thread::sleep(Duration::from_millis(25));
         }
     }
 }

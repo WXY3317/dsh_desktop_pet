@@ -1,10 +1,33 @@
-name: Windows 检查
+name: 跨平台检查（Ubuntu 24.04 & Windows）
 on:
   push:
   pull_request:
 permissions:
   contents: read
 jobs:
+  ubuntu24:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: 安装 Ubuntu 24.04 构建依赖
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential pkg-config libssl-dev libdbus-1-dev \
+            libx11-dev libxext-dev libxfixes-dev libxrandr-dev libxkbcommon-dev \
+            libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libgl1-mesa-dev libwayland-dev libasound2-dev
+      - name: 安装 Rust stable
+        run: rustup toolchain install stable --profile minimal
+      - name: 检查 Shell 与 Python 语音桥语法
+        run: |
+          bash -n start-daozai.sh
+          for f in scripts/*.sh; do bash -n "$f"; done
+          python3 -m py_compile assets/voice_bridge.py
+      - name: 运行 Ubuntu 24.04 单元测试
+        run: cargo +stable test --locked -- --test-threads=1
+      - name: 编译 Ubuntu 24.04 Release 版本
+        run: cargo +stable build --locked --release --bin daozai
   test:
     runs-on: windows-latest
     env:

@@ -146,11 +146,26 @@ fn apply(source:&str,deadline:Instant,change:impl Fn(&windows::Win32::Media::Aud
     success
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+pub fn read(source: &str) -> Option<(u32, bool)> {
+    crate::smtc::linux_mpris::read_player_volume(source)
+}
+#[cfg(target_os = "linux")]
+pub fn set_volume(source: &str, percent: u32) -> bool {
+    let source = source.to_string();
+    run(move |_| crate::smtc::linux_mpris::set_player_volume(&source, percent))
+}
+#[cfg(target_os = "linux")]
+pub fn set_mute(source: &str, muted: bool) -> bool {
+    let source = source.to_string();
+    run(move |_| crate::smtc::linux_mpris::set_player_volume(&source, if muted { 0 } else { 80 }))
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 pub fn read(_source:&str)->Option<(u32,bool)>{None}
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 pub fn set_volume(_source:&str,_percent:u32)->bool{false}
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 pub fn set_mute(_source:&str,_muted:bool)->bool{false}
 
 #[cfg(test)]

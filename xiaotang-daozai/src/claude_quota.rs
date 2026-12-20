@@ -9,7 +9,10 @@ mod desktop_cache;
 
 const HISTORY:&str="plan-usage-history.json";
 const CODE_USAGE:&str="daozai-usage.json";
+#[cfg(windows)]
 const COLLECTOR:&str="daozai-statusline.ps1";
+#[cfg(not(windows))]
+const COLLECTOR:&str="daozai-statusline.sh";
 pub(super) struct Profile {pub slot:String,pub label:String}
 
 pub(super) fn paths(roaming:&Path,local:&Path)->Vec<PathBuf>{
@@ -118,13 +121,25 @@ pub(super) fn install_code_collector(path:&Path)->Result<(),String>{
     code_identity(path)?;let dir=path.parent().ok_or("未找到 Claude Code 目录")?;let settings_path=dir.join("settings.json");
     let mut settings=if settings_path.is_file(){read_json(&settings_path)?}else{json!({})};
     if !settings.is_object(){return Err("Claude Code 的 settings.json 顶层必须是 JSON 对象，请修正后重试".into());}
-    let script=dir.join(COLLECTOR);let command=format!("powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File \"{}\"",script.to_string_lossy().replace('\\',"/"));
+    let script=dir.join(COLLECTOR);
+    #[cfg(windows)]
+    let command=format!("powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File \"{}\"",script.to_string_lossy().replace('\\',"/"));
+    #[cfg(not(windows))]
+    let command=format!("\"{}\"",script.to_string_lossy());
     if !settings["statusLine"].is_null()&&settings["statusLine"]["command"].as_str()!=Some(command.as_str()){
         return Err("Claude Code 已有状态栏配置，已保留；可选择现有脚本导出的本地用量 JSON".into());
     }
     let needs_status_line=settings["statusLine"].is_null();
+    #[cfg(windows)]
     let script_content=format!("\u{feff}{}",include_str!("../scripts/claude-statusline.ps1"));
+    #[cfg(not(windows))]
+    let script_content=include_str!("../scripts/claude-statusline.sh").replace("\r\n", "\n");
     crate::model::atomic_write(&script,script_content.as_bytes()).map_err(|_|"无法保存 Claude 本地采集脚本".to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&script, fs::Permissions::from_mode(0o755));
+    }
     if !needs_status_line{return Ok(());}
     settings["statusLine"]=json!({"type":"command","command":command});
     crate::model::atomic_write(&settings_path,&serde_json::to_vec_pretty(&settings).map_err(|_|"无法保存 Claude Code 设置")?).map_err(|_|"无法更新 Claude Code 状态栏配置".into())

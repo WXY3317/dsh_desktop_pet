@@ -2111,8 +2111,19 @@ pub fn find_assets_characters_dir(custom: &str) -> Option<PathBuf> {
             cands.push(parent.join("dsh_codex").join("assets").join("characters"));
         }
     }
-    cands.push(PathBuf::from(r"G:\dsh_codex\xiaotang-daozai\assets\characters"));
-    cands.push(PathBuf::from(r"G:\dsh_codex\dsh_codex\assets\characters"));
+    #[cfg(windows)]
+    {
+        cands.push(PathBuf::from(r"G:\dsh_codex\xiaotang-daozai\assets\characters"));
+        cands.push(PathBuf::from(r"G:\dsh_codex\dsh_codex\assets\characters"));
+    }
+    #[cfg(not(windows))]
+    {
+        if let Ok(home) = std::env::var("HOME") {
+            let h = PathBuf::from(home);
+            cands.push(h.join(".local/share/daozai/assets/characters"));
+            cands.push(h.join(".config/daozai/assets/characters"));
+        }
+    }
     cands.into_iter().find(|p| p.is_dir())
 }
 
@@ -2219,7 +2230,12 @@ fn is_vk_down(vk: i32) -> bool {
     unsafe { (GetAsyncKeyState(vk) as u16 & 0x8000) != 0 }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+fn is_vk_down(vk: i32) -> bool {
+    crate::linux_x11::is_vk_down(vk)
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 fn is_vk_down(_vk: i32) -> bool {
     false
 }
@@ -2845,7 +2861,12 @@ fn is_valid_window(hwnd: isize) -> bool {
     hwnd != 0 && unsafe { IsWindow(HWND(hwnd as *mut _)).as_bool() }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+fn is_valid_window(hwnd: isize) -> bool {
+    hwnd > 0 && crate::linux_x11::is_valid_window(hwnd as u32)
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 fn is_valid_window(_hwnd: isize) -> bool {
     false
 }
@@ -2889,7 +2910,14 @@ fn find_pet_window_hwnd() -> Option<isize> {
     ctx.found
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+fn find_pet_window_hwnd() -> Option<isize> {
+    let win = crate::linux_x11::find_own_window_by_title("桌宠")?;
+    crate::linux_x11::configure_overlay_window(win, false, false);
+    Some(win as isize)
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 fn find_pet_window_hwnd() -> Option<isize> {
     None
 }
@@ -2918,7 +2946,19 @@ fn window_rect_phys(hwnd: isize) -> Option<Rect> {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+fn window_rect_phys(hwnd: isize) -> Option<Rect> {
+    if hwnd <= 0 {
+        return None;
+    }
+    let (l, t, r, b) = crate::linux_x11::window_rect_phys(hwnd as u32)?;
+    Some(Rect::from_min_max(
+        Pos2::new(l as f32, t as f32),
+        Pos2::new(r as f32, b as f32),
+    ))
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 fn window_rect_phys(_hwnd: isize) -> Option<Rect> {
     None
 }
@@ -2954,7 +2994,12 @@ fn apply_pet_window_passthrough(hwnd: isize, passthrough: bool) -> bool {
     true
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+fn apply_pet_window_passthrough(hwnd: isize, passthrough: bool) -> bool {
+    hwnd > 0 && crate::linux_x11::set_window_passthrough(hwnd as u32, passthrough)
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 fn apply_pet_window_passthrough(_hwnd: isize, _passthrough: bool) -> bool {
     false
 }
@@ -2968,7 +3013,13 @@ fn global_cursor_pos_phys() -> Option<Pos2> {
     Some(Pos2::new(pt.x as f32, pt.y as f32))
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+fn global_cursor_pos_phys() -> Option<Pos2> {
+    let (x, y) = crate::linux_x11::desktop_cursor()?;
+    Some(Pos2::new(x as f32, y as f32))
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 fn global_cursor_pos_phys() -> Option<Pos2> {
     None
 }
@@ -3045,7 +3096,27 @@ fn enumerate_monitor_areas_win32(zoom_factor: f32) -> Vec<MonitorArea> {
     collect.areas
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+fn enumerate_monitor_areas_win32(zoom_factor: f32) -> Vec<MonitorArea> {
+    let zoom = sanitize_ppp(zoom_factor);
+    crate::display_layout::connected()
+        .into_iter()
+        .map(|d| MonitorArea {
+            bounds: Rect::from_min_max(
+                Pos2::new(d.bounds.left as f32, d.bounds.top as f32),
+                Pos2::new(d.bounds.right as f32, d.bounds.bottom as f32),
+            ),
+            work: Rect::from_min_max(
+                Pos2::new(d.work.left as f32, d.work.top as f32),
+                Pos2::new(d.work.right as f32, d.work.bottom as f32),
+            ),
+            scale: sanitize_ppp(d.scale(zoom)),
+            primary: d.primary,
+        })
+        .collect()
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 fn enumerate_monitor_areas_win32(_zoom_factor: f32) -> Vec<MonitorArea> {
     Vec::new()
 }
@@ -3075,7 +3146,21 @@ fn primary_work_area_phys() -> Rect {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+fn primary_work_area_phys() -> Rect {
+    let displays = crate::display_layout::connected();
+    if let Some(d) = displays.iter().find(|d| d.primary).or_else(|| displays.first()) {
+        if d.work.right > d.work.left && d.work.bottom > d.work.top {
+            return Rect::from_min_max(
+                Pos2::new(d.work.left as f32, d.work.top as f32),
+                Pos2::new(d.work.right as f32, d.work.bottom as f32),
+            );
+        }
+    }
+    Rect::from_min_max(Pos2::ZERO, Pos2::new(1920.0, 1040.0))
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 fn primary_work_area_phys() -> Rect {
     Rect::from_min_max(Pos2::ZERO, Pos2::new(1920.0, 1040.0))
 }
@@ -3111,8 +3196,19 @@ fn find_crosspet_characters_dir() -> Option<PathBuf> {
             cands.push(parent.join("dsh_codex").join("characters"));
         }
     }
-    cands.push(PathBuf::from(r"G:\dsh_codex\xiaotang-daozai\characters"));
-    cands.push(PathBuf::from(r"G:\dsh_codex\dsh_codex\characters"));
+    #[cfg(windows)]
+    {
+        cands.push(PathBuf::from(r"G:\dsh_codex\xiaotang-daozai\characters"));
+        cands.push(PathBuf::from(r"G:\dsh_codex\dsh_codex\characters"));
+    }
+    #[cfg(not(windows))]
+    {
+        if let Ok(home) = std::env::var("HOME") {
+            let h = PathBuf::from(home);
+            cands.push(h.join(".local/share/daozai/characters"));
+            cands.push(h.join(".config/daozai/characters"));
+        }
+    }
     cands.into_iter().find(|p| p.is_dir())
 }
 
@@ -3293,6 +3389,35 @@ fn read_live_ai_state() -> Option<LiveAiSnap> {
     }
     if let Ok(home) = std::env::var("USERPROFILE") {
         dirs.push(PathBuf::from(home).join(".crosspet"));
+    }
+    if let Ok(xdg_state) = std::env::var("XDG_STATE_HOME") {
+        if !xdg_state.trim().is_empty() {
+            let p = PathBuf::from(xdg_state.trim());
+            dirs.push(p.join("crosspet"));
+            dirs.push(p.join("dsh_codex"));
+        }
+    }
+    if let Ok(xdg_data) = std::env::var("XDG_DATA_HOME") {
+        if !xdg_data.trim().is_empty() {
+            let p = PathBuf::from(xdg_data.trim());
+            dirs.push(p.join("crosspet").join("state"));
+            dirs.push(p.join("dsh_codex").join("state"));
+        }
+    }
+    if let Ok(xdg_cfg) = std::env::var("XDG_CONFIG_HOME") {
+        if !xdg_cfg.trim().is_empty() {
+            dirs.push(PathBuf::from(xdg_cfg.trim()).join("dsh-pet-standalone"));
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        if !home.trim().is_empty() {
+            let h = PathBuf::from(home.trim());
+            dirs.push(h.join(".crosspet"));
+            dirs.push(h.join(".local/state/crosspet"));
+            dirs.push(h.join(".local/share/crosspet/state"));
+            dirs.push(h.join(".local/share/dsh_codex/state"));
+            dirs.push(h.join(".config/dsh-pet-standalone"));
+        }
     }
 
     let now_epoch = std::time::SystemTime::now()

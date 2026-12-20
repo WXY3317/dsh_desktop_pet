@@ -39,7 +39,7 @@ pub mod input;
 pub mod lyrics;
 pub mod mail;
 pub mod gmail_oauth;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub mod gmail_api;
 pub mod mail_format;
 pub mod mail_send;
@@ -97,6 +97,13 @@ pub mod composition;
 pub mod layered;
 #[cfg(windows)]
 pub mod system;
+#[cfg(target_os = "linux")]
+#[path = "system_linux.rs"]
+pub mod system;
+#[cfg(target_os = "linux")]
+pub mod linux_x11;
+#[cfg(target_os = "linux")]
+pub(crate) mod linux_secrets;
 pub mod paint;
 pub mod shape;
 mod fluid;
@@ -110,6 +117,9 @@ pub use updates::record_install_size;
 
 #[cfg(windows)]
 pub mod native;
+#[cfg(target_os = "linux")]
+#[path = "linux_native.rs"]
+pub mod native;
 #[cfg(windows)]
 mod window_bounds;
 #[cfg(windows)]
@@ -117,6 +127,9 @@ mod crop_front_buffer;
 #[cfg(windows)]
 pub mod wechat;
 #[cfg(windows)]
+pub mod tray;
+#[cfg(target_os = "linux")]
+#[path = "linux_tray.rs"]
 pub mod tray;
 
 #[cfg(test)]

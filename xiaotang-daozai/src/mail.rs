@@ -8,13 +8,13 @@
 //! 正文只在内存里解析，不落盘、不缓存。
 
 use std::collections::HashMap;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 #[path="mail_fetch.rs"]
 pub(crate) mod fetch;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 #[path="mail_proxy.rs"]
 mod mail_proxy;
-#[cfg(all(test, windows))]
+#[cfg(all(test, any(windows, target_os = "linux")))]
 #[path="mail_proxy_routing_tests.rs"]
 mod proxy_routing_tests;
 
@@ -682,29 +682,48 @@ use crate::otp;
 
 // ---------------------------------------------------------------- 凭据
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub mod secrets {
-    /// 凭据只进 Windows 凭据管理器；键是邮箱地址，值是授权码。
+    /// 凭据只进系统凭据管理器（Windows 凭据管理器 / Linux Secret Service）；键是邮箱地址，值是授权码。
     pub fn save(email: &str, password: &str) -> Result<(), String> {
-        let entry = keyring::Entry::new(super::SERVICE, &email.to_ascii_lowercase())
-            .map_err(|e| format!("凭据管理器不可用：{e}"))?;
-        entry.set_password(password).map_err(|e| format!("保存授权码失败：{e}"))
+        let user = email.to_ascii_lowercase();
+        #[cfg(target_os = "linux")]
+        return crate::linux_secrets::set(super::SERVICE, &user, password);
+        #[cfg(windows)]
+        {
+            let entry = keyring::Entry::new(super::SERVICE, &user)
+                .map_err(|e| format!("凭据管理器不可用：{e}"))?;
+            entry.set_password(password).map_err(|e| format!("保存授权码失败：{e}"))
+        }
     }
 
     pub fn load(email: &str) -> Result<String, String> {
-        let entry = keyring::Entry::new(super::SERVICE, &email.to_ascii_lowercase())
-            .map_err(|e| format!("凭据管理器不可用：{e}"))?;
-        entry.get_password().map_err(|_| "没有保存授权码".to_string())
+        let user = email.to_ascii_lowercase();
+        #[cfg(target_os = "linux")]
+        return crate::linux_secrets::get(super::SERVICE, &user).ok_or_else(|| "没有保存授权码".to_string());
+        #[cfg(windows)]
+        {
+            let entry = keyring::Entry::new(super::SERVICE, &user)
+                .map_err(|e| format!("凭据管理器不可用：{e}"))?;
+            entry.get_password().map_err(|_| "没有保存授权码".to_string())
+        }
     }
 
     pub fn delete(email: &str) {
-        if let Ok(entry) = keyring::Entry::new(super::SERVICE, &email.to_ascii_lowercase()) {
+        let user = email.to_ascii_lowercase();
+        #[cfg(target_os = "linux")]
+        {
+            let _ = crate::linux_secrets::delete(super::SERVICE, &user);
+            return;
+        }
+        #[cfg(windows)]
+        if let Ok(entry) = keyring::Entry::new(super::SERVICE, &user) {
             let _ = entry.delete_credential();
         }
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 pub mod secrets {
     pub fn save(_email: &str, _password: &str) -> Result<(), String> {
         Err("仅 Windows 支持凭据管理器".into())
@@ -717,12 +736,12 @@ pub mod secrets {
 
 // ---------------------------------------------------------------- 收信服务
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub(crate) fn windows_proxy_url() -> Option<String> {
     mail_proxy::windows_proxy()
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub(crate) mod net {
     //! TLS 连接 + 163/126 的 pre-login `ID` 握手。
     //!
@@ -929,7 +948,7 @@ pub(crate) mod net {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 mod service {
     use super::*;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -1612,7 +1631,7 @@ mod service {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 mod service {
     use super::*;
 

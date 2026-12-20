@@ -1216,12 +1216,12 @@ impl App {
         }
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     pub fn wireless_compat_store(&self) -> crate::bt::compat::Store {
-        #[cfg(feature = "sdk-js")]
+        #[cfg(all(windows, feature = "sdk-js"))]
         return self.plugins.wireless_store();
 
-        #[cfg(not(feature = "sdk-js"))]
+        #[cfg(not(all(windows, feature = "sdk-js")))]
         crate::bt::compat::Store::default()
     }
 
@@ -1819,7 +1819,7 @@ impl App {
 
     pub fn save_window_before_exit(&self){self.window_layout().close();}
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     pub fn start_tray(&self,state:crate::tray::State)->Option<crate::tray::Tray>{
         let layout=self.settings_window.clone();
         // 原生文件选择框会占用界面线程，托盘退出时直接保存最近一次观察到的布局。

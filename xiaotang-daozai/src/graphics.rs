@@ -30,19 +30,26 @@ fn small_memory_blocks(descriptor:eframe::wgpu::DeviceDescriptor<'static>)->efra
 /// 兼容渲染优先用 Direct3D 12（Windows 原生、睡眠唤醒与换屏处理最稳）；
 /// 设备不支持时再退到 Vulkan。两者都不经过显卡的 OpenGL 驱动。
 fn launch_compatible(options:eframe::NativeOptions,launch:&mut impl FnMut(eframe::NativeOptions)->eframe::Result<()>)->eframe::Result<()> {
-    let first=launch(compatible(options.clone(),eframe::wgpu::Backends::DX12));
-    #[cfg(all(windows, feature = "sdk-material"))]
-    let first=match first {
-        Err(eframe::Error::Wgpu(eframe::egui_wgpu::WgpuError::DirectComposition(_))) if options.wgpu_options.direct_composition=>{
-            let mut fallback=options.clone();
-            fallback.wgpu_options.direct_composition=false;
-            launch(compatible(fallback,eframe::wgpu::Backends::DX12))
+    #[cfg(windows)]
+    {
+        let first=launch(compatible(options.clone(),eframe::wgpu::Backends::DX12));
+        #[cfg(feature = "sdk-material")]
+        let first=match first {
+            Err(eframe::Error::Wgpu(eframe::egui_wgpu::WgpuError::DirectComposition(_))) if options.wgpu_options.direct_composition=>{
+                let mut fallback=options.clone();
+                fallback.wgpu_options.direct_composition=false;
+                launch(compatible(fallback,eframe::wgpu::Backends::DX12))
+            }
+            result=>result,
+        };
+        match first {
+            Err(eframe::Error::Wgpu(_))=>launch(compatible(options,eframe::wgpu::Backends::VULKAN)),
+            result=>result,
         }
-        result=>result,
-    };
-    match first {
-        Err(eframe::Error::Wgpu(_))=>launch(compatible(options,eframe::wgpu::Backends::VULKAN)),
-        result=>result,
+    }
+    #[cfg(not(windows))]
+    {
+        launch(compatible(options,eframe::wgpu::Backends::VULKAN))
     }
 }
 
@@ -137,10 +144,13 @@ mod tests {
         let result=launch_compatible(eframe::NativeOptions::default(),&mut |options|{
             let eframe::egui_wgpu::WgpuSetup::CreateNew(setup)=options.wgpu_options.wgpu_setup else{panic!("应创建兼容图形设备")};
             backends.push(setup.instance_descriptor.backends);
-            if backends.len()==1 {Err(eframe::Error::Wgpu(eframe::egui_wgpu::WgpuError::NoSuitableAdapterFound("测试".into())))} else {Ok(())}
+            if cfg!(windows) && backends.len()==1 {Err(eframe::Error::Wgpu(eframe::egui_wgpu::WgpuError::NoSuitableAdapterFound("测试".into())))} else {Ok(())}
         });
         assert!(result.is_ok());
+        #[cfg(windows)]
         assert_eq!(backends,[eframe::wgpu::Backends::DX12,eframe::wgpu::Backends::VULKAN],"先 Direct3D 12，失败再 Vulkan");
+        #[cfg(not(windows))]
+        assert_eq!(backends,[eframe::wgpu::Backends::VULKAN],"Linux 兼容渲染直接使用 Vulkan");
     }
 
     #[cfg(all(windows, feature = "sdk-material"))]
@@ -214,7 +224,10 @@ mod tests {
             if options.renderer==eframe::Renderer::Wgpu {Err(no_adapter())} else {Ok(())}
         });
         assert!(result.is_ok());
+        #[cfg(windows)]
         assert_eq!(renderers,[eframe::Renderer::Wgpu,eframe::Renderer::Wgpu,eframe::Renderer::Glow],"DX12、Vulkan 都没有设备时退回 OpenGL");
+        #[cfg(not(windows))]
+        assert_eq!(renderers,[eframe::Renderer::Wgpu,eframe::Renderer::Glow],"Vulkan 没有可用设备时退回 OpenGL");
     }
 
     #[test]

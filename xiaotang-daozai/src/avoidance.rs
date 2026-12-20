@@ -27,8 +27,8 @@ impl Picker {
         let (tx,rx)=mpsc::channel();self.rx=Some(rx);self.error.clear();self.selected=None;
         let ctx=ctx.clone();
         std::thread::spawn(move||{
-            #[cfg(windows)] let result=crate::system::avoidance_windows();
-            #[cfg(not(windows))] let result=Err("应用选择仅支持 Windows".into());
+            #[cfg(any(windows, target_os = "linux"))] let result=crate::system::avoidance_windows();
+            #[cfg(not(any(windows, target_os = "linux")))] let result=Err("当前平台暂不支持枚举正在运行的应用".into());
             let _=tx.send(result);ctx.request_repaint();
         });
     }

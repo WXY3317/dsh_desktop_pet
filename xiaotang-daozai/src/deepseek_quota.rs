@@ -40,18 +40,30 @@ pub fn parse(v:&Value)->Result<Snapshot,String>{
 }
 #[cfg(windows)]
 fn credential(slot:&str)->Result<keyring::Entry,String>{keyring::Entry::new("Daozai.DeepSeek",slot).map_err(|_|"无法打开 Windows 凭据管理器".into())}
-#[cfg(windows)]
-fn save(slot:&str,key:&str)->Result<(),String>{credential(slot)?.set_password(key).map_err(|_|"无法安全保存 API Key".into())}
-#[cfg(not(windows))]
+#[cfg(any(windows, target_os = "linux"))]
+fn save(slot:&str,key:&str)->Result<(),String>{
+    #[cfg(target_os = "linux")]
+    return crate::linux_secrets::set("Daozai.DeepSeek", slot, key).map_err(|_|"无法安全保存 API Key".into());
+    #[cfg(windows)]
+    credential(slot)?.set_password(key).map_err(|_|"无法安全保存 API Key".into())
+}
+#[cfg(not(any(windows, target_os = "linux")))]
 fn save(_slot:&str,_key:&str)->Result<(),String>{Err("当前系统不支持安全保存 API Key".into())}
-#[cfg(windows)]
-fn load(slot:&str)->Result<String,String>{credential(slot)?.get_password().map_err(|error|match error {keyring::Error::NoEntry=>"未找到已保存的 DeepSeek API Key，请重新连接".into(),_=>"暂时无法读取 Windows 凭据，请稍后重试".into()})}
-#[cfg(not(windows))]
+#[cfg(any(windows, target_os = "linux"))]
+fn load(slot:&str)->Result<String,String>{
+    #[cfg(target_os = "linux")]
+    return crate::linux_secrets::get("Daozai.DeepSeek", slot).ok_or_else(||"未找到已保存的 DeepSeek API Key，请重新连接".into());
+    #[cfg(windows)]
+    credential(slot)?.get_password().map_err(|error|match error {keyring::Error::NoEntry=>"未找到已保存的 DeepSeek API Key，请重新连接".into(),_=>"暂时无法读取系统凭据，请稍后重试".into()})
+}
+#[cfg(not(any(windows, target_os = "linux")))]
 fn load(_slot:&str)->Result<String,String>{Err("当前系统不支持读取 API Key".into())}
 pub fn forget(account:&Account){
+    #[cfg(target_os = "linux")]
+    if let Some(slot)=&account.slot{let _=crate::linux_secrets::delete("Daozai.DeepSeek", slot);}
     #[cfg(windows)]
     if let Some(slot)=&account.slot{if let Ok(entry)=credential(slot){let _=entry.delete_credential();}}
-    #[cfg(not(windows))] let _=account;
+    #[cfg(not(any(windows, target_os = "linux")))] let _=account;
 }
 fn response_error(status:u16)->(String,u64){
     match status{

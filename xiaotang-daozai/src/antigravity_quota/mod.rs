@@ -3,7 +3,10 @@ use std::path::{Path, PathBuf};
 
 #[cfg(windows)]
 mod cli;
-#[cfg(any(windows, test))]
+#[cfg(target_os = "linux")]
+#[path = "linux_cli.rs"]
+mod cli;
+#[cfg(any(windows, target_os = "linux", test))]
 mod parse;
 
 pub(crate) const INSTALL_URL: &str = "https://antigravity.google/docs/getting-started?tab=cli";
@@ -68,7 +71,7 @@ pub struct Details {
     pub mode: Option<Mode>,
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 enum Failure {
     Message(String),
     Login,
@@ -77,20 +80,21 @@ enum Failure {
 }
 
 pub(super) fn discover() -> Option<PathBuf> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     return cli::discover();
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     None
 }
 
 pub(super) fn fetch(source: &Path) -> Result<super::Snapshot, (String, u64)> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     {
         let exe = discover().ok_or((CLI_MISSING.into(), 0))?;
         if source != exe {
             return Err(("Antigravity CLI 位置已变化，请重新连接".into(), 0));
         }
         let exe = exe.canonicalize().map_err(|_| (CLI_MISSING.into(), 0))?;
+        #[cfg(windows)]
         let _verified_file = lock_official_cli(&exe).ok_or((CLI_UNTRUSTED.into(), 0))?;
         let mut snapshot = super::Snapshot {
             plan: "当前 CLI 账号".into(),
@@ -128,7 +132,7 @@ pub(super) fn fetch(source: &Path) -> Result<super::Snapshot, (String, u64)> {
         snapshot.antigravity = Some(details);
         Ok(snapshot)
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = source;
         Err((CLI_MISSING.into(), 0))

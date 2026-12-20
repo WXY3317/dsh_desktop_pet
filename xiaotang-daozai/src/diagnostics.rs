@@ -30,7 +30,35 @@ pub fn report(title: &str, details: &str) {
         let wide: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
         unsafe { MessageBoxW(None, PCWSTR(wide.as_ptr()), w!("岛仔"), MB_OK | MB_ICONERROR); }
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        eprintln!("{text}");
+        let shown = std::process::Command::new("zenity")
+            .args(["--error", "--title=岛仔", "--no-markup", "--text", &text])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if !shown {
+            let shown_kde = std::process::Command::new("kdialog")
+                .args(["--title", "岛仔", "--error", &text])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success());
+            if !shown_kde {
+                let _ = std::process::Command::new("notify-send")
+                    .args(["-u", "critical", "-a", "岛仔", "岛仔", &text])
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn();
+            }
+        }
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     eprintln!("{text}");
 }
 
@@ -132,7 +160,20 @@ pub fn wait_for_previous_instance() {
                 let _ = CloseHandle(process);
             }
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "linux")]
+        {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+            let proc_path = format!("/proc/{pid}");
+            while std::time::Instant::now() < deadline {
+                let alive = std::path::Path::new(&proc_path).exists()
+                    && unsafe { libc::kill(pid as libc::pid_t, 0) == 0 || *libc::__errno_location() == libc::EPERM };
+                if !alive {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(80));
+            }
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
         let _ = pid;
         return;
     }

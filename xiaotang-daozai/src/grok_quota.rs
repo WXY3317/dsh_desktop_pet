@@ -22,7 +22,14 @@ pub fn parse(v:&Value)->Result<Snapshot,String>{
     Ok(Snapshot{plan,at:chrono::Utc::now().timestamp(),windows:vec![Window{label:if v["isUnified"].as_bool()==Some(true){"共享周额度"}else{"本周"}.into(),seconds,remaining:(100.0-used) as f32,reset,amount:None}],extra:vec![],..Default::default()})
 }
 
-pub fn native_path()->Option<PathBuf>{std::env::var_os("APPDATA").map(|p|PathBuf::from(p).join("Grok Bot/sand-secrets.json")).filter(|p|p.is_file())}
+pub fn native_path()->Option<PathBuf>{
+    std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .or_else(||std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from))
+        .or_else(||std::env::var_os("HOME").map(|h|PathBuf::from(h).join(".config")))
+        .map(|p|p.join("Grok Bot/sand-secrets.json"))
+        .filter(|p|p.is_file())
+}
 
 pub struct Profile {pub slot:String,pub label:String}
 fn accounts(raw:&[u8])->Result<(Option<String>,serde_json::Map<String,Value>),String>{
@@ -84,25 +91,36 @@ fn credential(slot:&str)->Result<keyring::Entry,String>{
     if slot.len()!=64 || !slot.bytes().all(|b|b.is_ascii_hexdigit()){return Err(LOGIN_ERROR.into());}
     keyring::Entry::new("Daozai.GrokBot",slot).map_err(|_|"无法打开 Windows 凭据管理器".into())
 }
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 fn save_session(slot:&str,value:&Session)->Result<(),String>{
+    if slot.len()!=64 || !slot.bytes().all(|b|b.is_ascii_hexdigit()){return Err(LOGIN_ERROR.into());}
     if slot_of(&value.token)?!=slot{return Err("登录账号不一致，请重新连接".into());}
-    credential(slot)?.set_password(&json!({"accessToken":value.token,"refreshToken":value.refresh}).to_string()).map_err(|_|"无法安全保存登录，请检查 Windows 凭据管理器".into())
+    let payload=json!({"accessToken":value.token,"refreshToken":value.refresh}).to_string();
+    #[cfg(target_os = "linux")]
+    return crate::linux_secrets::set("Daozai.GrokBot", slot, &payload).map_err(|_|"无法安全保存登录，请检查系统凭据服务".into());
+    #[cfg(windows)]
+    credential(slot)?.set_password(&payload).map_err(|_|"无法安全保存登录，请检查系统凭据服务".into())
 }
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 fn save_session(_slot:&str,_value:&Session)->Result<(),String>{Err("当前系统暂不支持安全保存 Grok Bot 登录".into())}
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 fn stored_session(slot:&str)->Result<Session,String>{
+    if slot.len()!=64 || !slot.bytes().all(|b|b.is_ascii_hexdigit()){return Err(LOGIN_ERROR.into());}
+    #[cfg(target_os = "linux")]
+    let raw=crate::linux_secrets::get("Daozai.GrokBot", slot).ok_or(LOGIN_ERROR)?;
+    #[cfg(windows)]
     let raw=credential(slot)?.get_password().map_err(|_|LOGIN_ERROR)?;
     let value:Value=serde_json::from_str(&raw).map_err(|_|LOGIN_ERROR)?;let session=session(&value)?;
     if slot_of(&session.token)?!=slot{return Err(LOGIN_ERROR.into());}Ok(session)
 }
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 fn stored_session(_slot:&str)->Result<Session,String>{Err(LOGIN_ERROR.into())}
 pub fn forget(account:&Account){
+    #[cfg(target_os = "linux")]
+    if account.source.as_os_str().is_empty(){if let Some(slot)=&account.slot{let _=crate::linux_secrets::delete("Daozai.GrokBot", slot);}}
     #[cfg(windows)]
     if account.source.as_os_str().is_empty(){if let Some(slot)=&account.slot{if let Ok(entry)=credential(slot){let _=entry.delete_credential();}}}
-    #[cfg(not(windows))] let _=account;
+    #[cfg(not(any(windows, target_os = "linux")))] let _=account;
 }
 
 fn read_json(response:ureq::Response)->Result<Value,String>{

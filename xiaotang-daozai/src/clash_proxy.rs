@@ -1123,15 +1123,20 @@ impl ClashService {
         let dir = snap
             .engine_dir
             .ok_or_else(|| "未找到 clash_engine 目录，请在代理设置中指定路径".to_string())?;
-        let exe = dir.join("core").join("verge-mihomo.exe");
+        let exe = find_mihomo_binary(&dir).ok_or_else(|| {
+            if cfg!(windows) {
+                format!("找不到内核文件：{}", dir.join("core").join("verge-mihomo.exe").display())
+            } else {
+                format!("找不到 Linux 代理内核（请在 {} 放入 mihomo 可执行文件，或运行 scripts/setup-assets-linux.sh）", dir.join("core").display())
+            }
+        })?;
         let data_dir = dir.join("data");
         let cfg = data_dir.join("config.yaml");
-        if !exe.is_file() {
-            return Err(format!("找不到内核文件：{}", exe.display()));
-        }
         if !cfg.is_file() {
             return Err(format!("找不到代理配置：{}", cfg.display()));
         }
+        #[cfg(target_os = "linux")]
+        ensure_executable_and_tun_caps(&exe, snap.tun_mode);
         // 将当前勾选的订阅同步写入 data/config.yaml，避免内核仍加载旧订阅
         let sub_changed = sync_config_yaml_with_active_source(&dir, &snap.sources);
         let (port, ctrl, secret) = read_engine_params(&dir);
@@ -1507,7 +1512,12 @@ pub fn is_process_elevated() -> bool {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+pub fn is_process_elevated() -> bool {
+    unsafe { libc::geteuid() == 0 }
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 pub fn is_process_elevated() -> bool {
     false
 }
@@ -1982,6 +1992,67 @@ pub fn find_clash_engine_dir(custom: &str) -> Option<PathBuf> {
     find_clash_engine_dir_from(custom, exe_dir.as_deref(), cwd.as_deref())
 }
 
+#[cfg(windows)]
+fn find_mihomo_binary(dir: &Path) -> Option<PathBuf> {
+    let exe = dir.join("core").join("verge-mihomo.exe");
+    exe.is_file().then_some(exe)
+}
+
+#[cfg(not(windows))]
+fn find_mihomo_binary(dir: &Path) -> Option<PathBuf> {
+    let core = dir.join("core");
+    for name in [
+        "mihomo",
+        "verge-mihomo",
+        "mihomo-linux-amd64",
+        "mihomo-linux-amd64-compatible",
+        "clash-meta",
+    ] {
+        let p = core.join(name);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn ensure_executable_and_tun_caps(exe: &Path, want_tun: bool) {
+    use std::os::unix::fs::PermissionsExt;
+    if let Ok(meta) = std::fs::metadata(exe) {
+        let mode = meta.permissions().mode();
+        if (mode & 0o111) == 0 {
+            let mut perms = meta.permissions();
+            perms.set_mode(mode | 0o755);
+            let _ = std::fs::set_permissions(exe, perms);
+        }
+    }
+    if !want_tun || is_process_elevated() {
+        return;
+    }
+    let has_cap = Command::new("getcap")
+        .arg(exe)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .is_ok_and(|o| {
+            o.status.success()
+                && String::from_utf8_lossy(&o.stdout).contains("cap_net_admin")
+        });
+    if !has_cap {
+        let _ = Command::new("pkexec")
+            .args([
+                "setcap",
+                "cap_net_admin,cap_net_bind_service,cap_net_raw=+ep",
+                &exe.to_string_lossy(),
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
 fn find_clash_engine_dir_from(custom: &str, exe_dir: Option<&Path>, cwd: Option<&Path>) -> Option<PathBuf> {
     let mut cands: Vec<PathBuf> = Vec::new();
     let trimmed = custom.trim();
@@ -2000,7 +2071,7 @@ fn find_clash_engine_dir_from(custom: &str, exe_dir: Option<&Path>, cwd: Option<
     }
     cands
         .into_iter()
-        .find(|p| p.join("core").join("verge-mihomo.exe").is_file())
+        .find(|p| find_mihomo_binary(p).is_some())
 }
 
 fn read_engine_params(dir: &Path) -> (u16, String, String) {
@@ -2199,7 +2270,28 @@ fn is_system_proxy_enabled_for_port(port: u16) -> bool {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+fn is_system_proxy_enabled_for_port(port: u16) -> bool {
+    let get = |schema: &str, key: &str| -> Option<String> {
+        let out = Command::new("gsettings")
+            .args(["get", schema, key])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        out.status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).trim().trim_matches('\'').to_string())
+    };
+    if get("org.gnome.system.proxy", "mode").as_deref() == Some("manual") {
+        let p = get("org.gnome.system.proxy.http", "port")
+            .and_then(|s| s.parse::<u16>().ok());
+        return p == Some(port);
+    }
+    false
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 fn is_system_proxy_enabled_for_port(_port: u16) -> bool {
     false
 }
@@ -2323,7 +2415,67 @@ fn set_system_proxy(enable: bool, port: u16) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+fn set_system_proxy(enable: bool, port: u16) -> Result<(), String> {
+    let gset = |schema: &str, key: &str, val: &str| -> bool {
+        Command::new("gsettings")
+            .args(["set", schema, key, val])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    };
+    let port_str = port.to_string();
+    let ignore = "['localhost', '127.0.0.0/8', '::1', '10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16']";
+    if enable {
+        let ok = gset("org.gnome.system.proxy.http", "host", "'127.0.0.1'")
+            && gset("org.gnome.system.proxy.http", "port", &port_str)
+            && gset("org.gnome.system.proxy.https", "host", "'127.0.0.1'")
+            && gset("org.gnome.system.proxy.https", "port", &port_str)
+            && gset("org.gnome.system.proxy.socks", "host", "'127.0.0.1'")
+            && gset("org.gnome.system.proxy.socks", "port", &port_str)
+            && gset("org.gnome.system.proxy", "ignore-hosts", ignore)
+            && gset("org.gnome.system.proxy", "mode", "'manual'");
+        if ok {
+            return Ok(());
+        }
+        for kwrite in ["kwriteconfig6", "kwriteconfig5"] {
+            let proxy = format!("http://127.0.0.1:{port}");
+            let socks = format!("socks://127.0.0.1:{port}");
+            if Command::new(kwrite)
+                .args(["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "ProxyType", "1"])
+                .status()
+                .is_ok_and(|s| s.success())
+            {
+                let _ = Command::new(kwrite)
+                    .args(["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "httpProxy", &proxy])
+                    .status();
+                let _ = Command::new(kwrite)
+                    .args(["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "httpsProxy", &proxy])
+                    .status();
+                let _ = Command::new(kwrite)
+                    .args(["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "socksProxy", &socks])
+                    .status();
+                return Ok(());
+            }
+        }
+        Ok(())
+    } else {
+        let _ = gset("org.gnome.system.proxy", "mode", "'none'");
+        for kwrite in ["kwriteconfig6", "kwriteconfig5"] {
+            let _ = Command::new(kwrite)
+                .args(["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "ProxyType", "0"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+        Ok(())
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 fn set_system_proxy(_enable: bool, _port: u16) -> Result<(), String> {
     Ok(())
 }
@@ -2362,7 +2514,10 @@ mod engine_path_tests {
         let project = root.join("checkout");
         let engine = project.join("clash_engine");
         std::fs::create_dir_all(engine.join("core")).unwrap();
+        #[cfg(windows)]
         std::fs::write(engine.join("core/verge-mihomo.exe"), []).unwrap();
+        #[cfg(not(windows))]
+        std::fs::write(engine.join("core/mihomo"), []).unwrap();
         let exe_dir = project.join("target/acceptance/builds/hash");
         let stale = root.join("old-machine/clash_engine");
         assert_eq!(find_clash_engine_dir_from(stale.to_str().unwrap(), Some(&exe_dir), None), Some(engine.clone()));

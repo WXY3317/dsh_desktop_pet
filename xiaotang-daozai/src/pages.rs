@@ -948,9 +948,9 @@ impl App {
         }
         match action {
             Some((index, 0)) => {
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "linux"))]
                 self.say(if crate::clipboard::copy_history(&items[index].text) { "已复制" } else { "复制失败，请重试" });
-                #[cfg(not(windows))]
+                #[cfg(not(any(windows, target_os = "linux")))]
                 _cmds.push(Cmd::Copy(items[index].text.clone()));
             }
             Some((index, 1)) => {

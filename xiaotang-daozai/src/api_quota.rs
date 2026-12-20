@@ -47,31 +47,38 @@ fn request(agent:&ureq::Agent,provider:Provider,source:&str,key:&str,cancel:Opti
 }
 #[cfg(windows)]
 fn credential(slot:&str)->Result<keyring::Entry,String>{keyring::Entry::new("Daozai.ApiQuota",slot).map_err(|_|"无法打开 Windows 凭据管理器".into())}
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 fn save(slot:&str,key:&str)->Result<(),String>{
     if slot.starts_with("script-"){
         let path=script_path(slot)?;let sealed=super::gemini::protect(key.as_bytes(),true)?;
         std::fs::create_dir_all(path.parent().unwrap()).map_err(|_|"无法创建查询脚本凭据目录")?;
         return crate::model::atomic_write(&path,&sealed).map_err(|_|"无法安全保存查询脚本".into());
     }
+    #[cfg(target_os = "linux")]
+    return crate::linux_secrets::set("Daozai.ApiQuota", slot, key).map_err(|_|"无法安全保存凭据，未添加账号".into());
+    #[cfg(windows)]
     credential(slot)?.set_password(key).map_err(|_|"无法安全保存凭据，未添加账号".into())
 }
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 fn save(_slot:&str,_key:&str)->Result<(),String>{Err("当前系统不支持安全保存 API Key，未添加账号".into())}
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 fn load(slot:&str)->Result<String,String>{
     if slot.starts_with("script-"){
         let sealed=std::fs::read(script_path(slot)?).map_err(|_|"无法读取查询脚本，请重新连接")?;
         let raw=super::gemini::protect(&sealed,false)?;return String::from_utf8(raw).map_err(|_|"查询脚本凭据无效".into());
     }
+    #[cfg(target_os = "linux")]
+    return crate::linux_secrets::get("Daozai.ApiQuota", slot).ok_or_else(||"无法读取账号凭据，请重新连接".into());
+    #[cfg(windows)]
     credential(slot)?.get_password().map_err(|_|"无法读取账号凭据，请重新连接".into())
 }
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 fn load(_slot:&str)->Result<String,String>{Err("当前系统不支持读取 API Key".into())}
 fn delete_slot(slot:&str)->Result<(),String>{
     if slot.starts_with("script-"){return match std::fs::remove_file(script_path(slot)?){Ok(())=>Ok(()),Err(e)if e.kind()==std::io::ErrorKind::NotFound=>Ok(()),Err(_)=>Err("查询脚本凭据清理未完成".into())};}
-    #[cfg(windows)] {match credential(slot)?.delete_credential(){Ok(())|Err(keyring::Error::NoEntry)=>Ok(()),Err(_)=>Err("Windows 凭据清理未完成，将保留引用以便重试".into())}}
-    #[cfg(not(windows))] {let _=slot;Err("当前系统不支持清理 Windows 凭据".into())}
+    #[cfg(target_os = "linux")] {return crate::linux_secrets::delete("Daozai.ApiQuota", slot).map_err(|_|"系统凭据清理未完成，将保留引用以便重试".into());}
+    #[cfg(windows)] {match credential(slot)?.delete_credential(){Ok(())|Err(keyring::Error::NoEntry)=>Ok(()),Err(_)=>Err("系统凭据清理未完成，将保留引用以便重试".into())}}
+    #[cfg(not(any(windows, target_os = "linux")))] {let _=slot;Err("当前系统不支持清理系统凭据".into())}
 }
 fn journal_path()->PathBuf{crate::model::config_dir().join("ai-quota-vault-cleanup.json")}
 fn journal_read()->Result<Vec<String>,String>{

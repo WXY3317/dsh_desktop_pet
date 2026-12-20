@@ -7,7 +7,7 @@ use std::{
 
 const PACKAGE_ID: &str = "daozai.wireless-receivers";
 const API_VERSION: u32 = 1;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 const BUILTIN: &[u8] = include_bytes!("../../assets/builtin-usb-receivers.json");
 
 #[derive(Deserialize)]
@@ -93,7 +93,7 @@ impl ReceiverTable {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub(super) fn builtin_receivers() -> &'static ReceiverTable {
     static TABLE: std::sync::OnceLock<ReceiverTable> = std::sync::OnceLock::new();
     TABLE.get_or_init(|| {

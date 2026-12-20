@@ -105,7 +105,36 @@ pub fn snapshot()->Option<Snapshot>{
         CloseHandle(snapshot);Some(Snapshot{private_bytes:memory.private,working_bytes:memory.working,handles,threads})
     }
 }
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+pub fn snapshot() -> Option<Snapshot> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let mut working_bytes = 0usize;
+    let mut private_bytes = 0usize;
+    let mut threads = 0u32;
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("VmRSS:") {
+            if let Some(kb) = rest.split_whitespace().next().and_then(|s| s.parse::<usize>().ok()) {
+                working_bytes = kb.saturating_mul(1024);
+            }
+        } else if let Some(rest) = line.strip_prefix("RssAnon:") {
+            if let Some(kb) = rest.split_whitespace().next().and_then(|s| s.parse::<usize>().ok()) {
+                private_bytes = kb.saturating_mul(1024);
+            }
+        } else if let Some(rest) = line.strip_prefix("Threads:") {
+            if let Some(n) = rest.split_whitespace().next().and_then(|s| s.parse::<u32>().ok()) {
+                threads = n;
+            }
+        }
+    }
+    if private_bytes == 0 {
+        private_bytes = working_bytes;
+    }
+    let handles = std::fs::read_dir("/proc/self/fd")
+        .map(|it| it.count() as u32)
+        .unwrap_or(0);
+    Some(Snapshot { private_bytes, working_bytes, handles, threads })
+}
+#[cfg(not(any(windows, target_os = "linux")))]
 pub fn snapshot()->Option<Snapshot>{None}
 
 const LOG_LIMIT:u64=512*1024;

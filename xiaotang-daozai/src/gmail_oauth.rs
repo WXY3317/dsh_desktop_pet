@@ -145,11 +145,16 @@ fn build_http_agent(use_windows_proxy: bool) -> Result<ureq::Agent, String> {
         .timeout(Duration::from_secs(15))
         .redirects(3);
     if use_windows_proxy {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         {
-            let proxy_url = crate::quota::system_proxy()
-                .ok_or_else(|| "未检测到可用的 Windows 手动 HTTP 代理，请检查 Clash 或系统代理设置".to_string())?;
-            let proxy = ureq::Proxy::new(&proxy_url).map_err(|_| "Windows 系统代理地址无效".to_string())?;
+            let proxy_url = crate::quota::system_proxy().ok_or_else(|| {
+                if cfg!(target_os = "linux") {
+                    "未检测到可用的系统手动 HTTP 代理，请检查 Clash 或系统代理设置".to_string()
+                } else {
+                    "未检测到可用的 Windows 手动 HTTP 代理，请检查 Clash 或系统代理设置".to_string()
+                }
+            })?;
+            let proxy = ureq::Proxy::new(&proxy_url).map_err(|_| "系统代理地址无效".to_string())?;
             builder = builder.proxy(proxy);
         }
     }
@@ -517,7 +522,18 @@ pub fn pick_client_json_file() -> Option<Result<OAuthClient, String>> {
     Some(parse_client_json(&raw))
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+pub fn pick_client_json_file() -> Option<Result<OAuthClient, String>> {
+    let files = crate::system::pick_files_for("选择 Google Cloud OAuth 桌面端凭证 JSON", false).ok()?;
+    let path = files.into_iter().next()?;
+    let raw = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) => return Some(Err(format!("读取凭证文件失败：{e}"))),
+    };
+    Some(parse_client_json(&raw))
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 pub fn pick_client_json_file() -> Option<Result<OAuthClient, String>> {
     None
 }
@@ -535,7 +551,7 @@ impl Xoauth2 {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 impl imap::Authenticator for Xoauth2 {
     type Response = String;
 

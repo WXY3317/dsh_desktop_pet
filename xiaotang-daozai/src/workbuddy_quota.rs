@@ -178,7 +178,7 @@ pub fn fetch(agent:&ureq::Agent,account:&Account)->Result<Snapshot,(String,u64)>
     }
     Err(("WorkBuddy 登录已过期或尚未连接，请点击重新连接".into(),60))
 }
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 #[path="workbuddy_login.rs"]
 mod login;
 
@@ -192,13 +192,13 @@ impl Connect {
         let worker_cancel=cancel.clone();
         std::thread::spawn(move||{let result=(||{
             let local=local_snapshot(&super::http_agent(),expected.as_deref());
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             let (slot,snapshot)=match local{
                 Ok(result)=>result,
                 Err(_)=>login::connect(expected.as_deref(),worker_cancel)?,
             };
-            #[cfg(not(windows))]
-            let (slot,snapshot):(String,Snapshot)=return Err("WorkBuddy 登录暂仅支持 Windows".into());
+            #[cfg(not(any(windows, target_os = "linux")))]
+            let (slot,snapshot):(String,Snapshot)=return Err("WorkBuddy 登录暂不支持当前平台".into());
             Ok(Connected{slot,label:if alias.trim().is_empty(){"WorkBuddy".into()}else{alias.trim().into()},snapshot})
         })();let _=tx.send(result);});Self{rx,cancel}
     }

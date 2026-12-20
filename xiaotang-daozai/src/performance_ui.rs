@@ -1367,8 +1367,10 @@ impl App {
             let base = 198. + i as f32 * ROW;
             let used = volume.used as f32 / volume.total.max(1) as f32;
             let tint = if used >= 0.9 { HOT } else { color };
-            c.text(COL_X, base, &format!("{}:", volume.letter), 10., W::Bold, INK, H::Left);
-            glass_bar(c, [COL_X + 20., base - 11., 112., 14.], &[(used, tint)], None, energy, t, 23 + i as u32, &format!("volume-{}", volume.letter));
+            let vol_label = if volume.label.is_empty() { format!("{}:", volume.letter) } else { volume.label.clone() };
+            let label_w = (vol_label.chars().count().min(6) as f32 * 6.5).max(20.0);
+            c.text(COL_X, base, &vol_label, 10., W::Bold, INK, H::Left);
+            glass_bar(c, [COL_X + label_w, base - 11., (132. - label_w).max(60.), 14.], &[(used, tint)], None, energy, t, 23 + i as u32, &format!("volume-{vol_label}"));
             c.text(RIGHT, base, &capacity(Some((volume.used, volume.total))), 10., W::Bold, INK, H::Right);
         }
         // 读写最多的程序：按进程的读写字节数（含文件、管道等全部读写），和任务管理器的「磁盘」列口径不完全一样。

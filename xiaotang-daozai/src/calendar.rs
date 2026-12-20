@@ -283,23 +283,42 @@ pub fn forget_config() -> Result<(), String> {
 
 // ---------------------------------------------------------------- 凭据
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub mod secrets {
-    /// 凭据只进 Windows 凭据管理器；键是「平台:用户名」，值是密码。
+    /// 凭据只进系统凭据管理器；键是「平台:用户名」，值是密码。
     pub fn save(cfg: &super::Config, password: &str) -> Result<(), String> {
-        let entry = keyring::Entry::new(super::SERVICE, &name(cfg))
-            .map_err(|e| format!("凭据管理器不可用：{e}"))?;
-        entry.set_password(password).map_err(|e| format!("保存密码失败：{e}"))
+        let key = name(cfg);
+        #[cfg(target_os = "linux")]
+        return crate::linux_secrets::set(super::SERVICE, &key, password);
+        #[cfg(windows)]
+        {
+            let entry = keyring::Entry::new(super::SERVICE, &key)
+                .map_err(|e| format!("凭据管理器不可用：{e}"))?;
+            entry.set_password(password).map_err(|e| format!("保存密码失败：{e}"))
+        }
     }
 
     pub fn load(cfg: &super::Config) -> Result<String, String> {
-        let entry = keyring::Entry::new(super::SERVICE, &name(cfg))
-            .map_err(|e| format!("凭据管理器不可用：{e}"))?;
-        entry.get_password().map_err(|_| "没有保存密码".to_string())
+        let key = name(cfg);
+        #[cfg(target_os = "linux")]
+        return crate::linux_secrets::get(super::SERVICE, &key).ok_or_else(|| "没有保存密码".to_string());
+        #[cfg(windows)]
+        {
+            let entry = keyring::Entry::new(super::SERVICE, &key)
+                .map_err(|e| format!("凭据管理器不可用：{e}"))?;
+            entry.get_password().map_err(|_| "没有保存密码".to_string())
+        }
     }
 
     pub fn delete(cfg: &super::Config) {
-        if let Ok(entry) = keyring::Entry::new(super::SERVICE, &name(cfg)) {
+        let key = name(cfg);
+        #[cfg(target_os = "linux")]
+        {
+            let _ = crate::linux_secrets::delete(super::SERVICE, &key);
+            return;
+        }
+        #[cfg(windows)]
+        if let Ok(entry) = keyring::Entry::new(super::SERVICE, &key) {
             let _ = entry.delete_credential();
         }
     }
@@ -309,7 +328,7 @@ pub mod secrets {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 pub mod secrets {
     pub fn save(_cfg: &super::Config, _password: &str) -> Result<(), String> {
         Err("仅 Windows 支持凭据管理器".into())
@@ -538,7 +557,7 @@ fn agent() -> Result<ureq::Agent, Failure> {
         .redirects(0)
         .user_agent(concat!("Daozai/",env!("CARGO_PKG_VERSION")));
     // 仅日历使用系统证书验证，继承用户已信任的自签证书和私有 CA。
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     let builder = builder.tls_connector(std::sync::Arc::new(native_tls::TlsConnector::new()
         .map_err(|_| Failure::text("无法初始化日历安全连接，请重启岛仔后重试"))?));
     Ok(builder.build())

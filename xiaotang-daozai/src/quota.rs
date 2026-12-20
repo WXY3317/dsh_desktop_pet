@@ -236,7 +236,17 @@ impl Config {
         let path=claude::code_path();claude::install_code_collector(&path)?;self.import_claude(&path,alias)
     }
     pub(crate) fn connect_claude_desktop(&mut self,alias:&str)->Result<usize,String>{
-        let roaming=std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_default();let local=std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_default();let mut added=0;let mut found=false;let mut error="请先打开 Claude 桌面版并查看用量".to_string();
+        let roaming=std::env::var_os("APPDATA")
+            .or_else(||std::env::var_os("XDG_CONFIG_HOME"))
+            .map(PathBuf::from)
+            .or_else(||std::env::var_os("HOME").map(|h|PathBuf::from(h).join(".config")))
+            .unwrap_or_default();
+        let local=std::env::var_os("LOCALAPPDATA")
+            .or_else(||std::env::var_os("XDG_DATA_HOME"))
+            .map(PathBuf::from)
+            .or_else(||std::env::var_os("HOME").map(|h|PathBuf::from(h).join(".local/share")))
+            .unwrap_or_default();
+        let mut added=0;let mut found=false;let mut error="请先打开 Claude 桌面版并查看用量".to_string();
         for path in claude::paths(&roaming,&local){match self.import_claude(&path,alias){Ok(n)=>{added+=n;found=true;},Err(e)=>error=e}}
         if found{Ok(added)}else{Err(error)}
     }
@@ -247,8 +257,11 @@ impl Config {
         candidates.extend(self.accounts.iter().filter(|a|matches!(a.provider,Provider::Codex|Provider::Kimi)||(a.provider==Provider::Claude&&a.slot.is_none())).map(|a|(a.provider,a.source.clone())));
         let before=self.accounts.len();
         let mut notes=self.discover_files(&candidates);
-        if let (Some(roaming),Some(local))=(std::env::var_os("APPDATA"),std::env::var_os("LOCALAPPDATA")){
-            for path in claude::paths(Path::new(&roaming),Path::new(&local)){
+        if let (Some(roaming),Some(local))=(
+            std::env::var_os("APPDATA").map(PathBuf::from).or_else(||std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from)).or_else(||std::env::var_os("HOME").map(|h|PathBuf::from(h).join(".config"))),
+            std::env::var_os("LOCALAPPDATA").map(PathBuf::from).or_else(||std::env::var_os("XDG_DATA_HOME").map(PathBuf::from)).or_else(||std::env::var_os("HOME").map(|h|PathBuf::from(h).join(".local/share"))),
+        ){
+            for path in claude::paths(&roaming,&local){
                 if claude::is_desktop(&path){if let Err(error)=self.import_claude(&path,""){notes.push(error);}}
             }
         }
@@ -508,7 +521,66 @@ fn http_agent_with_connect_timeout(timeout:Duration)->ureq::Agent{
     if let Some(proxy)=proxy.and_then(|s|ureq::Proxy::new(s).ok()){builder=builder.proxy(proxy);}
     builder.build()
 }
-#[cfg(not(windows))] pub(crate) fn system_proxy()->Option<String>{None}
+#[cfg(target_os = "linux")]
+pub(crate) fn system_proxy() -> Option<String> {
+    let gget = |schema: &str, key: &str| -> Option<String> {
+        let out = std::process::Command::new("gsettings")
+            .args(["get", schema, key])
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .ok()?;
+        out.status.success().then(|| {
+            String::from_utf8_lossy(&out.stdout)
+                .trim()
+                .trim_matches('\'')
+                .to_string()
+        })
+    };
+    if gget("org.gnome.system.proxy", "mode").as_deref() == Some("manual") {
+        for (scheme, sub) in [("https", "https"), ("http", "http"), ("socks5", "socks")] {
+            let schema = format!("org.gnome.system.proxy.{sub}");
+            let host = gget(&schema, "host").unwrap_or_default();
+            let port = gget(&schema, "port")
+                .and_then(|s| s.parse::<u16>().ok())
+                .unwrap_or(0);
+            if !host.is_empty() && port > 0 {
+                let prefix = if scheme == "https" { "http" } else { scheme };
+                return Some(format!("{prefix}://{host}:{port}"));
+            }
+        }
+    }
+    for kread in ["kreadconfig6", "kreadconfig5"] {
+        let mode = std::process::Command::new(kread)
+            .args(["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "ProxyType"])
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
+        if mode.as_deref() == Some("1") {
+            for key in ["httpsProxy", "httpProxy", "socksProxy"] {
+                if let Ok(out) = std::process::Command::new(kread)
+                    .args(["--file", "kioslaverc", "--group", "Proxy Settings", "--key", key])
+                    .stdin(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .output()
+                {
+                    if out.status.success() {
+                        let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                        if !raw.is_empty() {
+                            return Some(raw.replace(' ', ":"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+#[cfg(not(any(windows, target_os = "linux")))]
+pub(crate) fn system_proxy()->Option<String>{None}
 #[cfg(windows)] pub(crate) fn system_proxy()->Option<String>{
     use windows::{core::w,Win32::System::Registry::{RegGetValueW,HKEY_CURRENT_USER,RRF_RT_REG_DWORD,RRF_RT_REG_SZ}};
     let key=w!("Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings");let mut enabled=0u32;let mut size=4u32;
