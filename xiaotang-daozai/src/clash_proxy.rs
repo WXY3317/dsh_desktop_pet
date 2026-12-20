@@ -2069,6 +2069,17 @@ fn find_clash_engine_dir_from(custom: &str, exe_dir: Option<&Path>, cwd: Option<
             cands.push(ancestor.join("clash_engine"));
         }
     }
+    #[cfg(not(windows))]
+    {
+        if let Some(xdg_data) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+            cands.push(PathBuf::from(xdg_data).join("daozai").join("clash_engine"));
+        }
+        if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+            let h = PathBuf::from(home);
+            cands.push(h.join(".local/share/daozai/clash_engine"));
+            cands.push(h.join(".config/daozai/clash_engine"));
+        }
+    }
     cands
         .into_iter()
         .find(|p| find_mihomo_binary(p).is_some())

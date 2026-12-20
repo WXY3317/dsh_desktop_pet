@@ -79,7 +79,12 @@ if [ "$INSTALL_VOICE" -eq 1 ]; then
     ffmpeg \
     espeak-ng
 
-  VENV_DIR="$PROJECT_DIR/.venv"
+  if [ -w "$PROJECT_DIR" ]; then
+    VENV_DIR="$PROJECT_DIR/.venv"
+  else
+    VENV_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/daozai/.venv"
+    mkdir -p "$(dirname "$VENV_DIR")"
+  fi
   if [ ! -d "$VENV_DIR" ]; then
     python3 -m venv "$VENV_DIR"
   fi
