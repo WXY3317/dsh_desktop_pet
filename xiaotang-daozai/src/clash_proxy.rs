@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -168,6 +168,8 @@ pub struct ProxyUiState {
     pub rename_buf: String,
     pub add_country_code: String,
     pub tip_msg: String,
+    pub island_sub_page: usize,
+    pub island_last_active_sub: Option<usize>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -216,6 +218,7 @@ pub struct ClashService {
     last_traffic_poll: Arc<Mutex<Option<Instant>>>,
     last_tun_retry: Arc<Mutex<Option<Instant>>>,
     tun_retrying: Arc<AtomicBool>,
+    sub_generation: Arc<AtomicU64>,
     pub ui: ProxyUiState,
 }
 
@@ -268,6 +271,7 @@ impl ClashService {
             last_traffic_poll: Arc::new(Mutex::new(None)),
             last_tun_retry: Arc::new(Mutex::new(None)),
             tun_retrying: Arc::new(AtomicBool::new(false)),
+            sub_generation: Arc::new(AtomicU64::new(0)),
             ui: ProxyUiState {
                 add_country_code: "HK".into(),
                 ..Default::default()
@@ -299,6 +303,12 @@ impl ClashService {
 
     pub fn snapshot(&self) -> ClashSnapshot {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_snapshot(&self, f: impl FnOnce(&mut ClashSnapshot)) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        f(&mut st);
     }
 
     pub fn set_custom_dir(&self, custom_dir: &str) {
@@ -615,6 +625,7 @@ impl ClashService {
 
     /// 并行测速（分批并发，1-2 秒完成）并在测试完成后自动切换到候选集合中延迟最低的节点。
     fn test_and_pick_best_blocking(&self, country_filter: Option<&str>, ctx: Option<&eframe::egui::Context>) {
+        let sub_gen = self.sub_generation.load(Ordering::Acquire);
         let snap = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if st.testing_delays || st.nodes.is_empty() {
@@ -639,6 +650,14 @@ impl ClashService {
         let mut node_providers = snap.node_providers.clone();
         if node_providers.is_empty() {
             let (provs, _) = fetch_provider_nodes(&ctrl, &secret);
+            if self.sub_generation.load(Ordering::Acquire) != sub_gen {
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.testing_delays = false;
+                if let Some(c) = ctx {
+                    c.request_repaint();
+                }
+                return;
+            }
             if !provs.is_empty() {
                 node_providers = provs.clone();
                 let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -673,6 +692,14 @@ impl ClashService {
         let mut best: Option<(String, u32)> = None;
         let mut service_ok_count = 0;
         for chunk in candidates.chunks(8) {
+            if self.sub_generation.load(Ordering::Acquire) != sub_gen {
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.testing_delays = false;
+                if let Some(c) = ctx {
+                    c.request_repaint();
+                }
+                return;
+            }
             let results: Vec<(String, Option<u32>, bool)> = std::thread::scope(|s| {
                 let handles: Vec<_> = chunk
                     .iter()
@@ -698,6 +725,14 @@ impl ClashService {
                     .filter_map(|h| h.join().ok())
                     .collect()
             });
+            if self.sub_generation.load(Ordering::Acquire) != sub_gen {
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.testing_delays = false;
+                if let Some(c) = ctx {
+                    c.request_repaint();
+                }
+                return;
+            }
             {
                 let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 for (node, ms_opt, services_ok) in results {
@@ -727,6 +762,15 @@ impl ClashService {
             }
         }
 
+        if self.sub_generation.load(Ordering::Acquire) != sub_gen {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.testing_delays = false;
+            if let Some(c) = ctx {
+                c.request_repaint();
+            }
+            return;
+        }
+
         let summary = if let Some((best_node, best_ms)) = best {
             let group = self.snapshot().group;
             let switched = !group.is_empty()
@@ -748,11 +792,13 @@ impl ClashService {
         {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             st.testing_delays = false;
-            st.action_tip = summary;
-            if let Some(active) = actual_tun {
-                st.tun_active = active;
-                if active && st.status_text.contains("TUN 未能激活") {
-                    st.status_text = format!("代理已连接（127.0.0.1:{}），TUN 已激活", st.port);
+            if self.sub_generation.load(Ordering::Acquire) == sub_gen {
+                st.action_tip = summary;
+                if let Some(active) = actual_tun {
+                    st.tun_active = active;
+                    if active && st.status_text.contains("TUN 未能激活") {
+                        st.status_text = format!("代理已连接（127.0.0.1:{}），TUN 已激活", st.port);
+                    }
                 }
             }
         }
@@ -816,9 +862,10 @@ impl ClashService {
 
     pub fn select_source(&self, idx: usize, ctx: eframe::egui::Context) {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if idx >= st.sources.len() {
+        if idx >= st.sources.len() || st.sources[idx].enabled || st.busy || st.refreshing_nodes {
             return;
         }
+        let sub_gen = self.sub_generation.fetch_add(1, Ordering::AcqRel) + 1;
         for (i, s) in st.sources.iter_mut().enumerate() {
             s.enabled = i == idx;
         }
@@ -831,12 +878,13 @@ impl ClashService {
         let connected = st.connected;
         let prev_mode = st.mode.clone();
         let tun_mode = st.tun_mode;
-        // 立刻清空旧订阅的节点列表与延迟，避免切换期间界面残留上一个订阅的节点
+        // 立刻清空旧订阅的节点列表、延迟与国家筛选，避免切换期间界面残留上一个订阅的状态
         st.nodes.clear();
         st.node_delays.clear();
         st.node_providers.clear();
         st.current_node.clear();
         st.delay_ms = None;
+        st.selected_country = None;
         st.refreshing_nodes = true;
         st.status_text = format!("正在切换订阅「{active_label}」…");
         drop(st);
@@ -884,7 +932,19 @@ impl ClashService {
                             }
                         }
                         ctx.request_repaint();
-                        me.test_and_pick_best_blocking(None, Some(&ctx));
+                        // 若旧订阅测速线程尚在收尾，短暂等待其按 generation 退出后再对新订阅测速优选
+                        for _ in 0..50 {
+                            if me.sub_generation.load(Ordering::Acquire) != sub_gen {
+                                return;
+                            }
+                            if !me.snapshot().testing_delays {
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(100));
+                        }
+                        if me.sub_generation.load(Ordering::Acquire) == sub_gen {
+                            me.test_and_pick_best_blocking(None, Some(&ctx));
+                        }
                     } else {
                         let mut st = me.state.lock().unwrap_or_else(|e| e.into_inner());
                         st.refreshing_nodes = false;
@@ -896,6 +956,7 @@ impl ClashService {
         } else {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             st.refreshing_nodes = false;
+            st.status_text = format!("已切换订阅「{active_label}」");
             ctx.request_repaint();
         }
     }
@@ -2425,5 +2486,61 @@ mod tun_retry_tests {
         );
         assert!(!ok);
         assert_eq!(sent, vec![false]);
+    }
+}
+
+#[cfg(test)]
+mod subscription_switch_tests {
+    use super::*;
+
+    #[test]
+    fn select_source_switches_enabled_resets_country_and_bumps_generation() {
+        let svc = ClashService::default();
+        svc.set_test_snapshot(|st| {
+            st.engine_dir = None;
+            st.connected = true;
+            st.busy = false;
+            st.refreshing_nodes = false;
+            st.selected_country = Some("JP".into());
+            st.current_node = "日本-01".into();
+            st.nodes = vec!["日本-01".into(), "美国-01".into()];
+            st.delay_ms = Some(120);
+            st.sources = vec![
+                ProxySource {
+                    enabled: true,
+                    label: "sub-1.example.com".into(),
+                    kind: "http".into(),
+                    url: "https://sub-1.example.com/sub".into(),
+                    path: String::new(),
+                },
+                ProxySource {
+                    enabled: false,
+                    label: "备用节点".into(),
+                    kind: "http".into(),
+                    url: "https://sub-2.example.com/sub".into(),
+                    path: String::new(),
+                },
+            ];
+        });
+        let ctx = eframe::egui::Context::default();
+        let gen_before = svc.sub_generation.load(Ordering::Acquire);
+
+        // 点击已启用的订阅不会重复切换
+        svc.select_source(0, ctx.clone());
+        assert_eq!(svc.sub_generation.load(Ordering::Acquire), gen_before);
+        assert_eq!(svc.snapshot().selected_country.as_deref(), Some("JP"));
+
+        // 切换到第二个订阅应切换 enabled、清空旧节点与国家筛选、并递增 generation
+        svc.select_source(1, ctx);
+        let snap = svc.snapshot();
+        assert_eq!(svc.sub_generation.load(Ordering::Acquire), gen_before + 1);
+        assert!(!snap.sources[0].enabled);
+        assert!(snap.sources[1].enabled);
+        assert!(snap.nodes.is_empty());
+        assert!(snap.current_node.is_empty());
+        assert_eq!(snap.delay_ms, None);
+        assert_eq!(snap.selected_country, None);
+        assert!(!snap.refreshing_nodes);
+        assert!(snap.status_text.contains("备用节点"));
     }
 }

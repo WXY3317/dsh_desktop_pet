@@ -9,7 +9,7 @@ fn mail_module_closes_reader_and_clears_pending_requests() {
     let item=Item{
         account:account.email.clone(),from:"发件人".into(),subject:"测试邮件".into(),uid:42,
         time:"09:41".into(),received_unix:None,code:Some("482913".into()),html:"".into(),
-        summary:"邮件正文".into(),links:vec![],meeting:None,
+        summary:"邮件正文".into(),links:vec![],attachments:vec![],meeting:None,
     };
     h.app.mail.accounts.push(account.clone());
     h.app.mail_event(mail::Event::Mail{item:item.clone(),new:false});
@@ -50,7 +50,7 @@ fn mail_module_hides_its_bell_and_keeps_other_notifications() {
     let item=Item{
         account:account.email.clone(),from:"发件人".into(),subject:"新邮件".into(),uid:1,
         time:"09:41".into(),received_unix:None,code:None,html:"".into(),
-        summary:"".into(),links:vec![],meeting:None,
+        summary:"".into(),links:vec![],attachments:vec![],meeting:None,
     };
     h.app.mail.accounts.push(account);
     h.app.t=100.0;

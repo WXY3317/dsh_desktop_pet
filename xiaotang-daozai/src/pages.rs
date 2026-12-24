@@ -1292,7 +1292,11 @@ impl App {
                     }
                 }else{row.text(row_w-6.0,cy+4.0,item.time.rsplit(' ').next().unwrap_or(&item.time),10.0,W::Regular,theme::GRAY,H::Right);}
                 row.seg((6.0,row_h-0.5),(row_w-6.0,row_h-0.5),0.5,Color32::from_gray(40));
-                hit.clone().on_hover_text(format!("{}\n{}\n收件邮箱：{}\n{}",item.from,item.subject,item.account,item.time));
+                let mut tip = format!("{}\n{}\n收件邮箱：{}\n{}",item.from,item.subject,item.account,item.time);
+                if !item.attachments.is_empty() {
+                    tip.push_str(&format!("\n附件：{} 个", item.attachments.len()));
+                }
+                hit.clone().on_hover_text(tip);
                 if hit.clicked()&&!acted{self.mail_open(&raw);}
             }
         });
@@ -1346,11 +1350,34 @@ impl App {
         content.spacing_mut().item_spacing.y=6.0*c.s;
         content.style_mut().spacing.scroll.floating=false;
         content.spacing_mut().scroll.bar_width=4.0*c.s;
+        let mut open_reader_for_attachments = false;
         let scroll=egui::ScrollArea::vertical().id_salt(("mail-body",&item.account,item.uid)).max_height(90.0*c.s).auto_shrink([false,false]).show(&mut content,|ui|{
             if !body.is_empty() {
                 crate::mail_reader::body_ui(ui,body.as_ref(),11.5*c.s);
-            }else if item.links.is_empty(){
+            }else if item.links.is_empty() && item.attachments.is_empty(){
                 ui.label(egui::RichText::new("（这封邮件没有正文）").font(c.font(12.0,W::Regular)).color(theme::DIM));
+            }
+            if !item.attachments.is_empty() {
+                let first = item.attachments.first().map(|a| a.filename.as_str()).unwrap_or("附件");
+                let summary = if item.attachments.len() == 1 {
+                    format!("附件：{first} · 查看与下载 ↗")
+                } else {
+                    format!("附件（{}）：{first} 等 · 查看与下载 ↗", item.attachments.len())
+                };
+                let fitted = c.fit(&summary, 11.5, W::Regular, 305.0);
+                let tip = item
+                    .attachments
+                    .iter()
+                    .map(|a| format!("{}（{}）", a.filename, crate::mail::format_attachment_size(a.size)))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                if ui
+                    .add(egui::Link::new(egui::RichText::new(fitted).font(c.font(11.5, W::Regular)).color(theme::BLUE)))
+                    .on_hover_text(tip)
+                    .clicked()
+                {
+                    open_reader_for_attachments = true;
+                }
             }
             for link in &item.links {
                 let text=format!("{} ↗",c.fit(&link.label,12.0,W::Regular,295.0));
@@ -1359,6 +1386,9 @@ impl App {
                 }
             }
         });
+        if open_reader_for_attachments {
+            self.mail_open_reader(raw);
+        }
 
         if c.live {self.content_scroll=Some((scroll.id,scroll.state.offset.y));}
         if !self.mail.manage.message.is_empty(){

@@ -59,10 +59,10 @@ fn parse_secret_or_err(secret: &str) -> Result<OAuthSecret, String> {
     })
 }
 
-fn build_agent(use_windows_proxy: bool) -> Result<ureq::Agent, String> {
+fn build_agent_timeout(use_windows_proxy: bool, read_secs: u64) -> Result<ureq::Agent, String> {
     let mut builder = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(12))
-        .timeout_read(Duration::from_secs(20))
+        .timeout_read(Duration::from_secs(read_secs))
         .timeout_write(Duration::from_secs(15));
     if use_windows_proxy {
         let proxy_url = crate::mail::windows_proxy_url()
@@ -80,9 +80,20 @@ fn api_call(
     path_and_query: &str,
     json_body: Option<&str>,
 ) -> Result<String, String> {
+    api_call_timeout(account, oauth, method, path_and_query, json_body, 20)
+}
+
+fn api_call_timeout(
+    account: &Account,
+    oauth: &OAuthSecret,
+    method: &str,
+    path_and_query: &str,
+    json_body: Option<&str>,
+    read_secs: u64,
+) -> Result<String, String> {
     let key = account.credential_key();
     let use_proxy = account.uses_windows_proxy();
-    let agent = build_agent(use_windows_proxy_flag(use_proxy))?;
+    let agent = build_agent_timeout(use_windows_proxy_flag(use_proxy), read_secs)?;
     let url = format!("{GMAIL_API_BASE}{path_and_query}");
 
     for attempt in 0..2 {
@@ -224,6 +235,7 @@ fn item_from_raw(account: &Account, resp: &RawMessageResp) -> Result<(Item, bool
         summary: mail::body_of(&parsed).into(),
         html: parsed.html.clone().into(),
         links: mail::links_of(&parsed),
+        attachments: parsed.attachments,
         meeting: mail::meeting_of(&parsed.calendar),
         received_unix,
         uid,
@@ -388,6 +400,44 @@ pub(crate) fn fetch_cid_images(
     let parsed = mailparse::parse_mail(&raw_bytes).map_err(|_| "解析 Gmail MIME 结构失败".to_string())?;
     let mut out = HashMap::new();
     collect_cid_parts(&parsed, &wanted_set, &mut out);
+    Ok(out)
+}
+
+/// 按需从 Gmail REST API 拉取指定附件字节。
+pub(crate) fn fetch_attachment(
+    account: &Account,
+    folder: Folder,
+    uid: u32,
+    target: &mail::Attachment,
+) -> Result<Vec<u8>, String> {
+    let mut batch = fetch_attachments_batch(account, folder, uid, std::slice::from_ref(target))?;
+    batch
+        .pop()
+        .map(|(_, bytes)| bytes)
+        .ok_or_else(|| format!("未在 Gmail 邮件中找到附件「{}」", target.filename))
+}
+
+/// 单次请求从 Gmail REST API 批量提取同一封邮件的多个附件。
+pub(crate) fn fetch_attachments_batch(
+    account: &Account,
+    folder: Folder,
+    uid: u32,
+    targets: &[mail::Attachment],
+) -> Result<Vec<(String, Vec<u8>)>, String> {
+    if uid == 0 || targets.is_empty() {
+        return Ok(Vec::new());
+    }
+    let oauth = load_oauth_secret(account)?;
+    let id = resolve_gmail_id(account, &oauth, folder, uid)?;
+    let body = api_call_timeout(account, &oauth, "GET", &format!("/messages/{id}?format=raw"), None, 60)?;
+    let resp: RawMessageResp =
+        serde_json::from_str(&body).map_err(|_| "解析 Gmail 邮件附件失败".to_string())?;
+    let raw_bytes = decode_base64url(resp.raw.as_deref().unwrap_or_default())?;
+    let mut out = Vec::with_capacity(targets.len());
+    for target in targets {
+        let bytes = mail::extract_attachment_bytes_from_raw(&raw_bytes, target)?;
+        out.push((target.filename.clone(), bytes));
+    }
     Ok(out)
 }
 
@@ -587,5 +637,40 @@ mod tests {
         let mut out = HashMap::new();
         collect_cid_parts(&parsed, &wanted, &mut out);
         assert_eq!(out.get("logo01@gmail").map(Vec::as_slice), Some(png.as_slice()));
+    }
+
+    #[test]
+    fn parses_gmail_attachments_and_extracts_bytes_on_demand() {
+        let account = Account {
+            email: "demo@gmail.com".into(),
+            provider: mail::Provider::Gmail,
+            custom: None,
+            enabled: true,
+            use_windows_proxy: true,
+        };
+        let pdf = b"%PDF-1.4 gmail-invoice";
+        let pdf_b64 = base64::engine::general_purpose::STANDARD.encode(pdf);
+        let mime = format!(
+            "From: Billing <bill@example.com>\r\n\
+Subject: Invoice\r\n\
+MIME-Version: 1.0\r\n\
+Content-Type: multipart/mixed; boundary=GML\r\n\r\n\
+--GML\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nSee attachment.\r\n\
+--GML\r\nContent-Type: application/pdf; name=\"invoice.pdf\"\r\nContent-Disposition: attachment; filename=\"invoice.pdf\"\r\nContent-Transfer-Encoding: base64\r\n\r\n{pdf_b64}\r\n\
+--GML--\r\n"
+        );
+        let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(mime.as_bytes());
+        let resp = RawMessageResp {
+            id: "1940abcdef999999".into(),
+            label_ids: vec!["INBOX".into()],
+            internal_date: Some("1765500000000".into()),
+            raw: Some(raw),
+        };
+        let (item, _) = item_from_raw(&account, &resp).unwrap();
+        assert_eq!(item.attachments.len(), 1);
+        assert_eq!(item.attachments[0].filename, "invoice.pdf");
+        assert_eq!(item.attachments[0].part, "2");
+        let extracted = mail::extract_attachment_bytes_from_raw(mime.as_bytes(), &item.attachments[0]).unwrap();
+        assert_eq!(extracted, pdf);
     }
 }

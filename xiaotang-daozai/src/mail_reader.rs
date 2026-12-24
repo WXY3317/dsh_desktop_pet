@@ -119,6 +119,38 @@ enum ImageEntry {
     Failed(String),
 }
 
+#[derive(Clone)]
+enum AttachmentStatus {
+    Downloading,
+    Saved {
+        path: std::path::PathBuf,
+        note: String,
+    },
+    Failed(String),
+}
+
+enum AttachmentEvent {
+    Single {
+        nonce: u64,
+        index: usize,
+        open_after: bool,
+        reveal_after: bool,
+        previous_saved: Option<std::path::PathBuf>,
+        result: Result<Option<std::path::PathBuf>, String>,
+    },
+    Batch {
+        nonce: u64,
+        result: Result<Option<(std::path::PathBuf, usize)>, String>,
+    },
+}
+
+enum AttachmentAction {
+    DownloadAndOpen(usize),
+    DownloadAndReveal(usize),
+    SaveAs(usize),
+    SaveAll,
+}
+
 pub(crate) struct ImageCache {
     key: Option<(String, u32, Folder)>,
     blocks_key: Option<(Arc<str>, Arc<str>, u32)>,
@@ -130,6 +162,13 @@ pub(crate) struct ImageCache {
     tx: Option<mpsc::Sender<LoadedImage>>,
     cid_requested: bool,
     nonce: u64,
+    att_entries: HashMap<usize, AttachmentStatus>,
+    att_batch_busy: bool,
+    att_batch_status: Option<(bool, String, Option<std::path::PathBuf>)>,
+    att_rx: Option<mpsc::Receiver<AttachmentEvent>>,
+    att_tx: Option<mpsc::Sender<AttachmentEvent>>,
+    att_nonce: u64,
+    scroll_to_attachments: bool,
 }
 
 impl Default for ImageCache {
@@ -145,6 +184,13 @@ impl Default for ImageCache {
             tx: None,
             cid_requested: false,
             nonce: 0,
+            att_entries: HashMap::new(),
+            att_batch_busy: false,
+            att_batch_status: None,
+            att_rx: None,
+            att_tx: None,
+            att_nonce: 0,
+            scroll_to_attachments: false,
         }
     }
 }
@@ -159,6 +205,7 @@ impl ImageCache {
         self.tx = None;
         self.cid_requested = false;
         self.nonce = self.nonce.wrapping_add(1);
+        self.reset_attachments();
     }
 
     fn reset_entries(&mut self) {
@@ -167,6 +214,16 @@ impl ImageCache {
         self.tx = None;
         self.cid_requested = false;
         self.nonce = self.nonce.wrapping_add(1);
+    }
+
+    fn reset_attachments(&mut self) {
+        self.att_entries.clear();
+        self.att_batch_busy = false;
+        self.att_batch_status = None;
+        self.att_rx = None;
+        self.att_tx = None;
+        self.att_nonce = self.att_nonce.wrapping_add(1);
+        self.scroll_to_attachments = false;
     }
 
     fn blocks_for(&mut self, item: &mail::Item) -> Arc<Vec<Block>> {
@@ -186,7 +243,194 @@ impl ImageCache {
         if self.key.as_ref() != Some(&next) {
             self.key = Some(next);
             self.reset_entries();
+            self.reset_attachments();
         }
+    }
+
+    fn att_busy(&self) -> bool {
+        self.att_batch_busy
+            || self
+                .att_entries
+                .values()
+                .any(|s| matches!(s, AttachmentStatus::Downloading))
+    }
+
+    fn ensure_att_channel(&mut self) -> mpsc::Sender<AttachmentEvent> {
+        if self.att_tx.is_none() {
+            let (tx, rx) = mpsc::channel();
+            self.att_tx = Some(tx);
+            self.att_rx = Some(rx);
+        }
+        self.att_tx.clone().expect("att_tx initialized")
+    }
+
+    fn drain_attachments(
+        &mut self,
+        ctx: &egui::Context,
+    ) -> (Vec<std::path::PathBuf>, Vec<std::path::PathBuf>) {
+        let mut to_open = Vec::new();
+        let mut to_reveal = Vec::new();
+        let Some(rx) = &self.att_rx else {
+            return (to_open, to_reveal);
+        };
+        let mut received = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            received.push(ev);
+        }
+        let mut changed = false;
+        for ev in received {
+            match ev {
+                AttachmentEvent::Single {
+                    nonce,
+                    index,
+                    open_after,
+                    reveal_after,
+                    previous_saved,
+                    result,
+                } => {
+                    if nonce != self.att_nonce {
+                        continue;
+                    }
+                    changed = true;
+                    match result {
+                        Ok(Some(path)) => {
+                            let note = if reveal_after {
+                                to_reveal.push(path.clone());
+                                "为安全起见未直接运行，已在文件夹中定位".to_string()
+                            } else if open_after {
+                                to_open.push(path.clone());
+                                "已下载并打开".to_string()
+                            } else {
+                                "已保存".to_string()
+                            };
+                            self.att_entries
+                                .insert(index, AttachmentStatus::Saved { path, note });
+                        }
+                        Ok(None) => {
+                            if let Some(prev) = previous_saved.filter(|p| p.exists()) {
+                                self.att_entries.insert(
+                                    index,
+                                    AttachmentStatus::Saved {
+                                        path: prev,
+                                        note: "已保存".into(),
+                                    },
+                                );
+                            } else {
+                                self.att_entries.remove(&index);
+                            }
+                        }
+                        Err(err) => {
+                            self.att_entries.insert(index, AttachmentStatus::Failed(err));
+                        }
+                    }
+                }
+                AttachmentEvent::Batch { nonce, result } => {
+                    if nonce != self.att_nonce {
+                        continue;
+                    }
+                    changed = true;
+                    self.att_batch_busy = false;
+                    match result {
+                        Ok(Some((dir, count))) => {
+                            self.att_batch_status = Some((
+                                false,
+                                format!("已保存全部 {count} 个附件"),
+                                Some(dir),
+                            ));
+                        }
+                        Ok(None) => {
+                            self.att_batch_status = None;
+                        }
+                        Err(err) => {
+                            self.att_batch_status = Some((true, err, None));
+                        }
+                    }
+                }
+            }
+        }
+        if changed {
+            ctx.request_repaint();
+        }
+        (to_open, to_reveal)
+    }
+
+    fn start_single_attachment(
+        &mut self,
+        ctx: &egui::Context,
+        account: Option<mail::Account>,
+        physical_folder: Folder,
+        uid: u32,
+        index: usize,
+        attachment: mail::Attachment,
+        save_as: bool,
+        open_after: bool,
+        reveal_after: bool,
+    ) {
+        let previous_saved = match self.att_entries.get(&index) {
+            Some(AttachmentStatus::Saved { path, .. }) if path.exists() => Some(path.clone()),
+            _ => None,
+        };
+        let Some(account) = account else {
+            self.att_entries.insert(
+                index,
+                AttachmentStatus::Failed("未找到对应邮箱账号配置，无法下载附件".into()),
+            );
+            return;
+        };
+        self.att_entries.insert(index, AttachmentStatus::Downloading);
+        let tx = self.ensure_att_channel();
+        let nonce = self.att_nonce;
+        let ctx_bg = ctx.clone();
+        let _ = std::thread::Builder::new()
+            .name("daozai-mail-att".into())
+            .spawn(move || {
+                let result = download_single_attachment(
+                    &account,
+                    physical_folder,
+                    uid,
+                    &attachment,
+                    save_as,
+                    previous_saved.as_deref(),
+                );
+                let _ = tx.send(AttachmentEvent::Single {
+                    nonce,
+                    index,
+                    open_after,
+                    reveal_after,
+                    previous_saved,
+                    result,
+                });
+                ctx_bg.request_repaint();
+            });
+    }
+
+    fn start_batch_attachments(
+        &mut self,
+        ctx: &egui::Context,
+        account: Option<mail::Account>,
+        physical_folder: Folder,
+        uid: u32,
+        attachments: Vec<mail::Attachment>,
+    ) {
+        if self.att_batch_busy || attachments.is_empty() {
+            return;
+        }
+        let Some(account) = account else {
+            self.att_batch_status = Some((true, "未找到对应邮箱账号配置，无法保存附件".into(), None));
+            return;
+        };
+        self.att_batch_busy = true;
+        self.att_batch_status = None;
+        let tx = self.ensure_att_channel();
+        let nonce = self.att_nonce;
+        let ctx_bg = ctx.clone();
+        let _ = std::thread::Builder::new()
+            .name("daozai-mail-att-batch".into())
+            .spawn(move || {
+                let result = download_all_attachments(&account, physical_folder, uid, &attachments);
+                let _ = tx.send(AttachmentEvent::Batch { nonce, result });
+                ctx_bg.request_repaint();
+            });
     }
 
     fn drain(&mut self, ctx: &egui::Context) {
@@ -352,6 +596,132 @@ impl ImageCache {
     fn failed_count(&self) -> usize {
         self.entries.values().filter(|e| matches!(e, ImageEntry::Failed(_))).count()
     }
+}
+
+fn default_attachments_dir() -> std::path::PathBuf {
+    #[cfg(windows)]
+    {
+        crate::system::downloads_dir()
+            .unwrap_or_else(std::env::temp_dir)
+            .join("岛仔邮件附件")
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::temp_dir().join("daozai-mail-attachments")
+    }
+}
+
+fn unique_dest_path(dir: &std::path::Path, raw_filename: &str) -> std::path::PathBuf {
+    let clean = mail::sanitize_filename(raw_filename);
+    let candidate = dir.join(&clean);
+    if !candidate.exists() {
+        return candidate;
+    }
+    let (stem, ext) = match clean.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() && !e.is_empty() => (s, Some(e)),
+        _ => (clean.as_str(), None),
+    };
+    for n in 1..=999usize {
+        let name = match ext {
+            Some(e) => format!("{stem} ({n}).{e}"),
+            None => format!("{stem} ({n})"),
+        };
+        let next = dir.join(name);
+        if !next.exists() {
+            return next;
+        }
+    }
+    candidate
+}
+
+fn write_attachment_bytes(dest: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("无法创建保存目录：{e}"))?;
+    }
+    std::fs::write(dest, bytes).map_err(|e| format!("保存附件文件失败：{e}"))
+}
+
+#[cfg(windows)]
+fn download_single_attachment(
+    account: &mail::Account,
+    physical_folder: Folder,
+    uid: u32,
+    attachment: &mail::Attachment,
+    save_as: bool,
+    existing_path: Option<&std::path::Path>,
+) -> Result<Option<std::path::PathBuf>, String> {
+    let clean_name = mail::sanitize_filename(&attachment.filename);
+    let dest = if save_as {
+        let chosen = crate::system::save_file_as("保存邮件附件", &clean_name)
+            .map_err(|_| "无法打开保存文件对话框".to_string())?;
+        let Some(path) = chosen else {
+            return Ok(None);
+        };
+        path
+    } else {
+        let dir = default_attachments_dir();
+        unique_dest_path(&dir, &clean_name)
+    };
+
+    if save_as {
+        if let Some(prev) = existing_path.filter(|p| p.exists()) {
+            if prev == dest {
+                return Ok(Some(dest));
+            }
+            if let Ok(bytes) = std::fs::read(prev) {
+                write_attachment_bytes(&dest, &bytes)?;
+                return Ok(Some(dest));
+            }
+        }
+    }
+
+    let bytes = mail::fetch::fetch_attachment(account, physical_folder, uid, attachment)?;
+    write_attachment_bytes(&dest, &bytes)?;
+    Ok(Some(dest))
+}
+
+#[cfg(not(windows))]
+fn download_single_attachment(
+    _account: &mail::Account,
+    _physical_folder: Folder,
+    _uid: u32,
+    _attachment: &mail::Attachment,
+    _save_as: bool,
+    _existing_path: Option<&std::path::Path>,
+) -> Result<Option<std::path::PathBuf>, String> {
+    Err("当前平台暂不支持下载邮件附件".into())
+}
+
+#[cfg(windows)]
+fn download_all_attachments(
+    account: &mail::Account,
+    physical_folder: Folder,
+    uid: u32,
+    attachments: &[mail::Attachment],
+) -> Result<Option<(std::path::PathBuf, usize)>, String> {
+    let chosen = crate::system::pick_folder_for("选择保存所有附件的文件夹")
+        .map_err(|_| "无法打开文件夹选择对话框".to_string())?;
+    let Some(dir) = chosen else {
+        return Ok(None);
+    };
+    let downloaded = mail::fetch::fetch_attachments_batch(account, physical_folder, uid, attachments)?;
+    let mut saved = 0usize;
+    for (filename, bytes) in downloaded {
+        let dest = unique_dest_path(&dir, &filename);
+        write_attachment_bytes(&dest, &bytes)?;
+        saved += 1;
+    }
+    Ok(Some((dir, saved)))
+}
+
+#[cfg(not(windows))]
+fn download_all_attachments(
+    _account: &mail::Account,
+    _physical_folder: Folder,
+    _uid: u32,
+    _attachments: &[mail::Attachment],
+) -> Result<Option<(std::path::PathBuf, usize)>, String> {
+    Err("当前平台暂不支持批量保存邮件附件".into())
 }
 
 fn fetch_remote_image(url: &str) -> Result<Vec<u8>, String> {
@@ -1139,6 +1509,285 @@ fn render_reader_image(
     ui.add_space(6.0);
 }
 
+fn attachment_badge_style(filename: &str, mime: &str, dark: bool) -> (String, Color32, Color32, &'static str) {
+    let ext = filename
+        .rsplit_once('.')
+        .map(|(_, e)| e.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    let m = mime.to_ascii_lowercase();
+    let pair = |light_fg: (u8, u8, u8), light_bg: (u8, u8, u8), dark_fg: (u8, u8, u8), dark_bg: (u8, u8, u8)| {
+        if dark {
+            (
+                Color32::from_rgb(dark_fg.0, dark_fg.1, dark_fg.2),
+                Color32::from_rgb(dark_bg.0, dark_bg.1, dark_bg.2),
+            )
+        } else {
+            (
+                Color32::from_rgb(light_fg.0, light_fg.1, light_fg.2),
+                Color32::from_rgb(light_bg.0, light_bg.1, light_bg.2),
+            )
+        }
+    };
+
+    if ext == "pdf" || m == "application/pdf" {
+        let (fg, bg) = pair((220, 38, 38), (254, 242, 242), (248, 113, 113), (66, 30, 34));
+        return ("PDF".into(), fg, bg, "PDF 文档");
+    }
+    if ext == "ofd" || m == "application/ofd" {
+        let (fg, bg) = pair((217, 119, 6), (255, 247, 237), (251, 191, 36), (68, 45, 22));
+        return ("OFD".into(), fg, bg, "OFD 电子发票");
+    }
+    if matches!(ext.as_str(), "zip" | "rar" | "7z" | "tar" | "gz")
+        || m.contains("zip")
+        || m.contains("rar")
+        || m.contains("7z")
+    {
+        let (fg, bg) = pair((180, 83, 9), (254, 243, 199), (252, 211, 77), (64, 48, 22));
+        let tag = if ext.is_empty() { "ZIP".into() } else { ext.to_ascii_uppercase() };
+        return (tag, fg, bg, "压缩包");
+    }
+    if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "svg")
+        || m.starts_with("image/")
+    {
+        let (fg, bg) = pair((5, 150, 105), (236, 253, 245), (52, 211, 153), (22, 56, 46));
+        return ("IMG".into(), fg, bg, "图片文件");
+    }
+    if matches!(ext.as_str(), "xls" | "xlsx" | "csv") || m.contains("spreadsheet") || m == "text/csv" {
+        let (fg, bg) = pair((22, 163, 74), (240, 253, 244), (74, 222, 128), (24, 58, 38));
+        let tag = if ext == "csv" { "CSV" } else { "XLS" };
+        return (tag.into(), fg, bg, "表格文档");
+    }
+    if matches!(ext.as_str(), "doc" | "docx") || m.contains("word") {
+        let (fg, bg) = pair((37, 99, 235), (239, 246, 255), (96, 165, 250), (30, 44, 68));
+        return ("DOC".into(), fg, bg, "Word 文档");
+    }
+    if matches!(ext.as_str(), "ppt" | "pptx") || m.contains("presentation") {
+        let (fg, bg) = pair((234, 88, 12), (255, 247, 237), (251, 146, 60), (68, 38, 22));
+        return ("PPT".into(), fg, bg, "演示文稿");
+    }
+    if ext == "xml" || m == "text/xml" || m == "application/xml" {
+        let (fg, bg) = pair((79, 70, 229), (238, 242, 255), (129, 140, 248), (38, 39, 72));
+        return ("XML".into(), fg, bg, "XML 文件");
+    }
+    if ext == "eml" || m == "message/rfc822" {
+        let (fg, bg) = pair((124, 58, 237), (245, 243, 255), (167, 139, 250), (48, 35, 74));
+        return ("EML".into(), fg, bg, "邮件文件");
+    }
+    if matches!(ext.as_str(), "txt" | "md" | "log") || m == "text/plain" {
+        let (fg, bg) = pair((71, 85, 105), (241, 245, 249), (148, 163, 184), (43, 49, 60));
+        return ("TXT".into(), fg, bg, "文本文档");
+    }
+    let tag = if !ext.is_empty() && ext.len() <= 4 && ext.chars().all(|c| c.is_ascii_alphanumeric()) {
+        ext.to_ascii_uppercase()
+    } else {
+        "FILE".into()
+    };
+    let (fg, bg) = pair((71, 85, 105), (241, 245, 249), (148, 163, 184), (43, 49, 60));
+    (tag, fg, bg, "附件文件")
+}
+
+fn render_attachment_badge(ui: &mut egui::Ui, tag: &str, fg: Color32, bg: Color32) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(38.0, 38.0), egui::Sense::hover());
+    ui.painter().rect_filled(rect, 8.0, bg);
+    let font_size = if tag.len() >= 4 { 10.0 } else { 11.5 };
+    ui.painter().text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        tag,
+        crate::theme::font(font_size, crate::theme::W::Bold),
+        fg,
+    );
+}
+
+fn render_attachments_card(
+    ui: &mut egui::Ui,
+    attachments: &[mail::Attachment],
+    cache: &ImageCache,
+    p: &ReaderPalette,
+    paper_w: f32,
+    att_action: &mut Option<AttachmentAction>,
+    open_files: &mut Vec<std::path::PathBuf>,
+    reveal_files: &mut Vec<std::path::PathBuf>,
+) -> egui::Response {
+    let frame = egui::Frame::new()
+        .fill(p.paper)
+        .stroke(Stroke::new(1.0_f32, p.border))
+        .corner_radius(12.0)
+        .inner_margin(egui::Margin::symmetric(24, 18));
+    frame
+        .show(ui, |ui| {
+            ui.vertical(|ui| {
+                let inner_w = (paper_w - 48.0).max(180.0);
+                ui.set_width(inner_w);
+                ui.spacing_mut().item_spacing.y = 10.0;
+
+                // 标题栏：附件数量、总大小与「全部保存」按钮
+                let total_bytes: u64 = attachments.iter().map(|a| a.size).sum();
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(format!("附件（{}）", attachments.len()))
+                            .size(14.5)
+                            .strong()
+                            .color(p.text_primary),
+                    );
+                    if total_bytes > 0 {
+                        ui.label(
+                            egui::RichText::new(format!("共 {}", mail::format_attachment_size(total_bytes)))
+                                .size(12.0)
+                                .color(p.text_muted),
+                        );
+                    }
+                    if attachments.len() > 1 {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let label = if cache.att_batch_busy { "保存中…" } else { "全部保存" };
+                            if pill_button(
+                                ui,
+                                label,
+                                !cache.att_batch_busy,
+                                p.accent,
+                                p.accent_soft,
+                                p.btn_hover,
+                            )
+                            .clicked()
+                            {
+                                *att_action = Some(AttachmentAction::SaveAll);
+                            }
+                            if cache.att_batch_busy {
+                                ui.spinner();
+                            }
+                        });
+                    }
+                });
+
+                if let Some((is_err, msg, saved_dir)) = &cache.att_batch_status {
+                    ui.horizontal_wrapped(|ui| {
+                        let col = if *is_err { p.danger } else { p.positive };
+                        ui.label(egui::RichText::new(msg).size(12.0).color(col));
+                        if let Some(dir) = saved_dir {
+                            if pill_button(ui, "打开文件夹", true, p.accent, p.accent_soft, p.btn_hover).clicked() {
+                                open_files.push(dir.clone());
+                            }
+                        }
+                    });
+                }
+
+                // 逐项附件卡片
+                for (idx, att) in attachments.iter().enumerate() {
+                    let (tag, fg, bg, kind_label) = attachment_badge_style(&att.filename, &att.mime, p.dark);
+                    let status = cache.att_entries.get(&idx);
+                    let executable = mail::is_executable_attachment(&att.filename);
+                    let saved_exists = match status {
+                        Some(AttachmentStatus::Saved { path, .. }) if path.exists() => Some(path.clone()),
+                        _ => None,
+                    };
+                    let downloading = matches!(status, Some(AttachmentStatus::Downloading));
+
+                    egui::Frame::new()
+                        .fill(p.subcard)
+                        .stroke(Stroke::new(1.0_f32, p.border))
+                        .corner_radius(9.0)
+                        .inner_margin(egui::Margin::symmetric(12, 10))
+                        .show(ui, |ui| {
+                            ui.set_min_width((inner_w - 26.0).max(160.0));
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 12.0;
+                                render_attachment_badge(ui, &tag, fg, bg);
+
+                                let actions_w = if downloading {
+                                    96.0
+                                } else if saved_exists.is_some() {
+                                    168.0
+                                } else if executable {
+                                    156.0
+                                } else {
+                                    118.0
+                                };
+                                let info_w = (inner_w - 26.0 - 38.0 - 24.0 - actions_w).max(110.0);
+
+                                ui.vertical(|ui| {
+                                    ui.set_width(info_w);
+                                    ui.spacing_mut().item_spacing.y = 3.0;
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(&att.filename)
+                                                .size(13.0)
+                                                .strong()
+                                                .color(p.text_primary),
+                                        )
+                                        .selectable(true)
+                                        .wrap(),
+                                    )
+                                    .on_hover_text(format!("{}\n类型：{}", att.filename, att.mime));
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "{kind_label} · {}",
+                                            mail::format_attachment_size(att.size)
+                                        ))
+                                        .size(11.5)
+                                        .color(p.text_muted),
+                                    );
+                                    match status {
+                                        Some(AttachmentStatus::Saved { path, note }) => {
+                                            ui.label(egui::RichText::new(note).size(11.5).color(p.positive))
+                                                .on_hover_text(path.display().to_string());
+                                        }
+                                        Some(AttachmentStatus::Failed(err)) => {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    egui::RichText::new(err).size(11.5).color(p.danger),
+                                                )
+                                                .wrap(),
+                                            );
+                                        }
+                                        _ => {}
+                                    }
+                                });
+
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    if downloading {
+                                        ui.label(egui::RichText::new("下载中…").size(12.0).color(p.text_muted));
+                                        ui.spinner();
+                                    } else {
+                                        if pill_button(ui, "另存为", true, p.text_body, p.btn_bg, p.btn_hover).clicked() {
+                                            *att_action = Some(AttachmentAction::SaveAs(idx));
+                                        }
+                                        if let Some(saved_path) = &saved_exists {
+                                            if pill_button(ui, "定位", true, p.text_body, p.btn_bg, p.btn_hover)
+                                                .on_hover_text(saved_path.display().to_string())
+                                                .clicked()
+                                            {
+                                                reveal_files.push(saved_path.clone());
+                                            }
+                                            if !executable
+                                                && pill_button(ui, "打开", true, p.accent, p.accent_soft, p.btn_hover)
+                                                    .clicked()
+                                            {
+                                                open_files.push(saved_path.clone());
+                                            }
+                                        } else if executable {
+                                            if pill_button(ui, "下载并定位", true, p.accent, p.accent_soft, p.btn_hover)
+                                                .on_hover_text("可执行/脚本类文件将下载并在文件夹中定位，不会直接运行")
+                                                .clicked()
+                                            {
+                                                *att_action = Some(AttachmentAction::DownloadAndReveal(idx));
+                                            }
+                                        } else if pill_button(ui, "打开", true, p.accent, p.accent_soft, p.btn_hover)
+                                            .on_hover_text("下载到「下载\\岛仔邮件附件」并用默认应用打开")
+                                            .clicked()
+                                        {
+                                            *att_action = Some(AttachmentAction::DownloadAndOpen(idx));
+                                        }
+                                    }
+                                });
+                            });
+                        });
+                }
+            });
+        })
+        .response
+}
+
 impl App {
     /// 打开「写邮件」或「回复邮件」独立窗口。
     pub(crate) fn open_mail_composer(&mut self, reply_to: Option<&mail::Item>) {
@@ -1482,8 +2131,9 @@ impl App {
         let blocks = self.mail.reader_images.blocks_for(&item);
         let has_images = blocks.iter().any(|b| matches!(b, Block::Image(_)));
         self.mail.reader_images.drain(ctx);
+        let (mut open_files, mut reveal_files) = self.mail.reader_images.drain_attachments(ctx);
         if has_images {
-            self.mail.reader_images.ensure_started(ctx, account, physical_folder, raw.uid, blocks.as_ref());
+            self.mail.reader_images.ensure_started(ctx, account.clone(), physical_folder, raw.uid, blocks.as_ref());
         }
 
         let mut reveal = false;
@@ -1495,10 +2145,14 @@ impl App {
         let mut retry_images = false;
         let mut toggle_theme = false;
         let mut reply_clicked = false;
+        let mut att_action: Option<AttachmentAction> = None;
+        let mut jump_to_attachments = false;
+        let do_scroll_attachments = std::mem::take(&mut self.mail.reader_images.scroll_to_attachments);
         let ready = self.mail_reader_ready(&raw, folder);
         let seen = self.mail_seen(&raw, folder) == Some(true);
         let loading_imgs = self.mail.reader_images.loading_count();
         let failed_imgs = self.mail.reader_images.failed_count();
+        let att_busy = self.mail.reader_images.att_busy();
         let default_dark = self.settings.settings_theme.dark(crate::settings_theme::system_dark(ctx));
         let dark = self.mail.reader_images.dark_override.unwrap_or(default_dark);
         let p = ReaderPalette::of(dark);
@@ -1543,7 +2197,7 @@ impl App {
                 if raw.code.is_some() {
                     ctx.request_repaint_after(Duration::from_secs(1));
                 }
-                if loading_imgs > 0 {
+                if loading_imgs > 0 || att_busy {
                     ctx.request_repaint_after(Duration::from_millis(120));
                 }
 
@@ -1585,6 +2239,20 @@ impl App {
                                         .show(ui, |ui| {
                                             ui.label(egui::RichText::new(&item.account).size(11.0).color(p.text_muted));
                                         });
+                                    if !item.attachments.is_empty() {
+                                        egui::Frame::new()
+                                            .fill(p.accent_soft)
+                                            .corner_radius(5.0)
+                                            .inner_margin(egui::Margin::symmetric(6, 1))
+                                            .show(ui, |ui| {
+                                                ui.label(
+                                                    egui::RichText::new(format!("附件 {}", item.attachments.len()))
+                                                        .size(11.0)
+                                                        .strong()
+                                                        .color(p.accent),
+                                                );
+                                            });
+                                    }
                                 });
                             });
                         });
@@ -1620,6 +2288,19 @@ impl App {
                                 if self.mail.reader_images.show_images && loading_imgs > 0 {
                                     ui.label(egui::RichText::new(format!("加载图片中（{loading_imgs}）…")).size(11.5).color(p.text_muted));
                                 }
+                            }
+                            if !item.attachments.is_empty()
+                                && pill_button(
+                                    ui,
+                                    &format!("查看附件（{}）", item.attachments.len()),
+                                    true,
+                                    p.accent,
+                                    p.accent_soft,
+                                    p.btn_hover,
+                                )
+                                .clicked()
+                            {
+                                jump_to_attachments = true;
                             }
                             let theme_label = if dark { "浅色纸张" } else { "深色模式" };
                             if pill_button(ui, theme_label, true, p.text_muted, p.btn_bg, p.btn_hover).clicked() {
@@ -1680,55 +2361,76 @@ impl App {
                                         ui.horizontal_top(|ui| {
                                             ui.spacing_mut().item_spacing.x = 0.0;
                                             ui.add_space(side_pad);
-                                            egui::Frame::new()
-                                                .fill(p.paper)
-                                                .stroke(Stroke::new(1.0_f32, p.border))
-                                                .corner_radius(12.0)
-                                                .inner_margin(egui::Margin::symmetric(28, 24))
-                                                .show(ui, |ui| {
-                                                    ui.vertical(|ui| {
-                                                        ui.set_width((paper_w - 56.0).max(180.0));
-                                                        ui.spacing_mut().item_spacing.y = 6.0;
-                                                        ui.spacing_mut().indent = 16.0;
-                                                        if blocks.is_empty() {
-                                                            ui.label(egui::RichText::new("（这封邮件没有正文）").size(14.0).color(p.text_muted));
-                                                        } else {
-                                                            for (index, block) in blocks.iter().enumerate() {
-                                                                match block {
-                                                                    Block::Line(line) => render_reader_line(ui, index, line, &p),
-                                                                    Block::Image(img) => render_reader_image(ui, img, &self.mail.reader_images, &p, &mut link),
-                                                                    Block::Table(table) => render_reader_table(ui, index, table, &p),
-                                                                    Block::Link(l) => render_reader_link(ui, l, &p, &mut link),
-                                                                    Block::Metrics(cards) => render_metric_cards(ui, cards, &p),
-                                                                }
-                                                            }
-                                                        }
-                                                        if !item.links.is_empty() {
-                                                            ui.add_space(14.0);
-                                                            let (div, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), egui::Sense::hover());
-                                                            ui.painter().rect_filled(div, 0.0, p.divider);
-                                                            ui.add_space(8.0);
-                                                            egui::CollapsingHeader::new(
-                                                                egui::RichText::new(format!("邮件中的全部链接（{}）", item.links.len()))
-                                                                    .size(12.5)
-                                                                    .color(p.text_muted),
-                                                            )
-                                                            .id_salt(("mail-reader-links", &item.account, item.uid))
-                                                            .default_open(false)
-                                                            .show(ui, |ui| {
-                                                                ui.spacing_mut().item_spacing.y = 4.0;
-                                                                for target in &item.links {
-                                                                    if ui.link(egui::RichText::new(&target.label).size(12.5).color(p.accent))
-                                                                        .on_hover_text(&target.url)
-                                                                        .clicked()
-                                                                    {
-                                                                        link = Some(target.url.clone());
+                                            ui.vertical(|ui| {
+                                                ui.set_width(paper_w);
+                                                ui.spacing_mut().item_spacing.y = 12.0;
+                                                egui::Frame::new()
+                                                    .fill(p.paper)
+                                                    .stroke(Stroke::new(1.0_f32, p.border))
+                                                    .corner_radius(12.0)
+                                                    .inner_margin(egui::Margin::symmetric(28, 24))
+                                                    .show(ui, |ui| {
+                                                        ui.vertical(|ui| {
+                                                            ui.set_width((paper_w - 56.0).max(180.0));
+                                                            ui.spacing_mut().item_spacing.y = 6.0;
+                                                            ui.spacing_mut().indent = 16.0;
+                                                            if blocks.is_empty() && item.attachments.is_empty() {
+                                                                ui.label(egui::RichText::new("（这封邮件没有正文）").size(14.0).color(p.text_muted));
+                                                            } else if blocks.is_empty() {
+                                                                ui.label(egui::RichText::new("（正文为空，详情请见下方附件）").size(14.0).color(p.text_muted));
+                                                            } else {
+                                                                for (index, block) in blocks.iter().enumerate() {
+                                                                    match block {
+                                                                        Block::Line(line) => render_reader_line(ui, index, line, &p),
+                                                                        Block::Image(img) => render_reader_image(ui, img, &self.mail.reader_images, &p, &mut link),
+                                                                        Block::Table(table) => render_reader_table(ui, index, table, &p),
+                                                                        Block::Link(l) => render_reader_link(ui, l, &p, &mut link),
+                                                                        Block::Metrics(cards) => render_metric_cards(ui, cards, &p),
                                                                     }
                                                                 }
-                                                            });
-                                                        }
+                                                            }
+                                                            if !item.links.is_empty() {
+                                                                ui.add_space(14.0);
+                                                                let (div, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), egui::Sense::hover());
+                                                                ui.painter().rect_filled(div, 0.0, p.divider);
+                                                                ui.add_space(8.0);
+                                                                egui::CollapsingHeader::new(
+                                                                    egui::RichText::new(format!("邮件中的全部链接（{}）", item.links.len()))
+                                                                        .size(12.5)
+                                                                        .color(p.text_muted),
+                                                                )
+                                                                .id_salt(("mail-reader-links", &item.account, item.uid))
+                                                                .default_open(false)
+                                                                .show(ui, |ui| {
+                                                                    ui.spacing_mut().item_spacing.y = 4.0;
+                                                                    for target in &item.links {
+                                                                        if ui.link(egui::RichText::new(&target.label).size(12.5).color(p.accent))
+                                                                            .on_hover_text(&target.url)
+                                                                            .clicked()
+                                                                        {
+                                                                            link = Some(target.url.clone());
+                                                                        }
+                                                                    }
+                                                                });
+                                                            }
+                                                        });
                                                     });
-                                                });
+                                                if !item.attachments.is_empty() {
+                                                    let resp = render_attachments_card(
+                                                        ui,
+                                                        &item.attachments,
+                                                        &self.mail.reader_images,
+                                                        &p,
+                                                        paper_w,
+                                                        &mut att_action,
+                                                        &mut open_files,
+                                                        &mut reveal_files,
+                                                    );
+                                                    if do_scroll_attachments {
+                                                        resp.scroll_to_me(Some(egui::Align::TOP));
+                                                    }
+                                                }
+                                            });
                                         });
                                     });
                             });
@@ -1736,6 +2438,77 @@ impl App {
             },
         );
 
+        if jump_to_attachments {
+            self.mail.reader_images.scroll_to_attachments = true;
+            ctx.request_repaint();
+        }
+        if let Some(act) = att_action {
+            match act {
+                AttachmentAction::DownloadAndOpen(idx) => {
+                    if let Some(att) = item.attachments.get(idx).cloned() {
+                        self.mail.reader_images.start_single_attachment(
+                            ctx,
+                            account.clone(),
+                            physical_folder,
+                            raw.uid,
+                            idx,
+                            att,
+                            false,
+                            true,
+                            false,
+                        );
+                    }
+                }
+                AttachmentAction::DownloadAndReveal(idx) => {
+                    if let Some(att) = item.attachments.get(idx).cloned() {
+                        self.mail.reader_images.start_single_attachment(
+                            ctx,
+                            account.clone(),
+                            physical_folder,
+                            raw.uid,
+                            idx,
+                            att,
+                            false,
+                            false,
+                            true,
+                        );
+                    }
+                }
+                AttachmentAction::SaveAs(idx) => {
+                    if let Some(att) = item.attachments.get(idx).cloned() {
+                        self.mail.reader_images.start_single_attachment(
+                            ctx,
+                            account.clone(),
+                            physical_folder,
+                            raw.uid,
+                            idx,
+                            att,
+                            true,
+                            false,
+                            false,
+                        );
+                    }
+                }
+                AttachmentAction::SaveAll => {
+                    self.mail.reader_images.start_batch_attachments(
+                        ctx,
+                        account.clone(),
+                        physical_folder,
+                        raw.uid,
+                        item.attachments.clone(),
+                    );
+                }
+            }
+            ctx.request_repaint();
+        }
+        for path in open_files {
+            self.pending.push(Cmd::Open(path));
+            ctx.request_repaint();
+        }
+        for path in reveal_files {
+            self.pending.push(Cmd::Reveal(path));
+            ctx.request_repaint();
+        }
         if reply_clicked {
             self.open_mail_composer(Some(&raw));
             ctx.request_repaint();
@@ -1879,5 +2652,73 @@ mod tests {
         let del_a = rect_of("- 15");
         assert!(val_a.top() >= lbl_a.bottom() - 1.0 && del_a.top() >= val_a.bottom() - 1.0,
             "指标卡片内部必须纵向排列：{lbl_a:?} / {val_a:?} / {del_a:?}");
+    }
+
+    #[test]
+    fn renders_attachments_card_with_filenames_and_safe_actions() {
+        let ctx = egui::Context::default();
+        crate::theme::load_fonts(&ctx);
+        let p = ReaderPalette::of(false);
+        let cache = ImageCache::default();
+        let attachments = vec![
+            mail::Attachment {
+                filename: "安徽高速通行发票.pdf".into(),
+                mime: "application/pdf".into(),
+                size: 128 * 1024,
+                part: "2".into(),
+                content_id: None,
+            },
+            mail::Attachment {
+                filename: "电子票据.ofd".into(),
+                mime: "application/ofd".into(),
+                size: 42 * 1024,
+                part: "3".into(),
+                content_id: None,
+            },
+            mail::Attachment {
+                filename: "tool.exe".into(),
+                mime: "application/octet-stream".into(),
+                size: 1024,
+                part: "4".into(),
+                content_id: None,
+            },
+        ];
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(760.0, 680.0))),
+            ..Default::default()
+        };
+        let out = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let mut action = None;
+                let mut open_files = Vec::new();
+                let mut reveal_files = Vec::new();
+                render_attachments_card(
+                    ui,
+                    &attachments,
+                    &cache,
+                    &p,
+                    680.0,
+                    &mut action,
+                    &mut open_files,
+                    &mut reveal_files,
+                );
+            });
+        });
+        let texts: Vec<String> = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some(t.galley.text().to_string()),
+                _ => None,
+            })
+            .collect();
+        let has = |needle: &str| texts.iter().any(|t| t.contains(needle));
+        assert!(has("附件（3）"), "应显示附件总数：{texts:?}");
+        assert!(has("全部保存"), "多个附件时应显示全部保存按钮：{texts:?}");
+        assert!(has("安徽高速通行发票.pdf"), "应渲染 PDF 文件名：{texts:?}");
+        assert!(has("电子票据.ofd"), "应渲染 OFD 文件名：{texts:?}");
+        assert!(has("打开"), "普通文档附件应提供打开按钮：{texts:?}");
+        assert!(has("另存为"), "附件应提供另存为按钮：{texts:?}");
+        assert!(has("下载并定位"), "可执行附件应提供安全的下载并定位按钮：{texts:?}");
     }
 }

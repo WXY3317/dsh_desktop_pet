@@ -1,32 +1,156 @@
-//! 按 MIME 结构获取正文和日程，避免把图片、压缩包等附件下载到常驻进程。
-use super::{Account,Item,Parsed,parse_message,body_of,code_of,links_of,meeting_of};
-use imap_proto::{BodyStructure,MessageSection,SectionPath};
-use std::io::{Read,Write};
+//! 按 MIME 结构获取正文、日程与附件元信息，避免把图片、压缩包等附件二进制提前下载到常驻进程。
+use super::{Account, Attachment, Item, Parsed, body_of, code_of, links_of, meeting_of, parse_message};
+use imap_proto::{BodyStructure, ContentEncoding, MessageSection, SectionPath};
+use std::io::{Read, Write};
 
-fn parts(body:&BodyStructure<'_>,path:&mut Vec<u32>,out:&mut Vec<Vec<u32>>){
-    match body {
-        BodyStructure::Multipart{bodies,..}=>for (i,body) in bodies.iter().enumerate(){
-            path.push(i as u32+1);parts(body,path,out);path.pop();
-        },
-        BodyStructure::Text{common,..}|BodyStructure::Basic{common,..}=>{
-            let ty=&common.ty;
-            if ty.ty.eq_ignore_ascii_case("text") && ["plain","html","calendar"].iter().any(|sub|ty.subtype.eq_ignore_ascii_case(sub))
-                || ty.ty.eq_ignore_ascii_case("application") && ty.subtype.eq_ignore_ascii_case("ics") {
-                out.push(if path.is_empty(){vec![1]}else{path.clone()});
+fn bodystructure_filename(common: &imap_proto::BodyContentCommon<'_>) -> Option<String> {
+    if let Some(disp) = &common.disposition {
+        if let Some(params) = &disp.params {
+            if let Some(name) = super::extract_param_filename(params.iter().copied(), "filename") {
+                return Some(name);
             }
-        },
-        BodyStructure::Message{..}=>{},
+        }
+    }
+    if let Some(params) = &common.ty.params {
+        if let Some(name) = super::extract_param_filename(params.iter().copied(), "name") {
+            return Some(name);
+        }
+    }
+    None
+}
+
+fn estimated_decoded_size(other: &imap_proto::BodyContentSinglePart<'_>) -> u64 {
+    let octets = other.octets as u64;
+    match other.transfer_encoding {
+        ContentEncoding::Base64 => (octets * 3) / 4,
+        _ => octets,
     }
 }
 
-fn make_item(parsed:Parsed,fetch:&imap::types::Fetch,account:&Account)->Item{
+fn section_from_path(path: &[u32]) -> String {
+    if path.is_empty() {
+        "1".to_string()
+    } else {
+        path.iter().map(u32::to_string).collect::<Vec<_>>().join(".")
+    }
+}
+
+fn parts(
+    body: &BodyStructure<'_>,
+    path: &mut Vec<u32>,
+    out: &mut Vec<Vec<u32>>,
+    attachments: &mut Vec<(Attachment, bool)>,
+) {
+    match body {
+        BodyStructure::Multipart { bodies, .. } => {
+            for (i, sub) in bodies.iter().enumerate() {
+                path.push(i as u32 + 1);
+                parts(sub, path, out, attachments);
+                path.pop();
+            }
+        }
+        BodyStructure::Text { common, other, .. } => {
+            let ty = &common.ty;
+            let mime = format!("{}/{}", ty.ty.to_ascii_lowercase(), ty.subtype.to_ascii_lowercase());
+            let is_explicit_attachment = common
+                .disposition
+                .as_ref()
+                .is_some_and(|d| d.ty.eq_ignore_ascii_case("attachment"));
+            if ty.subtype.eq_ignore_ascii_case("calendar") {
+                out.push(if path.is_empty() { vec![1] } else { path.clone() });
+            } else if (ty.subtype.eq_ignore_ascii_case("plain") || ty.subtype.eq_ignore_ascii_case("html"))
+                && !is_explicit_attachment
+            {
+                out.push(if path.is_empty() { vec![1] } else { path.clone() });
+            } else if super::is_candidate_attachment(&mime, is_explicit_attachment) {
+                let filename = bodystructure_filename(common).unwrap_or_default();
+                let content_id = other.id.map(normalize_cid).filter(|id| !id.is_empty());
+                attachments.push((
+                    Attachment {
+                        filename,
+                        mime,
+                        size: estimated_decoded_size(other),
+                        part: section_from_path(path),
+                        content_id,
+                    },
+                    is_explicit_attachment,
+                ));
+            }
+        }
+        BodyStructure::Basic { common, other, .. } => {
+            let ty = &common.ty;
+            let mime = format!("{}/{}", ty.ty.to_ascii_lowercase(), ty.subtype.to_ascii_lowercase());
+            let is_explicit_attachment = common
+                .disposition
+                .as_ref()
+                .is_some_and(|d| d.ty.eq_ignore_ascii_case("attachment"));
+            if ty.ty.eq_ignore_ascii_case("application") && ty.subtype.eq_ignore_ascii_case("ics") {
+                out.push(if path.is_empty() { vec![1] } else { path.clone() });
+            } else if super::is_candidate_attachment(&mime, is_explicit_attachment) {
+                let filename = bodystructure_filename(common).unwrap_or_default();
+                let content_id = other.id.map(normalize_cid).filter(|id| !id.is_empty());
+                attachments.push((
+                    Attachment {
+                        filename,
+                        mime,
+                        size: estimated_decoded_size(other),
+                        part: section_from_path(path),
+                        content_id,
+                    },
+                    is_explicit_attachment,
+                ));
+            }
+        }
+        BodyStructure::Message { common, other, envelope, .. } => {
+            let is_explicit_attachment = common
+                .disposition
+                .as_ref()
+                .is_some_and(|d| d.ty.eq_ignore_ascii_case("attachment"));
+            let filename = bodystructure_filename(common)
+                .or_else(|| {
+                    envelope
+                        .subject
+                        .and_then(|raw| std::str::from_utf8(raw).ok())
+                        .map(super::decode_rfc2047_str)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| format!("{s}.eml"))
+                })
+                .unwrap_or_else(|| "forwarded.eml".to_string());
+            let content_id = other.id.map(normalize_cid).filter(|id| !id.is_empty());
+            attachments.push((
+                Attachment {
+                    filename,
+                    mime: "message/rfc822".to_string(),
+                    size: estimated_decoded_size(other),
+                    part: section_from_path(path),
+                    content_id,
+                },
+                is_explicit_attachment,
+            ));
+        }
+    }
+}
+
+fn make_item(parsed: Parsed, fetch: &imap::types::Fetch, account: &Account) -> Item {
     let uid = fetch.uid.unwrap_or(0);
     super::remember_reply_meta(&account.email, uid, &parsed.reply_addr, &parsed.message_id);
-    Item {received_unix: fetch.internal_date().map(|d|d.timestamp()), account:account.email.clone(),
-        from:if parsed.from.is_empty(){account.email.clone()}else{parsed.from.clone()},
-        subject:if parsed.subject.is_empty(){"（无主题）".into()}else{parsed.subject.clone()},
-        time:fetch.internal_date().map(|d|d.with_timezone(&chrono::Local).format("%m-%d %H:%M").to_string()).unwrap_or_default(),
-        code:code_of(&parsed),summary:body_of(&parsed).into(),html:parsed.html.clone().into(),links:links_of(&parsed),meeting:meeting_of(&parsed.calendar),uid}
+    Item {
+        received_unix: fetch.internal_date().map(|d| d.timestamp()),
+        account: account.email.clone(),
+        from: if parsed.from.is_empty() { account.email.clone() } else { parsed.from.clone() },
+        subject: if parsed.subject.is_empty() { "（无主题）".into() } else { parsed.subject.clone() },
+        time: fetch
+            .internal_date()
+            .map(|d| d.with_timezone(&chrono::Local).format("%m-%d %H:%M").to_string())
+            .unwrap_or_default(),
+        code: code_of(&parsed),
+        summary: body_of(&parsed).into(),
+        html: parsed.html.clone().into(),
+        links: links_of(&parsed),
+        attachments: parsed.attachments,
+        meeting: meeting_of(&parsed.calendar),
+        uid,
+    }
 }
 
 /// 服务器明确拒绝了这条命令（NO / BAD）：连接仍然同步，可以换一种方式读这封信。
@@ -52,7 +176,9 @@ pub(crate) fn item<S:Read+Write>(session:&mut imap::Session<S>,uid:u32,account:&
     };
     let Some(fetch)=fetched.iter().find(|f|f.uid==Some(uid))else{return Ok(None)};
     let Some(body)=fetch.bodystructure()else{return legacy(session,uid,account)};
-    let mut selected=Vec::new();parts(body,&mut Vec::new(),&mut selected);
+    let mut selected = Vec::new();
+    let mut attachment_candidates = Vec::new();
+    parts(body, &mut Vec::new(), &mut selected, &mut attachment_candidates);
     let Some(header)=fetch.header() else{return legacy(session,uid,account)};
     let mut parsed=parse_message(header);
     for path in selected {
@@ -72,6 +198,7 @@ pub(crate) fn item<S:Read+Write>(session:&mut imap::Session<S>,uid:u32,account:&
         parsed.emphasized.extend(part.emphasized);
     }
     if !parsed.text.trim().is_empty(){parsed.emphasized.clear();}
+    parsed.attachments = super::finalize_attachments(attachment_candidates, &parsed.html);
     Ok(Some(make_item(parsed,fetch,account)))
 }
 
@@ -79,16 +206,7 @@ const MAX_CID_IMAGE_OCTETS: u32 = 8 * 1024 * 1024;
 const MAX_CID_IMAGE_PARTS: usize = 16;
 
 pub(crate) fn normalize_cid(raw: &str) -> String {
-    let trimmed = raw.trim();
-    let stripped = trimmed
-        .strip_prefix("cid:")
-        .or_else(|| trimmed.strip_prefix("CID:"))
-        .unwrap_or(trimmed)
-        .trim()
-        .trim_start_matches('<')
-        .trim_end_matches('>')
-        .trim();
-    stripped.to_ascii_lowercase()
+    super::normalize_cid_str(raw)
 }
 
 fn image_parts(
@@ -206,6 +324,174 @@ pub(crate) fn fetch_cid_images(
     result
 }
 
+fn parse_section_path(section: &str) -> Option<Vec<u32>> {
+    let trimmed = section.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut out = Vec::new();
+    for seg in trimmed.split('.') {
+        let n = seg.parse::<u32>().ok()?;
+        if n == 0 {
+            return None;
+        }
+        out.push(n);
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+fn combine_mime_and_body(header: &[u8], body: &[u8]) -> Vec<u8> {
+    let mut raw = Vec::with_capacity(header.len() + body.len() + 4);
+    raw.extend_from_slice(header);
+    if header.ends_with(b"\r\n\r\n") || header.ends_with(b"\n\n") {
+        // 已包含头体分隔空行
+    } else if header.ends_with(b"\r\n") || header.ends_with(b"\n") {
+        raw.extend_from_slice(b"\r\n");
+    } else if !header.is_empty() {
+        raw.extend_from_slice(b"\r\n\r\n");
+    }
+    raw.extend_from_slice(body);
+    raw
+}
+
+fn fetch_full_raw_from_session<S: Read + Write>(
+    session: &mut imap::Session<S>,
+    uid: u32,
+) -> Result<Vec<u8>, String> {
+    let fetched = session
+        .uid_fetch(uid.to_string(), "(UID BODY.PEEK[HEADER] BODY.PEEK[TEXT])")
+        .map_err(|_| "下载邮件原文失败，请检查网络连接".to_string())?;
+    let matching = |f: &&imap::types::Fetch| f.uid == Some(uid) || f.uid.is_none();
+    let header = fetched
+        .iter()
+        .filter(matching)
+        .find_map(|f| f.header())
+        .ok_or_else(|| "未在邮箱中找到该邮件，请刷新列表".to_string())?;
+    let body = fetched
+        .iter()
+        .filter(matching)
+        .find_map(|f| f.text())
+        .unwrap_or_default();
+    Ok(combine_mime_and_body(header, body))
+}
+
+pub(crate) fn fetch_attachment_from_session<S: Read + Write>(
+    session: &mut imap::Session<S>,
+    uid: u32,
+    target: &Attachment,
+    cached_full_raw: &mut Option<Vec<u8>>,
+) -> Result<Vec<u8>, String> {
+    if uid == 0 {
+        return Err("邮件标识无效".into());
+    }
+    if target.size > super::MAX_ATTACHMENT_BYTES as u64 {
+        return Err(format!("附件「{}」超过 50 MB 下载上限", target.filename));
+    }
+
+    // 优先按 MIME 分段精确拉取，避免下载整封邮件及其他附件。
+    if let Some(path) = parse_section_path(&target.part) {
+        let section = path.iter().map(u32::to_string).collect::<Vec<_>>().join(".");
+        match session.uid_fetch(
+            uid.to_string(),
+            format!("(UID BODY.PEEK[{section}.MIME] BODY.PEEK[{section}])"),
+        ) {
+            Ok(fetched) => {
+                let matching = |f: &&imap::types::Fetch| f.uid == Some(uid) || f.uid.is_none();
+                let header = fetched
+                    .iter()
+                    .filter(matching)
+                    .find_map(|f| f.section(&SectionPath::Part(path.clone(), Some(MessageSection::Mime))));
+                let body_bytes = fetched
+                    .iter()
+                    .filter(matching)
+                    .find_map(|f| f.section(&SectionPath::Part(path.clone(), None)));
+                if let (Some(header), Some(body_bytes)) = (header, body_bytes) {
+                    let raw = combine_mime_and_body(header, body_bytes);
+                    if let Ok(parsed) = mailparse::parse_mail(&raw) {
+                        if let Ok(decoded) = parsed.get_body_raw() {
+                            if decoded.len() > super::MAX_ATTACHMENT_BYTES {
+                                return Err(format!("附件「{}」超过 50 MB 下载上限", target.filename));
+                            }
+                            return Ok(decoded);
+                        }
+                    }
+                }
+            }
+            Err(err) if rejected(&err) => {
+                // 服务器不支持分段拉取时回退整封原文提取
+            }
+            Err(_) => {
+                return Err("下载附件时连接中断，请重试".into());
+            }
+        }
+    }
+
+    // 兜底：部分服务器不支持 `x.MIME` 或单段附件无 `.MIME` 子段，拉取整封邮件定位附件。
+    if cached_full_raw.is_none() {
+        *cached_full_raw = Some(fetch_full_raw_from_session(session, uid)?);
+    }
+    let full_raw = cached_full_raw.as_deref().unwrap_or_default();
+    super::extract_attachment_bytes_from_raw(full_raw, target)
+}
+
+/// 按需下载单个附件的原始字节（Gmail 走 REST API，其余邮箱走 IMAP 分段拉取）。
+pub(crate) fn fetch_attachment(
+    account: &Account,
+    folder: crate::mail_manage::Folder,
+    uid: u32,
+    target: &Attachment,
+) -> Result<Vec<u8>, String> {
+    if uid == 0 {
+        return Err("邮件标识无效".into());
+    }
+    if account.provider == super::Provider::Gmail {
+        return crate::gmail_api::fetch_attachment(account, folder, uid, target);
+    }
+    let password = super::secrets::load(&account.credential_key())?;
+    let mut session = super::net::connect(account, &password)?;
+    let mailbox = if folder == crate::mail_manage::Folder::Trash {
+        crate::mail_manage::find_trash(&mut session)?
+    } else {
+        "INBOX".to_string()
+    };
+    session.examine(&mailbox).map_err(|_| "无法打开邮件文件夹".to_string())?;
+    let mut cached_full = None;
+    let result = fetch_attachment_from_session(&mut session, uid, target, &mut cached_full);
+    let _ = session.logout();
+    result
+}
+
+/// 单次连接批量下载一封邮件中的多个附件（用于「全部保存」）。
+pub(crate) fn fetch_attachments_batch(
+    account: &Account,
+    folder: crate::mail_manage::Folder,
+    uid: u32,
+    targets: &[Attachment],
+) -> Result<Vec<(String, Vec<u8>)>, String> {
+    if uid == 0 || targets.is_empty() {
+        return Ok(Vec::new());
+    }
+    if account.provider == super::Provider::Gmail {
+        return crate::gmail_api::fetch_attachments_batch(account, folder, uid, targets);
+    }
+    let password = super::secrets::load(&account.credential_key())?;
+    let mut session = super::net::connect(account, &password)?;
+    let mailbox = if folder == crate::mail_manage::Folder::Trash {
+        crate::mail_manage::find_trash(&mut session)?
+    } else {
+        "INBOX".to_string()
+    };
+    session.examine(&mailbox).map_err(|_| "无法打开邮件文件夹".to_string())?;
+    let mut cached_full = None;
+    let mut out = Vec::with_capacity(targets.len());
+    for target in targets {
+        let bytes = fetch_attachment_from_session(&mut session, uid, target, &mut cached_full)?;
+        out.push((target.filename.clone(), bytes));
+    }
+    let _ = session.logout();
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -319,6 +605,85 @@ mod tests {
         assert!(!map.contains_key("huge@bank.cn"));
         let commands = String::from_utf8(output.lock().unwrap().clone()).unwrap();
         assert!(commands.contains("BODY.PEEK[2.MIME]") && !commands.contains("BODY.PEEK[3"));
+    }
+
+    #[test]
+    fn bodystructure_extracts_chinese_invoice_attachments_without_downloading_bodies() {
+        use base64::Engine;
+        let utf8_pdf = base64::engine::general_purpose::STANDARD.encode("安徽高速通行发票.pdf".as_bytes());
+        let gbk_xml = base64::engine::general_purpose::STANDARD.encode([0xB7, 0xA2, 0xC6, 0xB1, b'.', b'x', b'm', b'l']);
+        let header = "From: 安徽省高速公路联网运营有限公司 <etc@anhui.cn>\r\nSubject: 【皖AAS7077】安徽高速通行发票\r\nContent-Type: multipart/mixed; boundary=x\r\n\r\n";
+        let body = "【皖AAS7077】安徽高速通行发票，敬请查阅! 详情见附件。";
+        let mime = "Content-Type: text/plain; charset=utf-8\r\n\r\n";
+        let structure = format!(
+            r#"(("TEXT" "PLAIN" ("CHARSET" "UTF-8") NIL NIL "7BIT" 80 1)("APPLICATION" "PDF" ("NAME" "=?UTF-8?B?{utf8_pdf}?=") NIL NIL "BASE64" 40000 NIL ("ATTACHMENT" ("FILENAME" "=?UTF-8?B?{utf8_pdf}?=")) NIL)("APPLICATION" "OCTET-STREAM" NIL NIL NIL "BASE64" 20000 NIL ("ATTACHMENT" ("FILENAME*0*" "UTF-8''%E5%AE%89%E5%BE%BD" "FILENAME*1*" "%E5%8F%91%E7%A5%A8.ofd")) NIL)("TEXT" "XML" ("NAME" "=?GBK?B?{gbk_xml}?=") NIL NIL "BASE64" 4000 10 NIL NIL NIL) "MIXED")"#
+        );
+        let reply = format!(
+            "* 1 FETCH (UID 42 BODYSTRUCTURE {structure} BODY[HEADER] {})\r\na2 OK fetch\r\n* 1 FETCH (UID 42 BODY[1.MIME] {} BODY[1] {})\r\na3 OK fetch\r\n",
+            literal(header),
+            literal(mime),
+            literal(body)
+        );
+        let (item, commands) = run(reply);
+        assert_eq!(item.attachments.len(), 3);
+        assert_eq!(item.attachments[0].filename, "安徽高速通行发票.pdf");
+        assert_eq!(item.attachments[0].mime, "application/pdf");
+        assert_eq!(item.attachments[0].part, "2");
+        assert_eq!(item.attachments[0].size, 30_000);
+        assert_eq!(item.attachments[1].filename, "安徽发票.ofd");
+        assert_eq!(item.attachments[1].part, "3");
+        assert_eq!(item.attachments[2].filename, "发票.xml");
+        assert_eq!(item.attachments[2].part, "4");
+        assert!(
+            !commands.contains("BODY.PEEK[2]")
+                && !commands.contains("BODY.PEEK[3]")
+                && !commands.contains("BODY.PEEK[4]"),
+            "同步收信阶段不能提前下载附件二进制"
+        );
+    }
+
+    #[test]
+    fn on_demand_attachment_fetch_downloads_single_part_and_falls_back_on_rejection() {
+        use base64::Engine;
+        let payload = b"%PDF-1.4 highway-invoice-content";
+        let b64 = base64::engine::general_purpose::STANDARD.encode(payload);
+        let att = Attachment {
+            filename: "发票.pdf".into(),
+            mime: "application/pdf".into(),
+            size: payload.len() as u64,
+            part: "2".into(),
+            content_id: None,
+        };
+
+        // 1) 正常分段快速拉取路径
+        let mime = "Content-Type: application/pdf\r\nContent-Transfer-Encoding: base64\r\n\r\n";
+        let reply = format!(
+            "* 1 FETCH (UID 42 BODY[2.MIME] {} BODY[2] {})\r\na2 OK fetch\r\n",
+            literal(mime),
+            literal(&b64)
+        );
+        let (mut session, output) = wire(&reply);
+        let mut cache = None;
+        let got = fetch_attachment_from_session(&mut session, 42, &att, &mut cache).unwrap();
+        assert_eq!(got, payload);
+        let commands = String::from_utf8(output.lock().unwrap().clone()).unwrap();
+        assert!(commands.contains("BODY.PEEK[2.MIME] BODY.PEEK[2]"));
+        assert!(!commands.contains("BODY.PEEK[TEXT]"));
+
+        // 2) 服务器拒绝分段拉取时回退整封原文提取
+        let full_hdr = "From: a@b.c\r\nSubject: inv\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=B\r\n\r\n";
+        let full_body = format!(
+            "--B\r\nContent-Type: text/plain\r\n\r\nhi\r\n--B\r\nContent-Type: application/pdf; name=\"inv.pdf\"\r\nContent-Transfer-Encoding: base64\r\n\r\n{b64}\r\n--B--\r\n"
+        );
+        let fallback_reply = format!(
+            "a2 NO unsupported section\r\n* 1 FETCH (UID 42 BODY[HEADER] {} BODY[TEXT] {})\r\na3 OK fetch\r\n",
+            literal(full_hdr),
+            literal(&full_body)
+        );
+        let (mut session, _) = wire(&fallback_reply);
+        let mut cache = None;
+        let got = fetch_attachment_from_session(&mut session, 42, &att, &mut cache).unwrap();
+        assert_eq!(got, payload);
     }
 
     #[test]

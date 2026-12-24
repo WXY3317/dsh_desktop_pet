@@ -280,6 +280,22 @@ impl Status {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Attachment {
+    /// 展示用文件名（已解码 RFC 2047 / RFC 2231）。
+    pub filename: String,
+    /// 小写 MIME 类型，如 `"application/pdf"`、`"application/zip"`、`"image/png"`。
+    pub mime: String,
+    /// 估算或实际解码后的字节大小（未知时为 0）。
+    pub size: u64,
+    /// MIME 分段路径（如 `"2"`、`"1.2"`），点开/保存时按需拉取该段。
+    pub part: String,
+    /// 可选 Content-ID（已去除尖括号并小写）。
+    pub content_id: Option<String>,
+}
+
+pub const MAX_ATTACHMENT_BYTES: usize = 50 * 1024 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Item {
     pub account: String,
     pub from: String,
@@ -295,6 +311,8 @@ pub struct Item {
     /// `summary` 只作为纯文本邮件的兜底，两者都只在内存中保存。
     pub html: std::sync::Arc<str>,
     pub links: Vec<Link>,
+    /// 附件元信息列表（仅元数据，正文收信阶段不提前下载二进制内容）。
+    pub attachments: Vec<Attachment>,
     /// 会议邀请（来自 .ics / text/calendar），没有就是 `None`。
     pub meeting: Option<Meeting>,
     pub uid: u32,
@@ -382,6 +400,8 @@ pub struct Parsed {
     /// text/calendar 正文（.ics 原文，没有则空）。
     pub calendar: String,
     pub emphasized: Vec<String>,
+    /// 附件元信息列表（已在解析阶段过滤正文已内嵌引用的 cid 图片）。
+    pub attachments: Vec<Attachment>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -466,30 +486,543 @@ fn display_addr(raw: &str) -> String {
         .unwrap_or_else(|| raw.trim().trim_matches('"').to_string())
 }
 
-fn collect(mail: &mailparse::ParsedMail, plain: &mut String, html: &mut String, calendar: &mut String) {
+/// 规范化 Content-ID（去除 `cid:`、尖括号与首尾空白，并转为小写）。
+pub(crate) fn normalize_cid_str(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let stripped = trimmed
+        .strip_prefix("cid:")
+        .or_else(|| trimmed.strip_prefix("CID:"))
+        .unwrap_or(trimmed)
+        .trim()
+        .trim_start_matches('<')
+        .trim_end_matches('>')
+        .trim();
+    stripped.to_ascii_lowercase()
+}
+
+/// 提取 HTML 正文中通过 `cid:` 引用的所有内嵌资源 ID。
+pub(crate) fn html_referenced_cids(html: &str) -> std::collections::HashSet<String> {
+    let mut out = std::collections::HashSet::new();
+    let bytes = html.as_bytes();
+    let mut i = 0usize;
+    while i + 4 <= bytes.len() {
+        if bytes[i..i + 4].eq_ignore_ascii_case(b"cid:") {
+            let start = i + 4;
+            let mut end = start;
+            while end < bytes.len()
+                && !matches!(
+                    bytes[end],
+                    b'"' | b'\'' | b' ' | b'\t' | b'\r' | b'\n' | b'>' | b'<' | b')' | b'('
+                )
+            {
+                end += 1;
+            }
+            if end > start {
+                let raw = &html[start..end];
+                let decoded = crate::mail_format::decode(raw);
+                let norm = normalize_cid_str(&decoded);
+                if !norm.is_empty() {
+                    out.insert(norm);
+                }
+            }
+            i = end;
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+fn percent_decode_bytes(input: &str) -> Vec<u8> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(val) = u8::from_str_radix(hex, 16) {
+                    out.push(val);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    out
+}
+
+/// 反转义 IMAP quoted-string 中可能残留的 `\"` / `\\`。
+fn unescape_imap_quoted(raw: &str) -> String {
+    if !raw.contains('\\') {
+        return raw.to_string();
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            if let Some(next) = chars.next() {
+                out.push(next);
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// 使用 `mailparse` 解码 RFC 2047 编码词（支持 UTF-8 / GBK / GB18030 / GB2312 等常见中文字符集）。
+pub(crate) fn decode_rfc2047_str(raw: &str) -> String {
+    let unescaped = unescape_imap_quoted(raw.trim().trim_matches('"'));
+    if !unescaped.contains("=?") {
+        return unescaped.trim().to_string();
+    }
+    // 部分发信端会把两个连续编码词直接拼在一起（`?==?`），补一个空格以便 RFC 2047 正确衔接。
+    let normalized = unescaped.replace("?==?", "?= =?");
+    let synthetic = format!("X-Name: {normalized}\r\n");
+    if let Ok((hdr, _)) = mailparse::parse_header(synthetic.as_bytes()) {
+        let decoded = hdr.get_value();
+        let trimmed = decoded.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    unescaped.trim().to_string()
+}
+
+/// 使用指定字符集将字节序列解码为 UTF-8（复用 `mailparse` 内置字符集表，无需额外依赖）。
+fn decode_bytes_with_charset(bytes: &[u8], charset: &str) -> String {
+    let cs = charset.trim();
+    if cs.is_empty() || cs.eq_ignore_ascii_case("utf-8") || cs.eq_ignore_ascii_case("utf8") {
+        if let Ok(s) = std::str::from_utf8(bytes) {
+            return s.to_string();
+        }
+    }
+    if !cs.is_empty() && cs.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')) {
+        use base64::Engine;
+        let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+        let synthetic = format!("X-Name: =?{cs}?B?{b64}?=\r\n");
+        if let Ok((hdr, _)) = mailparse::parse_header(synthetic.as_bytes()) {
+            let val = hdr.get_value();
+            if !val.is_empty() {
+                return val;
+            }
+        }
+    }
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+/// 解码单个 RFC 2231 扩展值（如 `UTF-8''%E5%8F%91%E7%A5%A8.pdf` 或 `GBK''...`）。
+fn decode_rfc2231_single(raw: &str) -> String {
+    let cleaned = unescape_imap_quoted(raw.trim().trim_matches('"'));
+    if let Some((charset, rest)) = cleaned.split_once('\'') {
+        if let Some((_lang, encoded)) = rest.split_once('\'') {
+            let bytes = percent_decode_bytes(encoded);
+            return decode_bytes_with_charset(&bytes, charset).trim().to_string();
+        }
+    }
+    decode_rfc2047_str(&cleaned)
+}
+
+/// 从 MIME 参数列表（兼容 IMAP `BODYSTRUCTURE` 参数与 `mailparse` 参数表）提取并解码 `filename` 或 `name`。
+pub(crate) fn extract_param_filename<'a>(
+    params: impl IntoIterator<Item = (&'a str, &'a str)>,
+    base: &str,
+) -> Option<String> {
+    let base_lower = base.to_ascii_lowercase();
+    let star_key = format!("{base_lower}*");
+    let prefix = format!("{base_lower}*");
+
+    let mut plain: Option<String> = None;
+    let mut single_ext: Option<String> = None;
+    let mut parts: Vec<(usize, bool, String)> = Vec::new();
+
+    for (k, v) in params {
+        let kl = k.trim().to_ascii_lowercase();
+        if kl == base_lower {
+            plain = Some(v.to_string());
+        } else if kl == star_key {
+            single_ext = Some(v.to_string());
+        } else if let Some(rest) = kl.strip_prefix(&prefix) {
+            let (num_str, is_ext) = match rest.strip_suffix('*') {
+                Some(n) => (n, true),
+                None => (rest, false),
+            };
+            if let Ok(idx) = num_str.parse::<usize>() {
+                parts.push((idx, is_ext, v.to_string()));
+            }
+        }
+    }
+
+    // 1) 单段 RFC 2231 (`filename*=UTF-8''...`)
+    if let Some(val) = single_ext {
+        let decoded = decode_rfc2231_single(&val);
+        if !decoded.is_empty() {
+            return Some(decoded);
+        }
+    }
+
+    // 2) 分段 RFC 2231 (`filename*0*=...; filename*1*=...` 或 `filename*0=...; filename*1=...`)
+    if !parts.is_empty() {
+        parts.sort_by_key(|(idx, _, _)| *idx);
+        let first_is_ext = parts.first().is_some_and(|(_, ext, _)| *ext);
+        if first_is_ext {
+            let mut charset = String::new();
+            let mut assembled = Vec::new();
+            for (pos, (_, is_ext, val)) in parts.into_iter().enumerate() {
+                let cleaned = unescape_imap_quoted(val.trim().trim_matches('"'));
+                let slice = if pos == 0 {
+                    if let Some((cs, rest)) = cleaned.split_once('\'') {
+                        if let Some((_lang, tail)) = rest.split_once('\'') {
+                            charset = cs.to_string();
+                            tail.to_string()
+                        } else {
+                            cleaned
+                        }
+                    } else {
+                        cleaned
+                    }
+                } else {
+                    cleaned
+                };
+                if is_ext {
+                    assembled.extend_from_slice(&percent_decode_bytes(&slice));
+                } else {
+                    assembled.extend_from_slice(slice.as_bytes());
+                }
+            }
+            let decoded = decode_bytes_with_charset(&assembled, &charset).trim().to_string();
+            if !decoded.is_empty() {
+                return Some(decoded);
+            }
+        } else {
+            let joined: String = parts
+                .into_iter()
+                .map(|(_, _, val)| unescape_imap_quoted(val.trim().trim_matches('"')))
+                .collect();
+            let decoded = decode_rfc2047_str(&joined);
+            if !decoded.is_empty() {
+                return Some(decoded);
+            }
+        }
+    }
+
+    // 3) 常规参数 (`filename="..."` 或 RFC 2047 编码)
+    if let Some(val) = plain {
+        let decoded = decode_rfc2047_str(&val);
+        if !decoded.is_empty() {
+            return Some(decoded);
+        }
+    }
+    None
+}
+
+/// 根据 MIME 类型为缺少文件名的附件生成兜底名称。
+pub(crate) fn fallback_attachment_filename(mime: &str, index: usize) -> String {
+    let ext = match mime.to_ascii_lowercase().as_str() {
+        "application/pdf" => "pdf",
+        "application/ofd" => "ofd",
+        "application/zip" | "application/x-zip-compressed" => "zip",
+        "application/x-rar-compressed" | "application/vnd.rar" => "rar",
+        "application/x-7z-compressed" => "7z",
+        "application/gzip" | "application/x-gzip" => "gz",
+        "application/xml" | "text/xml" => "xml",
+        "text/csv" => "csv",
+        "text/plain" => "txt",
+        "text/html" => "html",
+        "application/msword" => "doc",
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document" => "docx",
+        "application/vnd.ms-excel" => "xls",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" => "xlsx",
+        "application/vnd.ms-powerpoint" => "ppt",
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation" => "pptx",
+        "image/png" => "png",
+        "image/jpeg" | "image/jpg" => "jpg",
+        "image/gif" => "gif",
+        "image/webp" => "webp",
+        "image/svg+xml" => "svg",
+        "image/bmp" => "bmp",
+        "message/rfc822" => "eml",
+        "audio/mpeg" => "mp3",
+        "video/mp4" => "mp4",
+        _ => "bin",
+    };
+    if index <= 1 {
+        format!("附件.{ext}")
+    } else {
+        format!("附件-{index}.{ext}")
+    }
+}
+
+/// 清理附件文件名，防止目录穿越与 Windows 非法字符/保留设备名。
+pub fn sanitize_filename(raw: &str) -> String {
+    let base = raw
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(raw)
+        .trim();
+    let mut cleaned = String::with_capacity(base.len());
+    for c in base.chars() {
+        if c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') {
+            cleaned.push('_');
+        } else {
+            cleaned.push(c);
+        }
+    }
+    let mut name = cleaned.trim().trim_end_matches(['.', ' ']).to_string();
+    if name.is_empty() || name == "." || name == ".." {
+        return "attachment".to_string();
+    }
+    // 限制文件名总长度，尽量保留扩展名，避免触发 Windows MAX_PATH 问题。
+    if name.chars().count() > 140 {
+        if let Some((stem, ext)) = name.rsplit_once('.') {
+            if !ext.is_empty() && ext.chars().count() <= 16 {
+                let keep = 140usize.saturating_sub(ext.chars().count() + 1);
+                let short_stem: String = stem.chars().take(keep).collect();
+                name = format!("{short_stem}.{ext}");
+            } else {
+                name = name.chars().take(140).collect();
+            }
+        } else {
+            name = name.chars().take(140).collect();
+        }
+    }
+    let stem_upper = name
+        .split('.')
+        .next()
+        .unwrap_or(&name)
+        .to_ascii_uppercase();
+    if matches!(
+        stem_upper.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL"
+            | "COM1" | "COM2" | "COM3" | "COM4" | "COM5" | "COM6" | "COM7" | "COM8" | "COM9"
+            | "LPT1" | "LPT2" | "LPT3" | "LPT4" | "LPT5" | "LPT6" | "LPT7" | "LPT8" | "LPT9"
+    ) {
+        name.insert(0, '_');
+    }
+    name
+}
+
+/// 判断附件扩展名是否属于可执行/脚本类高危文件（点击时仅下载并定位到文件夹，不直接执行）。
+pub fn is_executable_attachment(filename: &str) -> bool {
+    let Some(ext) = filename.rsplit_once('.').map(|(_, e)| e.trim().to_ascii_lowercase()) else {
+        return false;
+    };
+    matches!(
+        ext.as_str(),
+        "exe" | "bat" | "cmd" | "com" | "msi" | "msp" | "ps1" | "psm1"
+            | "vbs" | "vbe" | "js" | "jse" | "wsf" | "wsh" | "scr"
+            | "hta" | "lnk" | "reg" | "pif" | "dll" | "cpl" | "jar" | "sh"
+    )
+}
+
+/// 格式化附件字节大小（如 `128 KB`、`2.4 MB`）。
+pub fn format_attachment_size(bytes: u64) -> String {
+    if bytes == 0 {
+        return "未知大小".into();
+    }
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b < KB {
+        format!("{bytes} B")
+    } else if b < MB {
+        format!("{:.1} KB", b / KB)
+    } else if b < GB {
+        format!("{:.2} MB", b / MB)
+    } else {
+        format!("{:.2} GB", b / GB)
+    }
+}
+
+/// 判断单个 MIME 部分是否应作为附件展示（含过滤规则）。
+pub(crate) fn is_candidate_attachment(mime: &str, is_explicit_attachment: bool) -> bool {
+    let lower = mime.to_ascii_lowercase();
+    if lower.starts_with("multipart/") {
+        return false;
+    }
+    if matches!(
+        lower.as_str(),
+        "application/pkcs7-signature"
+            | "application/x-pkcs7-signature"
+            | "application/pgp-signature"
+    ) {
+        return false;
+    }
+    if lower == "text/plain" || lower == "text/html" {
+        return is_explicit_attachment;
+    }
+    if lower == "text/calendar" || lower == "application/ics" {
+        return false;
+    }
+    true
+}
+
+/// 结合 HTML 正文引用的 `cid:` 集合过滤候选附件：
+/// 正文已通过 `<img src="cid:...">` 内嵌显示的非显式附件图片不再重复列在附件栏。
+pub(crate) fn finalize_attachments(
+    candidates: Vec<(Attachment, bool)>,
+    html: &str,
+) -> Vec<Attachment> {
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+    let referenced = html_referenced_cids(html);
+    let mut out = Vec::with_capacity(candidates.len());
+    for (mut att, is_explicit_attachment) in candidates {
+        if !is_explicit_attachment
+            && att.mime.starts_with("image/")
+            && att.content_id.as_ref().is_some_and(|cid| referenced.contains(cid))
+        {
+            continue;
+        }
+        if att.filename.trim().is_empty() {
+            att.filename = fallback_attachment_filename(&att.mime, out.len() + 1);
+        }
+        out.push(att);
+    }
+    out
+}
+
+fn part_section_str(path: &[u32]) -> String {
+    if path.is_empty() {
+        "1".to_string()
+    } else {
+        path.iter().map(u32::to_string).collect::<Vec<_>>().join(".")
+    }
+}
+
+fn mailparse_attachment_name(part: &mailparse::ParsedMail) -> Option<String> {
+    let disp = part.get_content_disposition();
+    if let Some(name) = extract_param_filename(
+        disp.params.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+        "filename",
+    ) {
+        return Some(name);
+    }
+    extract_param_filename(
+        part.ctype.params.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+        "name",
+    )
+}
+
+fn collect(
+    mail: &mailparse::ParsedMail,
+    path: &mut Vec<u32>,
+    plain: &mut String,
+    html: &mut String,
+    calendar: &mut String,
+    attachments: &mut Vec<(Attachment, bool)>,
+) {
     if mail.subparts.is_empty() {
         let ct = mail.ctype.mimetype.to_ascii_lowercase();
-        if ct == "text/plain" {
-            if let Ok(body) = mail.get_body() {
-                plain.push_str(&body);
-                plain.push('\n');
-            }
-        } else if ct == "text/html" {
-            if let Ok(body) = mail.get_body() {
-                html.push_str(&body);
-                html.push('\n');
-            }
-        } else if ct == "text/calendar" || ct == "application/ics" {
+        let disp = mail.get_content_disposition();
+        let is_explicit_attachment = disp.disposition == mailparse::DispositionType::Attachment;
+
+        if ct == "text/calendar" || ct == "application/ics" {
             if let Ok(body) = mail.get_body() {
                 calendar.push_str(&body);
                 calendar.push('\n');
             }
+            return;
+        }
+        if ct == "text/plain" && !is_explicit_attachment {
+            if let Ok(body) = mail.get_body() {
+                plain.push_str(&body);
+                plain.push('\n');
+            }
+            return;
+        }
+        if ct == "text/html" && !is_explicit_attachment {
+            if let Ok(body) = mail.get_body() {
+                html.push_str(&body);
+                html.push('\n');
+            }
+            return;
+        }
+        if is_candidate_attachment(&ct, is_explicit_attachment) {
+            let filename = mailparse_attachment_name(mail).unwrap_or_default();
+            let content_id = mail
+                .headers
+                .iter()
+                .find(|h| h.get_key().eq_ignore_ascii_case("Content-ID"))
+                .map(|h| normalize_cid_str(&h.get_value()))
+                .filter(|s| !s.is_empty());
+            let size = mail
+                .get_body_raw()
+                .map(|b| b.len() as u64)
+                .unwrap_or(0);
+            attachments.push((
+                Attachment {
+                    filename,
+                    mime: ct,
+                    size,
+                    part: part_section_str(path),
+                    content_id,
+                },
+                is_explicit_attachment,
+            ));
         }
     } else {
-        for part in &mail.subparts {
-            collect(part, plain, html, calendar);
+        for (i, part) in mail.subparts.iter().enumerate() {
+            path.push(i as u32 + 1);
+            collect(part, path, plain, html, calendar, attachments);
+            path.pop();
         }
     }
+}
+
+/// 从完整 RFC 822 原始邮件中按分段路径（或文件名/类型兜底）提取附件解码后的原始字节。
+pub(crate) fn extract_attachment_bytes_from_raw(raw: &[u8], target: &Attachment) -> Result<Vec<u8>, String> {
+    let parsed = mailparse::parse_mail(raw).map_err(|_| "解析邮件附件结构失败".to_string())?;
+    fn walk<'a>(
+        mail: &'a mailparse::ParsedMail<'a>,
+        path: &mut Vec<u32>,
+        out: &mut Vec<(String, &'a mailparse::ParsedMail<'a>)>,
+    ) {
+        if mail.subparts.is_empty() {
+            out.push((part_section_str(path), mail));
+        } else {
+            for (i, sub) in mail.subparts.iter().enumerate() {
+                path.push(i as u32 + 1);
+                walk(sub, path, out);
+                path.pop();
+            }
+        }
+    }
+    let mut leaves = Vec::new();
+    walk(&parsed, &mut Vec::new(), &mut leaves);
+
+    let chosen = leaves
+        .iter()
+        .find(|(sec, _)| !target.part.is_empty() && sec == &target.part)
+        .or_else(|| {
+            leaves.iter().find(|(_, part)| {
+                let name = mailparse_attachment_name(part).unwrap_or_default();
+                !name.is_empty()
+                    && name.eq_ignore_ascii_case(&target.filename)
+                    && (target.mime.is_empty()
+                        || part.ctype.mimetype.eq_ignore_ascii_case(&target.mime))
+            })
+        })
+        .or_else(|| {
+            leaves.iter().find(|(_, part)| {
+                let name = mailparse_attachment_name(part).unwrap_or_default();
+                !name.is_empty() && name.eq_ignore_ascii_case(&target.filename)
+            })
+        })
+        .map(|(_, part)| *part)
+        .ok_or_else(|| format!("未在邮件中找到附件「{}」", target.filename))?;
+
+    let bytes = chosen
+        .get_body_raw()
+        .map_err(|_| format!("解码附件「{}」失败", target.filename))?;
+    if bytes.len() > MAX_ATTACHMENT_BYTES {
+        return Err(format!("附件「{}」超过 50 MB 大小上限", target.filename));
+    }
+    Ok(bytes)
 }
 
 /// 解析一封原始邮件（头部 + 正文），只保留界面上要用的字段。
@@ -504,6 +1037,7 @@ pub fn parse_message(raw: &[u8]) -> Parsed {
             html: String::new(),
             calendar: String::new(),
             emphasized: Vec::new(),
+            attachments: Vec::new(),
         };
     };
     let subject = header(&mail, "Subject");
@@ -513,13 +1047,15 @@ pub fn parse_message(raw: &[u8]) -> Parsed {
     let reply_addr = if !reply_to.is_empty() { reply_to } else { extract_email_addr(&raw_from) };
     let message_id = header(&mail, "Message-ID");
     let (mut plain, mut html, mut calendar) = (String::new(), String::new(), String::new());
-    collect(&mail, &mut plain, &mut html, &mut calendar);
+    let mut candidates = Vec::new();
+    collect(&mail, &mut Vec::new(), &mut plain, &mut html, &mut calendar, &mut candidates);
+    let attachments = finalize_attachments(candidates, &html);
     let emphasized = if plain.trim().is_empty() {
         otp::emphasized(&html)
     } else {
         Vec::new()
     };
-    Parsed { from, reply_addr, message_id, subject, text: plain, html, calendar, emphasized }
+    Parsed { from, reply_addr, message_id, subject, text: plain, html, calendar, emphasized, attachments }
 }
 
 /// 优先纯文本；HTML 原文另外保留给阅读界面排版。
@@ -1863,6 +2399,99 @@ END:VCALENDAR\r\n";
         let m = meeting_of(&parsed.calendar).unwrap();
         assert_eq!(m.title, "产品评审会");
         assert_eq!(summary_of(&parsed), "会议邀请见附件");
+    }
+
+    #[test]
+    fn parses_chinese_invoice_attachments_rfc2047_and_rfc2231() {
+        use base64::Engine;
+        let pdf_bytes = b"%PDF-1.4\nfake-invoice-pdf";
+        let ofd_bytes = b"PK\x03\x04fake-ofd-invoice";
+        let xml_bytes = b"<EInvoice><Amount>58.50</Amount></EInvoice>";
+        let pdf_b64 = base64::engine::general_purpose::STANDARD.encode(pdf_bytes);
+        let ofd_b64 = base64::engine::general_purpose::STANDARD.encode(ofd_bytes);
+        let xml_b64 = base64::engine::general_purpose::STANDARD.encode(xml_bytes);
+        // UTF-8 Base64 for "安徽高速通行发票.pdf"
+        let utf8_pdf_name = base64::engine::general_purpose::STANDARD.encode("安徽高速通行发票.pdf".as_bytes());
+        // GBK bytes for "发票.xml" -> 0xB7 0xA2 0xC6 0xB1 ".xml"
+        let gbk_xml_name = base64::engine::general_purpose::STANDARD.encode([0xB7, 0xA2, 0xC6, 0xB1, b'.', b'x', b'm', b'l']);
+
+        let raw = format!(
+            "From: 安徽省高速公路联网运营有限公司 <invoice@anhui.cn>\r\n\
+Subject: 【皖AAS7077】安徽高速通行发票\r\n\
+MIME-Version: 1.0\r\n\
+Content-Type: multipart/mixed; boundary=INV\r\n\r\n\
+--INV\r\n\
+Content-Type: text/plain; charset=utf-8\r\n\r\n\
+详情见附件。\r\n\
+--INV\r\n\
+Content-Type: application/pdf; name=\"=?UTF-8?B?{utf8_pdf_name}?=\"\r\n\
+Content-Disposition: attachment; filename=\"=?UTF-8?B?{utf8_pdf_name}?=\"\r\n\
+Content-Transfer-Encoding: base64\r\n\r\n\
+{pdf_b64}\r\n\
+--INV\r\n\
+Content-Type: application/octet-stream\r\n\
+Content-Disposition: attachment; filename*0*=UTF-8''%E5%AE%89%E5%BE%BD%E9%AB%98%E9%80%9F; filename*1*=%E7%A5%A8%E6%8D%AE.ofd\r\n\
+Content-Transfer-Encoding: base64\r\n\r\n\
+{ofd_b64}\r\n\
+--INV\r\n\
+Content-Type: text/xml; name=\"=?GBK?B?{gbk_xml_name}?=\"\r\n\
+Content-Transfer-Encoding: base64\r\n\r\n\
+{xml_b64}\r\n\
+--INV--\r\n"
+        );
+        let parsed = parse_message(raw.as_bytes());
+        assert_eq!(body_of(&parsed), "详情见附件。");
+        assert_eq!(parsed.attachments.len(), 3);
+        assert_eq!(parsed.attachments[0].filename, "安徽高速通行发票.pdf");
+        assert_eq!(parsed.attachments[0].mime, "application/pdf");
+        assert_eq!(parsed.attachments[0].part, "2");
+        assert_eq!(parsed.attachments[0].size, pdf_bytes.len() as u64);
+
+        assert_eq!(parsed.attachments[1].filename, "安徽高速票据.ofd");
+        assert_eq!(parsed.attachments[1].part, "3");
+        assert_eq!(parsed.attachments[1].size, ofd_bytes.len() as u64);
+
+        assert_eq!(parsed.attachments[2].filename, "发票.xml");
+        assert_eq!(parsed.attachments[2].mime, "text/xml");
+        assert_eq!(parsed.attachments[2].part, "4");
+
+        assert_eq!(extract_attachment_bytes_from_raw(raw.as_bytes(), &parsed.attachments[0]).unwrap(), pdf_bytes);
+        assert_eq!(extract_attachment_bytes_from_raw(raw.as_bytes(), &parsed.attachments[1]).unwrap(), ofd_bytes);
+        assert_eq!(extract_attachment_bytes_from_raw(raw.as_bytes(), &parsed.attachments[2]).unwrap(), xml_bytes);
+    }
+
+    #[test]
+    fn filters_inline_cid_images_but_keeps_real_attachments_and_text_attachments() {
+        use base64::Engine;
+        let b64 = base64::engine::general_purpose::STANDARD.encode(b"imgdata");
+        let raw = format!(
+            "From: a@b.c\r\nSubject: mixed\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=MIX\r\n\r\n\
+--MIX\r\nContent-Type: multipart/related; boundary=REL\r\n\r\n\
+--REL\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<p>正文</p><img src=\"cid:logo@site.cn\">\r\n\
+--REL\r\nContent-Type: image/png; name=\"logo.png\"\r\nContent-ID: <logo@site.cn>\r\nContent-Disposition: inline; filename=\"logo.png\"\r\nContent-Transfer-Encoding: base64\r\n\r\n{b64}\r\n\
+--REL--\r\n\
+--MIX\r\nContent-Type: image/jpeg; name=\"receipt.jpg\"\r\nContent-Disposition: inline; filename=\"receipt.jpg\"\r\nContent-Transfer-Encoding: base64\r\n\r\n{b64}\r\n\
+--MIX\r\nContent-Type: text/plain; charset=utf-8; name=\"detail.txt\"\r\nContent-Disposition: attachment; filename=\"detail.txt\"\r\n\r\nattached text file\r\n\
+--MIX--\r\n"
+        );
+        let parsed = parse_message(raw.as_bytes());
+        assert!(!body_of(&parsed).contains("attached text file"), "text/plain 附件不应混入正文");
+        let names: Vec<&str> = parsed.attachments.iter().map(|a| a.filename.as_str()).collect();
+        assert_eq!(names, vec!["receipt.jpg", "detail.txt"]);
+    }
+
+    #[test]
+    fn sanitizes_filenames_and_detects_executables() {
+        assert_eq!(sanitize_filename("../../evil/发票:2026?.pdf"), "发票_2026_.pdf");
+        assert_eq!(sanitize_filename("CON.txt"), "_CON.txt");
+        assert_eq!(sanitize_filename("   "), "attachment");
+        assert!(is_executable_attachment("installer.EXE"));
+        assert!(is_executable_attachment("script.bat"));
+        assert!(!is_executable_attachment("安徽高速发票.pdf"));
+        assert!(!is_executable_attachment("电子发票.ofd"));
+        assert_eq!(format_attachment_size(0), "未知大小");
+        assert_eq!(format_attachment_size(512), "512 B");
+        assert_eq!(format_attachment_size(2048), "2.0 KB");
     }
 }
 

@@ -784,6 +784,24 @@ fn connect_inner(ctx:eframe::egui::Context,filter:crate::messenger::Notification
     Ok(Notifications{incoming:rx,stop,taskbar_mask})
 }
 
+struct ComStaGuard(bool);
+
+impl ComStaGuard {
+    fn init() -> Self {
+        unsafe { Self(CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok()) }
+    }
+}
+
+impl Drop for ComStaGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe {
+                windows::Win32::System::Com::CoUninitialize();
+            }
+        }
+    }
+}
+
 pub fn pick_files() -> Result<Vec<std::path::PathBuf>> {
     pick_files_for("添加文件到置物架",true)
 }
@@ -800,9 +818,59 @@ pub fn pick_folder_for(title:&str) -> Result<Option<std::path::PathBuf>> {
     Ok(pick_items_for(title,FOS_PICKFOLDERS | FOS_PATHMUSTEXIST)?.into_iter().next())
 }
 
+pub fn save_file_as(title: &str, default_name: &str) -> Result<Option<std::path::PathBuf>> {
+    unsafe {
+        use windows::Win32::UI::Shell::*;
+        let _com = ComStaGuard::init();
+        let dialog: IFileSaveDialog = CoCreateInstance(&FileSaveDialog, None, CLSCTX_ALL)?;
+        dialog.SetOptions(FOS_FORCEFILESYSTEM | FOS_OVERWRITEPROMPT | FOS_PATHMUSTEXIST)?;
+        dialog.SetTitle(&HSTRING::from(title))?;
+        let clean = default_name.trim();
+        if !clean.is_empty() {
+            dialog.SetFileName(&HSTRING::from(clean))?;
+            if let Some((_, ext)) = clean.rsplit_once('.') {
+                if !ext.is_empty()
+                    && ext.len() <= 16
+                    && ext.chars().all(|c| c.is_ascii_alphanumeric())
+                {
+                    let _ = dialog.SetDefaultExtension(&HSTRING::from(ext));
+                }
+            }
+        }
+        if let Err(e) = dialog.Show(None) {
+            if e.code().0 as u32 == 0x800704c7 {
+                return Ok(None);
+            }
+            return Err(e);
+        }
+        let item = dialog.GetResult()?;
+        let ptr = item.GetDisplayName(SIGDN_FILESYSPATH)?;
+        let text = ptr.to_string()?;
+        windows::Win32::System::Com::CoTaskMemFree(Some(ptr.0 as _));
+        Ok(Some(text.into()))
+    }
+}
+
+pub fn downloads_dir() -> Option<std::path::PathBuf> {
+    unsafe {
+        use windows::Win32::UI::Shell::{FOLDERID_Downloads, KNOWN_FOLDER_FLAG, SHGetKnownFolderPath};
+        if let Ok(ptr) = SHGetKnownFolderPath(&FOLDERID_Downloads, KNOWN_FOLDER_FLAG(0), None) {
+            let text = ptr.to_string().ok();
+            windows::Win32::System::Com::CoTaskMemFree(Some(ptr.0 as _));
+            if let Some(path) = text.filter(|s| !s.is_empty()) {
+                return Some(std::path::PathBuf::from(path));
+            }
+        }
+    }
+    std::env::var_os("USERPROFILE")
+        .map(std::path::PathBuf::from)
+        .map(|p| p.join("Downloads"))
+}
+
 fn pick_items_for(title:&str,options:windows::Win32::UI::Shell::FILEOPENDIALOGOPTIONS) -> Result<Vec<std::path::PathBuf>> {
     unsafe {
         use windows::Win32::UI::Shell::*;
+        let _com = ComStaGuard::init();
         let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_ALL)?;
         dialog.SetOptions(FOS_FORCEFILESYSTEM | options)?;
         dialog.SetTitle(&HSTRING::from(title))?;

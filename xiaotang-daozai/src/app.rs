@@ -1305,6 +1305,7 @@ impl App {
                 static EMPTY: std::sync::OnceLock<std::sync::Arc<str>> = std::sync::OnceLock::new();
                 safe.html=EMPTY.get_or_init(||std::sync::Arc::from("")).clone();
                 safe.links.clear(); // Avoid tooltip/URL/copy leaks while hidden.
+                safe.attachments.clear();
                 if let Some(event)=&mut safe.meeting {event.title=crate::mail_privacy::mask(&event.title,code);}
                 safe.code=None;
             }
@@ -1677,6 +1678,7 @@ impl App {
                 summary: (*summary).into(),
                 html: String::new().into(),
                 links: Vec::new(),
+                attachments: Vec::new(),
                 meeting: meeting.as_ref().map(|(start, at)| mail::Meeting { all_day:false, end:None, title: "周五方案评审".into(), start: *start, at: at.clone(), uid: "demo-ics-1".into() }),
                 uid: 900 - i as u32,
             })
@@ -1946,7 +1948,7 @@ impl App {
         PAGE_SETTINGS_TABS.get(page).copied().unwrap_or(crate::extras::SETTINGS_TAB_PAGES)
     }
 
-    fn open_page_settings(&mut self, page: usize) {
+    pub(crate) fn open_page_settings(&mut self, page: usize) {
         #[cfg(feature="sdk-js")]
         if let Some(id) = page.checked_sub(PAGE_NAMES.len())
             .and_then(|index| self.status_pages.get(index)).map(|(id, _)| id.clone())
