@@ -7,8 +7,17 @@ fn identity(account:&Account)->String{
     let value=format!("{}:{}",account.provider.key(),account.credential_key());
     ring::digest::digest(&ring::digest::SHA256,value.as_bytes()).as_ref().iter().map(|b|format!("{b:02x}")).collect()
 }
+pub(crate) fn mail_sender_key(from: &str) -> Option<String> {
+    let trimmed = from.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_ascii_lowercase())
+    }
+}
 #[derive(Default)]pub(crate) struct State{
     pub unread_only:bool,pub trash_open:bool,pub trash:Vec<Item>,
+    pub open_sender:Option<(String,String)>,
     pub data:HashMap<(String,Folder),Snapshot>,pub identities:HashMap<String,Account>,pub pending:HashSet<String>,
     pub next_refresh:f64,pub message:String,pub errors:Vec<String>,
     pub auto_read:Option<(String,u32)>,pub reader_trash:bool,
@@ -80,6 +89,7 @@ impl App{
         self.mail.note.clear();
         self.mail.form=Default::default();
         self.mail.manage.reader_identity=None;
+        self.mail.manage.open_sender=None;
         self.mail.manage.auto_read=None;
         self.mail.manage.pending.clear();
         self.mail.manage.next_refresh=0.0;
@@ -87,7 +97,7 @@ impl App{
         self.pending.retain(|cmd|!matches!(cmd,Cmd::MailTest(..)|Cmd::MailSync|Cmd::MailManage(..)));
     }
     pub(crate) fn mail_manage_mode_changed(&mut self){
-        self.mail.manage.trash.clear();self.mail.manage.trash_open=false;self.mail.manage.auto_read=None;
+        self.mail.manage.trash.clear();self.mail.manage.trash_open=false;self.mail.manage.open_sender=None;self.mail.manage.auto_read=None;
         self.mail.open_uid=None;self.mail.reading=None;self.mail.manage.reader_identity=None;self.mail.manage.message.clear();self.mail.manage.next_refresh=0.0;
     }
     fn save_local_mail(&self)->Result<(),String>{
@@ -413,7 +423,54 @@ impl App{
     }
     pub(crate) fn mail_toggle_trash(&mut self){
         self.mail.manage.trash_open=!self.mail.manage.trash_open;self.mail.open_uid=None;
+        self.mail.manage.open_sender=None;
         self.mail.manage.auto_read=None;self.mail.manage.next_refresh=0.0;self.mail.manage.message.clear();
+    }
+    pub(crate) fn mail_mark_sender_read(&mut self, sender_key: &str) {
+        if !self.module_on(crate::app::MAIL_PAGE) { return; }
+        let targets: Vec<(String, u32)> = self
+            .mail
+            .recent
+            .iter()
+            .filter(|m| {
+                mail_sender_key(&m.from).as_deref() == Some(sender_key)
+                    && self.mail_seen(m, Folder::Inbox) == Some(false)
+            })
+            .map(|m| (m.account.clone(), m.uid))
+            .collect();
+        if targets.is_empty() { return; }
+        if !self.settings.mail_sync_operations {
+            let before = self.mail.manage.local.clone();
+            for (account, uid) in &targets {
+                let Some(item) = self.mail.recent.iter().find(|m| m.uid == *uid && m.account.eq_ignore_ascii_case(account)) else { continue };
+                let Some(k) = self.mail_local_key(item) else {
+                    self.mail.manage.local = before;
+                    self.mail.manage.message = "请等待邮件状态同步完成".into();
+                    return;
+                };
+                self.mail.manage.local.entry(k).or_default().seen = Some(true);
+            }
+            if let Err(error) = self.save_local_mail() {
+                self.mail.manage.local = before;
+                self.mail.manage.message = error;
+                return;
+            }
+            for (account, uid) in targets {
+                self.clear_pending_mail(&account, uid);
+            }
+            self.mail.manage.message = "已将该发件人邮件标为已读".into();
+            return;
+        }
+        for (account, uid) in targets {
+            self.clear_pending_mail(&account, uid);
+            let action = Action::Read { uid, seen: true };
+            self.mail.queued_actions.retain(|(a, old)| {
+                !(a.eq_ignore_ascii_case(&account)
+                    && matches!(old, Action::Read { uid: old_uid, .. } if *old_uid == uid))
+            });
+            self.mail.queued_actions.push((account, action));
+        }
+        self.drain_mail_queued_actions();
     }
 }
 #[cfg(test)]mod tests{

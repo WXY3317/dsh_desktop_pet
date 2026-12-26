@@ -1213,27 +1213,145 @@ impl App {
         }
         use crate::mail_manage::{Action,Folder};
         let folder=self.mail.manage.folder();let trash=folder==Folder::Trash;
+        if trash || !self.settings.mail_group_by_sender {
+            self.mail.manage.open_sender = None;
+        }
         let list_bounds=self.mail_list_bounds();let list_x=list_bounds.left();let row_w=list_bounds.width()-12.0;
         let compact=code.is_none();let row_h=if compact{21.5}else{34.0};
         let all_count=self.mail.recent.len();
         let unread=self.mail.recent.iter().filter(|m|self.mail_seen(m,Folder::Inbox)==Some(false)).count();
+
+        // 若正在查看某个发件人的展开列表，且该发件人当前筛选下已无邮件，自动回到收件箱主列表。
+        let mut active_sender: Option<(String, String, Vec<usize>)> = None;
+        if !trash {
+            if let Some((key, label)) = self.mail.manage.open_sender.clone() {
+                let matched: Vec<usize> = self
+                    .mail_rows()
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, m)| {
+                        (!self.mail.manage.unread_only || self.mail_seen(m, folder) == Some(false))
+                            && crate::mail_manage_ui::mail_sender_key(&m.from).as_deref() == Some(key.as_str())
+                    })
+                    .map(|(i, _)| i)
+                    .collect();
+                if matched.is_empty() {
+                    self.mail.manage.open_sender = None;
+                } else {
+                    active_sender = Some((key, label, matched));
+                }
+            }
+        }
+
         if trash{
             c.text(list_x+6.0,47.0,&format!("{} {}",if self.settings.mail_sync_operations{"回收站"}else{"本机回收站"},self.mail.manage.trash.len()),10.5,W::Semibold,theme::WHITE,H::Left);
             c.text(375.0,47.0,"返回邮件",10.0,W::Regular,theme::BLUE,H::Right);
             if c.hit(322.0,33.0,56.0,19.0,"mail-trash-back").clicked(){self.mail_toggle_trash();return;}
+        }else if let Some((sender_key, sender_label, sender_indices)) = active_sender.as_ref() {
+            let group_count = sender_indices.len();
+            let group_unread = sender_indices
+                .iter()
+                .filter(|&&i| self.mail_seen(&self.mail_rows()[i], Folder::Inbox) == Some(false))
+                .count();
+            let sender_ready = self.mail.manage.pending.is_empty()
+                && sender_indices.iter().any(|&i| {
+                    let m = &self.mail_rows()[i];
+                    self.mail_seen(m, Folder::Inbox) == Some(false) && self.mail_ready(&m.account, Folder::Inbox)
+                });
+            let max_title_w = if group_unread > 0 {
+                (if compact { 264.0 } else { 286.0 } - list_x).max(40.0)
+            } else {
+                (318.0 - list_x).max(40.0)
+            };
+            let title_text = format!("‹ {} ({group_count})", sender_label);
+            let title_fitted = c.fit(&title_text, 10.5, W::Semibold, max_title_w);
+            let title_w = c.text(list_x + 4.0, 47.0, &title_fitted, 10.5, W::Semibold, theme::WHITE, H::Left);
+            if c.hit(list_x, 33.0, (title_w + 10.0).min(max_title_w + 8.0), 19.0, "mail-sender-title-back")
+                .on_hover_text("返回收件箱聚合列表")
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .clicked()
+            {
+                self.mail.manage.open_sender = None;
+                return;
+            }
+            if group_unread > 0 {
+                let (btn_lbl, btn_x, btn_w) = if compact {
+                    ("本组已读", 270.0, 50.0)
+                } else {
+                    ("已读", 292.0, 28.0)
+                };
+                c.text(318.0, 47.0, btn_lbl, 10.0, W::Regular, if sender_ready { theme::BLUE } else { theme::DIM }, H::Right);
+                if c.hit(btn_x, 33.0, btn_w, 19.0, "mail-sender-read-all")
+                    .on_hover_text(format!("将「{sender_label}」的 {group_unread} 封未读邮件标为已读"))
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+                    && sender_ready
+                {
+                    let key_owned = sender_key.clone();
+                    self.mail_mark_sender_read(&key_owned);
+                }
+            }
+            c.text(375.0, 47.0, "返回列表", 10.0, W::Regular, theme::BLUE, H::Right);
+            if c.hit(324.0, 33.0, 54.0, 19.0, "mail-sender-back")
+                .on_hover_text("返回收件箱聚合列表")
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .clicked()
+            {
+                self.mail.manage.open_sender = None;
+                return;
+            }
         }else{
+            let (all_w, unread_x, unread_w, group_x, group_w, group_lbl, sync_x, read_all_x, read_all_w) = if compact {
+                (52.0, list_x + 56.0, 52.0, 150.0, 54.0, "按发件人", 307.0, 325.0, 53.0)
+            } else {
+                (42.0, list_x + 45.0, 40.0, 270.0, 28.0, "聚合", 314.0, 330.0, 48.0)
+            };
             for (x,width,label,selected,id) in [
-                (list_x,52.0,format!("全部 {all_count}"),!self.mail.manage.unread_only,"mail-all"),
-                (list_x+56.0,52.0,format!("未读 {unread}"),self.mail.manage.unread_only,"mail-unread"),
+                (list_x,all_w,format!("全部 {all_count}"),!self.mail.manage.unread_only,"mail-all"),
+                (unread_x,unread_w,format!("未读 {unread}"),self.mail.manage.unread_only,"mail-unread"),
             ]{
                 if selected{c.fill(x,33.0,width,19.0,6.0,theme::BTN);}
                 c.text(x+width/2.0,47.0,&label,10.0,W::Semibold,if selected{theme::WHITE}else{theme::GRAY},H::Center);
-                if c.hit(x,33.0,width,19.0,id).on_hover_text("当前加载的最近邮件").clicked(){self.mail.manage.unread_only=id=="mail-unread";}
+                if c.hit(x,33.0,width,19.0,id).on_hover_text("当前加载的最近邮件").clicked(){self.mail.manage.unread_only=id=="mail-unread";self.mail.manage.open_sender=None;}
             }
-            c.text(307.0,46.0,if self.settings.mail_sync_operations{"同步"}else{"仅本机"},8.0,W::Regular,theme::DIM,H::Center);
+            let grouped_on = self.settings.mail_group_by_sender;
+            let group_hit = c
+                .hit(group_x, 33.0, group_w, 19.0, "mail-group-toggle")
+                .on_hover_text(if grouped_on {
+                    "当前已按发件人折叠聚合 · 点击切换为按时间平铺"
+                } else {
+                    "当前为按时间平铺列表 · 点击按发件人折叠聚合"
+                })
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            if grouped_on {
+                c.fill(group_x, 33.0, group_w, 19.0, 6.0, theme::BLUE_DEEP);
+            } else if group_hit.hovered() {
+                c.fill(group_x, 33.0, group_w, 19.0, 6.0, Color32::from_white_alpha(20));
+            }
+            c.centered_text(
+                group_x + group_w * 0.5,
+                42.5,
+                group_lbl,
+                9.5,
+                if grouped_on { W::Semibold } else { W::Regular },
+                if grouped_on {
+                    theme::BLUE
+                } else if group_hit.hovered() {
+                    theme::WHITE
+                } else {
+                    theme::GRAY
+                },
+                H::Center,
+            );
+            if group_hit.clicked() {
+                self.settings.mail_group_by_sender = !self.settings.mail_group_by_sender;
+                self.mail.manage.open_sender = None;
+                self.settings.save();
+            }
+            c.text(sync_x,46.0,if self.settings.mail_sync_operations{"同步"}else{"仅本机"},8.0,W::Regular,theme::DIM,H::Center);
             let ready=self.mail.manage.pending.is_empty()&&self.mail.accounts.iter().any(|a|a.enabled&&self.mail.manage.data.contains_key(&(crate::mail::key(a),Folder::Inbox))&&self.mail.manage.identities.get(&crate::mail::key(a))==Some(a));
             c.text(375.0,47.0,"全部已读",10.0,W::Regular,if ready{theme::BLUE}else{theme::DIM},H::Right);
-            if c.hit(325.0,33.0,53.0,19.0,"mail-read-all").on_hover_text(if self.settings.mail_sync_operations{"将已连接邮箱的未读邮件全部标为已读"}else{"仅将岛仔当前加载的邮件标为已读，不更改邮箱"}).clicked()&&ready{
+            if c.hit(read_all_x,33.0,read_all_w,19.0,"mail-read-all").on_hover_text(if self.settings.mail_sync_operations{"将已连接邮箱的未读邮件全部标为已读"}else{"仅将岛仔当前加载的邮件标为已读，不更改邮箱"}).clicked()&&ready{
                 self.mail_manage_request(None,Folder::Inbox,Action::ReadAll);
             }
         }
@@ -1246,8 +1364,70 @@ impl App {
             c.text(42.0,134.0,&c.fit(&self.mail.manage.message,8.0,W::Regular,125.0),8.0,W::Regular,theme::GRAY,H::Left);
             if c.hit(40.0,123.0,130.0,16.0,"mail-manage-status").on_hover_text(format!("{}\n点击刷新邮件状态",self.mail.manage.message)).clicked(){self.mail_manage_request(None,folder,Action::Load);}
         }
-        let indices:Vec<_>=self.mail_rows().iter().enumerate().filter(|(_,m)|trash||!self.mail.manage.unread_only||self.mail_seen(m,folder)==Some(false)).map(|(i,_)|i).collect();
-        if indices.is_empty(){
+
+        // 在处理完顶部筛选/聚合点击后再构建列表，保证点击「未读 / 按发件人」当帧立即生效。
+        let base_indices:Vec<usize>=self.mail_rows().iter().enumerate().filter(|(_,m)|trash||!self.mail.manage.unread_only||self.mail_seen(m,folder)==Some(false)).map(|(i,_)|i).collect();
+
+        #[derive(Clone)]
+        enum MailListEntry {
+            Single(usize),
+            Group {
+                key: String,
+                display_from: String,
+                indices: Vec<usize>,
+                unread_count: usize,
+            },
+        }
+
+        let entries: Vec<MailListEntry> = if let Some((key, _, _)) = active_sender {
+            base_indices
+                .into_iter()
+                .filter(|&i| crate::mail_manage_ui::mail_sender_key(&self.mail_rows()[i].from).as_deref() == Some(key.as_str()))
+                .map(MailListEntry::Single)
+                .collect()
+        } else if trash || !self.settings.mail_group_by_sender {
+            base_indices.into_iter().map(MailListEntry::Single).collect()
+        } else {
+            let mut group_pos: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+            let mut grouped: Vec<(Option<String>, Vec<usize>)> = Vec::new();
+            for idx in base_indices {
+                let item = &self.mail_rows()[idx];
+                if let Some(key) = crate::mail_manage_ui::mail_sender_key(&item.from) {
+                    if let Some(&pos) = group_pos.get(&key) {
+                        grouped[pos].1.push(idx);
+                    } else {
+                        let pos = grouped.len();
+                        group_pos.insert(key.clone(), pos);
+                        grouped.push((Some(key), vec![idx]));
+                    }
+                } else {
+                    grouped.push((None, vec![idx]));
+                }
+            }
+            let mut out = Vec::with_capacity(grouped.len());
+            for (key_opt, idxs) in grouped {
+                if idxs.len() > 1 {
+                    if let Some(key) = key_opt {
+                        let display_from = self.mail_rows()[idxs[0]].from.clone();
+                        let unread_count = idxs
+                            .iter()
+                            .filter(|&&i| self.mail_seen(&self.mail_rows()[i], folder) == Some(false))
+                            .count();
+                        out.push(MailListEntry::Group {
+                            key,
+                            display_from,
+                            indices: idxs,
+                            unread_count,
+                        });
+                        continue;
+                    }
+                }
+                out.push(MailListEntry::Single(idxs[0]));
+            }
+            out
+        };
+
+        if entries.is_empty(){
             let message=if !self.mail.manage.pending.is_empty(){"正在同步邮件…"}else if trash{"回收站为空"}else if self.mail.manage.unread_only{"没有未读邮件"}else{"还没有收到邮件"};
             c.text(list_x+6.0,80.0,message,11.0,W::Regular,theme::GRAY,H::Left);return;
         }
@@ -1257,47 +1437,139 @@ impl App {
         content.set_opacity(c.painter.opacity());if !c.live{content.disable();}
         content.spacing_mut().item_spacing.y=0.0;content.spacing_mut().scroll.floating=false;content.spacing_mut().scroll.bar_width=4.0*c.s;
         content.visuals_mut().widgets.inactive.bg_fill=Color32::from_gray(80);
-        let scroll=egui::ScrollArea::vertical().id_salt(("mail-list-scroll",trash,self.mail.manage.unread_only)).max_height(list_bounds.height()*c.s).auto_shrink([false,false]).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible).show_rows(&mut content,row_h*c.s,indices.len(),|ui,range|{
-            let rows:Vec<_>=range.map(|i|self.mail_rows()[indices[i]].clone()).collect();
-            for raw in rows{
-                let item=self.display_mail(&raw);let hidden=self.mail_code_hidden(&raw);let seen=self.mail_seen(&raw,folder);
-                let(rect,_)=ui.allocate_exact_size(egui::vec2(row_w*c.s,row_h*c.s),egui::Sense::hover());
-                let mut row=Card::new(ui,rect.min,ui.clip_rect());row.s=c.s;row.live=c.live;
-                let hit=row.hit(0.0,0.0,row_w,row_h-1.0,("mail-row",item.uid,item.account.as_str()));
-                let hovered=ui.ctx().pointer_hover_pos().is_some_and(|p|rect.contains(p)&&ui.clip_rect().contains(p));
-                let ready=self.mail_ready(&item.account,folder);let actions=trash||hovered&&ready;
-                if hovered{row.fill(0.0,0.0,row_w,row_h-1.0,5.0,Color32::from_gray(29));}
-                if seen==Some(false)&&!trash{row.circle(5.0,if compact{10.5}else{8.0},2.1,theme::BLUE);}
-                let ink=if seen==Some(true){theme::GRAY}else{theme::WHITE};
-                if compact{
-                    row.text(12.0,14.0,&row.fit(&item.from,11.0,W::Semibold,57.0),11.0,W::Semibold,ink,H::Left);
-                    let subject_w=(row_w-128.0-if hidden{32.0}else{0.0}).max(10.0);
-                    let width=row.text(76.0,14.0,&row.fit(&item.subject,10.5,W::Regular,subject_w),10.5,W::Regular,if seen==Some(true){theme::GRAY}else{Color32::from_gray(210)},H::Left);
-                    if hidden{row.fill(80.0+width,5.0,29.0,12.0,3.0,theme::BTN);row.text(94.5+width,14.0,"已隐藏",8.0,W::Regular,theme::GRAY,H::Center);}
-                }else{
-                    row.text(12.0,12.0,&row.fit(&item.from,11.0,W::Semibold,row_w-65.0),11.0,W::Semibold,ink,H::Left);
-                    row.text(12.0,27.0,&row.fit(&item.subject,10.0,W::Regular,row_w-20.0),10.0,W::Regular,theme::GRAY,H::Left);
-                }
-                let cy=if compact{10.0}else{8.0};let mut acted=false;
-                if actions{
-                    if trash{
-                        row.text(row_w-5.0,cy+4.0,"恢复",10.0,W::Regular,if ready{theme::BLUE}else{theme::DIM},H::Right);
-                        if row.hit(row_w-39.0,0.0,36.0,20.0,("mail-restore",item.uid,item.account.as_str())).clicked()&&ready{self.mail_manage_request(Some(&item.account),folder,Action::Move{uid:item.uid});acted=true;}
-                    }else{
-                        row.ring(row_w-35.0,cy,4.7,1.1,theme::GRAY);paint::check(&row,row_w-35.0,cy,6.0,if seen==Some(true){1.0}else{0.0},1.1,theme::GRAY);
-                        if row.hit(row_w-45.0,0.0,20.0,20.0,("mail-seen",item.uid,item.account.as_str())).on_hover_text(if seen==Some(true){"标为未读"}else{"标为已读"}).clicked(){self.mail_manage_request(Some(&item.account),folder,Action::Read{uid:item.uid,seen:seen!=Some(true)});acted=true;}
-                        let remove=row.hit(row_w-24.0,0.0,21.0,20.0,("mail-delete",item.uid,item.account.as_str())).on_hover_text(if self.settings.mail_sync_operations{"移到邮箱回收站"}else{"移到本机回收站，不更改邮箱"});
-                        crate::mail_manage_ui::trash_icon(&row,row_w-14.0,cy,if remove.hovered(){theme::RED}else{theme::GRAY});
-                        if remove.clicked(){self.mail_manage_request(Some(&item.account),folder,Action::Move{uid:item.uid});acted=true;}
+        let scroll_sender_key = self.mail.manage.open_sender.as_ref().map(|(k, _)| k.clone());
+        let scroll=egui::ScrollArea::vertical().id_salt(("mail-list-scroll",trash,self.mail.manage.unread_only,self.settings.mail_group_by_sender,scroll_sender_key)).max_height(list_bounds.height()*c.s).auto_shrink([false,false]).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible).show_rows(&mut content,row_h*c.s,entries.len(),|ui,range|{
+            let visible: Vec<MailListEntry> = entries[range].to_vec();
+            for entry in visible {
+                match entry {
+                    MailListEntry::Single(idx) => {
+                        let raw = self.mail_rows()[idx].clone();
+                        let item=self.display_mail(&raw);let hidden=self.mail_code_hidden(&raw);let seen=self.mail_seen(&raw,folder);
+                        let(rect,_)=ui.allocate_exact_size(egui::vec2(row_w*c.s,row_h*c.s),egui::Sense::hover());
+                        let mut row=Card::new(ui,rect.min,ui.clip_rect());row.s=c.s;row.live=c.live;
+                        let hit=row.hit(0.0,0.0,row_w,row_h-1.0,("mail-row",item.uid,item.account.as_str()));
+                        let hovered=ui.ctx().pointer_hover_pos().is_some_and(|p|rect.contains(p)&&ui.clip_rect().contains(p));
+                        let ready=self.mail_ready(&item.account,folder);let actions=trash||hovered&&ready;
+                        if hovered{row.fill(0.0,0.0,row_w,row_h-1.0,5.0,Color32::from_gray(29));}
+                        if seen==Some(false)&&!trash{row.circle(5.0,if compact{10.5}else{8.0},2.1,theme::BLUE);}
+                        let ink=if seen==Some(true){theme::GRAY}else{theme::WHITE};
+                        if compact{
+                            row.text(12.0,14.0,&row.fit(&item.from,11.0,W::Semibold,57.0),11.0,W::Semibold,ink,H::Left);
+                            let subject_w=(row_w-128.0-if hidden{32.0}else{0.0}).max(10.0);
+                            let width=row.text(76.0,14.0,&row.fit(&item.subject,10.5,W::Regular,subject_w),10.5,W::Regular,if seen==Some(true){theme::GRAY}else{Color32::from_gray(210)},H::Left);
+                            if hidden{row.fill(80.0+width,5.0,29.0,12.0,3.0,theme::BTN);row.text(94.5+width,14.0,"已隐藏",8.0,W::Regular,theme::GRAY,H::Center);}
+                        }else{
+                            row.text(12.0,12.0,&row.fit(&item.from,11.0,W::Semibold,row_w-65.0),11.0,W::Semibold,ink,H::Left);
+                            row.text(12.0,27.0,&row.fit(&item.subject,10.0,W::Regular,row_w-20.0),10.0,W::Regular,theme::GRAY,H::Left);
+                        }
+                        let cy=if compact{10.0}else{8.0};let mut acted=false;
+                        if actions{
+                            if trash{
+                                row.text(row_w-5.0,cy+4.0,"恢复",10.0,W::Regular,if ready{theme::BLUE}else{theme::DIM},H::Right);
+                                if row.hit(row_w-39.0,0.0,36.0,20.0,("mail-restore",item.uid,item.account.as_str())).clicked()&&ready{self.mail_manage_request(Some(&item.account),folder,Action::Move{uid:item.uid});acted=true;}
+                            }else{
+                                row.ring(row_w-35.0,cy,4.7,1.1,theme::GRAY);paint::check(&row,row_w-35.0,cy,6.0,if seen==Some(true){1.0}else{0.0},1.1,theme::GRAY);
+                                if row.hit(row_w-45.0,0.0,20.0,20.0,("mail-seen",item.uid,item.account.as_str())).on_hover_text(if seen==Some(true){"标为未读"}else{"标为已读"}).clicked(){self.mail_manage_request(Some(&item.account),folder,Action::Read{uid:item.uid,seen:seen!=Some(true)});acted=true;}
+                                let remove=row.hit(row_w-24.0,0.0,21.0,20.0,("mail-delete",item.uid,item.account.as_str())).on_hover_text(if self.settings.mail_sync_operations{"移到邮箱回收站"}else{"移到本机回收站，不更改邮箱"});
+                                crate::mail_manage_ui::trash_icon(&row,row_w-14.0,cy,if remove.hovered(){theme::RED}else{theme::GRAY});
+                                if remove.clicked(){self.mail_manage_request(Some(&item.account),folder,Action::Move{uid:item.uid});acted=true;}
+                            }
+                        }else{row.text(row_w-6.0,cy+4.0,item.time.rsplit(' ').next().unwrap_or(&item.time),10.0,W::Regular,theme::GRAY,H::Right);}
+                        row.seg((6.0,row_h-0.5),(row_w-6.0,row_h-0.5),0.5,Color32::from_gray(40));
+                        let mut tip = format!("{}\n{}\n收件邮箱：{}\n{}",item.from,item.subject,item.account,item.time);
+                        if !item.attachments.is_empty() {
+                            tip.push_str(&format!("\n附件：{} 个", item.attachments.len()));
+                        }
+                        hit.clone().on_hover_text(tip);
+                        if hit.clicked()&&!acted{self.mail_open(&raw);}
                     }
-                }else{row.text(row_w-6.0,cy+4.0,item.time.rsplit(' ').next().unwrap_or(&item.time),10.0,W::Regular,theme::GRAY,H::Right);}
-                row.seg((6.0,row_h-0.5),(row_w-6.0,row_h-0.5),0.5,Color32::from_gray(40));
-                let mut tip = format!("{}\n{}\n收件邮箱：{}\n{}",item.from,item.subject,item.account,item.time);
-                if !item.attachments.is_empty() {
-                    tip.push_str(&format!("\n附件：{} 个", item.attachments.len()));
+                    MailListEntry::Group { key, display_from, indices, unread_count } => {
+                        let latest_raw = self.mail_rows()[indices[0]].clone();
+                        let item = self.display_mail(&latest_raw);
+                        let hidden = self.mail_code_hidden(&latest_raw);
+                        let count = indices.len();
+                        let has_unread = unread_count > 0;
+                        let (rect, _) = ui.allocate_exact_size(egui::vec2(row_w * c.s, row_h * c.s), egui::Sense::hover());
+                        let mut row = Card::new(ui, rect.min, ui.clip_rect());
+                        row.s = c.s;
+                        row.live = c.live;
+                        let hit = row
+                            .hit(0.0, 0.0, row_w, row_h - 1.0, ("mail-sender-group", key.as_str()))
+                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                        let hovered = ui.ctx().pointer_hover_pos().is_some_and(|p| rect.contains(p) && ui.clip_rect().contains(p));
+                        if hovered {
+                            row.fill(0.0, 0.0, row_w, row_h - 1.0, 5.0, Color32::from_gray(29));
+                        }
+                        if has_unread {
+                            row.circle(5.0, if compact { 10.5 } else { 8.0 }, 2.1, theme::BLUE);
+                        }
+                        let ink = if has_unread { theme::WHITE } else { theme::GRAY };
+                        let badge_txt = count.to_string();
+                        let badge_w = (row.text_w(&badge_txt, 8.5, W::Semibold) + 8.0).max(15.0);
+                        let (badge_bg, badge_fg) = if has_unread {
+                            (theme::BLUE_DEEP, theme::BLUE)
+                        } else {
+                            (theme::BTN, theme::GRAY)
+                        };
+                        if compact {
+                            let from_max = (60.0 - badge_w - 3.0).max(26.0);
+                            let from_w = row.text(12.0, 14.0, &row.fit(&item.from, 11.0, W::Semibold, from_max), 11.0, W::Semibold, ink, H::Left);
+                            let bx = 12.0 + from_w + 3.0;
+                            row.fill(bx, 4.5, badge_w, 12.5, 4.0, badge_bg);
+                            row.centered_text(bx + badge_w * 0.5, 10.75, &badge_txt, 8.5, W::Semibold, badge_fg, H::Center);
+                            let subject_x = (bx + badge_w + 6.0).max(76.0);
+                            let right_reserve = if hovered { 58.0 } else { 52.0 };
+                            let subject_w = (row_w - subject_x - right_reserve - if hidden { 32.0 } else { 0.0 }).max(10.0);
+                            let width = row.text(
+                                subject_x,
+                                14.0,
+                                &row.fit(&item.subject, 10.5, W::Regular, subject_w),
+                                10.5,
+                                W::Regular,
+                                if has_unread { Color32::from_gray(210) } else { theme::GRAY },
+                                H::Left,
+                            );
+                            if hidden {
+                                row.fill(subject_x + 4.0 + width, 5.0, 29.0, 12.0, 3.0, theme::BTN);
+                                row.text(subject_x + 18.5 + width, 14.0, "已隐藏", 8.0, W::Regular, theme::GRAY, H::Center);
+                            }
+                        } else {
+                            let from_max = (row_w - 76.0 - badge_w - 4.0).max(32.0);
+                            let from_w = row.text(12.0, 12.0, &row.fit(&item.from, 11.0, W::Semibold, from_max), 11.0, W::Semibold, ink, H::Left);
+                            let bx = 12.0 + from_w + 4.0;
+                            row.fill(bx, 2.5, badge_w, 12.5, 4.0, badge_bg);
+                            row.centered_text(bx + badge_w * 0.5, 8.75, &badge_txt, 8.5, W::Semibold, badge_fg, H::Center);
+                            row.text(12.0, 27.0, &row.fit(&item.subject, 10.0, W::Regular, row_w - 20.0), 10.0, W::Regular, theme::GRAY, H::Left);
+                        }
+                        let cy = if compact { 10.0 } else { 8.0 };
+                        if hovered {
+                            row.text(row_w - 6.0, cy + 4.0, &format!("展开 {count} 封 ›"), 9.5, W::Semibold, theme::BLUE, H::Right);
+                        } else {
+                            let t = item.time.rsplit(' ').next().unwrap_or(&item.time);
+                            row.text(row_w - 6.0, cy + 4.0, &format!("{t} ›"), 10.0, W::Regular, theme::GRAY, H::Right);
+                        }
+                        row.seg((6.0, row_h - 0.5), (row_w - 6.0, row_h - 0.5), 0.5, Color32::from_gray(40));
+
+                        let mut tip = if has_unread {
+                            format!("{display_from}（共 {count} 封，{unread_count} 封未读）")
+                        } else {
+                            format!("{display_from}（共 {count} 封）")
+                        };
+                        for &m_idx in indices.iter().take(3) {
+                            let m = self.display_mail(&self.mail_rows()[m_idx]);
+                            let t = m.time.rsplit(' ').next().unwrap_or(&m.time);
+                            tip.push_str(&format!("\n· {}（{}）", m.subject, t));
+                        }
+                        if count > 3 {
+                            tip.push_str(&format!("\n… 还有 {} 封", count - 3));
+                        }
+                        tip.push_str("\n点击展开查看该发件人的全部邮件");
+                        hit.clone().on_hover_text(tip);
+                        if hit.clicked() {
+                            self.mail.manage.open_sender = Some((key, display_from));
+                        }
+                    }
                 }
-                hit.clone().on_hover_text(tip);
-                if hit.clicked()&&!acted{self.mail_open(&raw);}
             }
         });
         if c.live {self.content_scroll=Some((scroll.id,scroll.state.offset.y));}

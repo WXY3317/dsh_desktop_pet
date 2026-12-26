@@ -12011,6 +12011,117 @@ fn proxy_island_empty_subscription_bar_opens_proxy_settings() {
     assert_eq!(h.app.settings_tab, crate::extras::SETTINGS_TAB_PROXY);
 }
 
+#[test]
+fn mail_sender_grouping_folds_drills_down_marks_group_read_and_toggles_flat() {
+    use crate::mail_manage::{Folder, Snapshot};
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut h = H::new();
+    h.app.settings.mail_sync_operations = false;
+    h.app.settings.mail_group_by_sender = true;
+    let account = crate::mail::Account {
+        use_windows_proxy: false,
+        custom: None,
+        email: "demo@example.com".into(),
+        provider: crate::mail::Provider::Gmail,
+        enabled: true,
+    };
+    h.app.mail.accounts = vec![account.clone()];
+    h.app.mail.recent = vec![
+        crate::mail::Item {
+            account: account.email.clone(),
+            from: "Speed cloud".into(),
+            subject: "已用流量提醒".into(),
+            time: "12-26 11:52".into(),
+            code: None,
+            received_unix: Some(1_800_000_300),
+            summary: "流量使用提醒".into(),
+            html: String::new().into(),
+            links: vec![],
+            attachments: vec![],
+            meeting: None,
+            uid: 103,
+        },
+        crate::mail::Item {
+            account: account.email.clone(),
+            from: "wxy".into(),
+            subject: "唤醒小助手".into(),
+            time: "12-26 08:00".into(),
+            code: None,
+            received_unix: Some(1_800_000_200),
+            summary: "早上 8 点唤醒".into(),
+            html: String::new().into(),
+            links: vec![],
+            attachments: vec![],
+            meeting: None,
+            uid: 102,
+        },
+        crate::mail::Item {
+            account: account.email.clone(),
+            from: "WXY".into(),
+            subject: "唤醒小助手".into(),
+            time: "12-26 07:30".into(),
+            code: None,
+            received_unix: Some(1_800_000_100),
+            summary: "早上 7 点半唤醒".into(),
+            html: String::new().into(),
+            links: vec![],
+            attachments: vec![],
+            meeting: None,
+            uid: 101,
+        },
+    ];
+    h.app.mail.manage.identities.insert(account.email.clone(), account.clone());
+    h.app.mail.manage.data.insert(
+        (account.email.clone(), Folder::Inbox),
+        Snapshot { validity: 7, entries: vec![(103, true), (102, false), (101, false)], items: vec![] },
+    );
+    h.app.show_page(crate::app::MAIL_PAGE);
+    for _ in 0..80 {
+        h.frame(vec![]);
+    }
+
+    // 同一发件人（忽略大小写）应折叠为一条带数量徽章的行，不重复出现两行 wxy
+    let wxy_count = h.shapes.iter().filter(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == "唤醒小助手")).count();
+    assert_eq!(wxy_count, 1, "同一发件人应折叠为一行显示最新主题");
+    assert!(h.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == "2")), "折叠行应显示同发件人邮件数量徽章");
+    assert!(h.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == "按发件人")), "工具栏应提供按发件人聚合切换按钮");
+
+    // 点击折叠行应进入该发件人的子列表，展示全部 2 封邮件
+    h.click_text("wxy");
+    h.frame(vec![]);
+    assert_eq!(h.app.mail.manage.open_sender.as_ref().map(|(k, _)| k.as_str()), Some("wxy"));
+    let expanded_count = h.shapes.iter().filter(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == "唤醒小助手")).count();
+    assert_eq!(expanded_count, 2, "进入发件人子列表后应展示该发件人的全部邮件");
+    assert!(h.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == "本组已读")));
+    assert!(h.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == "返回列表")));
+
+    // 点击「本组已读」应将该发件人的 2 封未读邮件全部标为已读
+    h.click_text("本组已读");
+    h.frame(vec![]);
+    assert_eq!(h.app.mail_seen(&h.app.mail.recent[1], Folder::Inbox), Some(true));
+    assert_eq!(h.app.mail_seen(&h.app.mail.recent[2], Folder::Inbox), Some(true));
+
+    // 点击子列表里的一封邮件打开详情，再点返回应回到该发件人子列表
+    let row = h.ctx.read_response(egui::Id::new(("card", true, ("mail-row", 101u32, "demo@example.com")))).expect("子列表中第二封邮件应可点击");
+    h.click(row.rect.center());
+    h.frame(vec![]);
+    assert_eq!(h.app.mail.open_uid, Some(("demo@example.com".into(), 101)));
+    h.click_text("返回");
+    h.frame(vec![]);
+    assert_eq!(h.app.mail.open_uid, None);
+    assert_eq!(h.app.mail.manage.open_sender.as_ref().map(|(k, _)| k.as_str()), Some("wxy"));
+
+    // 返回主列表后点击「按发件人」切换为平铺列表，应直接显示全部 2 封 wxy 邮件
+    h.click_text("返回列表");
+    h.frame(vec![]);
+    assert_eq!(h.app.mail.manage.open_sender, None);
+    h.click_text("按发件人");
+    h.frame(vec![]);
+    assert!(!h.app.settings.mail_group_by_sender);
+    let flat_count = h.shapes.iter().filter(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == "唤醒小助手")).count();
+    assert_eq!(flat_count, 2, "关闭按发件人聚合后应恢复平铺列表");
+}
+
 #[cfg(all(windows, feature = "sdk-js"))]
 #[path = "plugin_status_ui_tests.rs"]
 mod plugin_status_ui_tests;

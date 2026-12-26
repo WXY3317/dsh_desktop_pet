@@ -2458,6 +2458,12 @@ impl App {
                                 }
                             }
                             ui.separator();
+                            let group_before = self.settings.mail_group_by_sender;
+                            setting_row(ui, "按发件人折叠聚合", "在邮箱列表中把同一发件人的多封邮件合并为一条，点开查看全部", &mut self.settings.mail_group_by_sender);
+                            if group_before != self.settings.mail_group_by_sender && !self.settings.mail_group_by_sender {
+                                self.mail.manage.open_sender = None;
+                            }
+                            ui.separator();
                             setting_row(ui,"验证码高亮","识别到验证码时在岛上放大显示，点击即复制",&mut self.settings.mail_code);
                             ui.separator();
                             ui.add_enabled_ui(self.settings.mail_code,|ui|{
