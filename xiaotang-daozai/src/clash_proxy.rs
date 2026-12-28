@@ -164,6 +164,9 @@ impl ProxySource {
 pub struct ProxyUiState {
     pub url_input: String,
     pub yaml_path_input: String,
+    pub bypass_input: String,
+    pub bypass_tip: String,
+    pub bypass_tip_err: bool,
     pub rename_idx: Option<usize>,
     pub rename_buf: String,
     pub add_country_code: String,
@@ -203,6 +206,8 @@ pub struct ClashSnapshot {
     pub allowances: HashMap<String, String>,
     pub direct_cn: bool,
     pub country_priority: Vec<String>,
+    /// 用户自定义的代理直连放行条目（IP / CIDR 网段 / 通配符 / 域名），同步 clash_engine/settings.json。
+    pub bypass_rules: Vec<String>,
     /// 灵动岛代理页选中的国家代码；`None` 表示「自动」（全国家最低延迟）。
     pub selected_country: Option<String>,
     pub status_text: String,
@@ -235,13 +240,14 @@ impl ClashService {
             .as_deref()
             .map(read_engine_params)
             .unwrap_or((7897, "127.0.0.1:9097".into(), String::new()));
-        let (sources, direct_cn, country_priority, tun_mode) = dir
+        let (sources, direct_cn, country_priority, tun_mode, bypass_rules) = dir
             .as_deref()
             .map(load_engine_settings)
-            .unwrap_or_else(|| (Vec::new(), true, vec!["SG".into(), "KR".into(), "US".into()], true));
+            .unwrap_or_else(|| (Vec::new(), true, vec!["SG".into(), "KR".into(), "US".into()], true, Vec::new()));
         let allowances = dir.as_deref().map(load_allowances).unwrap_or_default();
         // 仅当系统代理确实指向本内核端口且本内核 API 在线时，才判定为已连接（避免被其他端口如 7897 误判）
         let connected = is_system_proxy_enabled_for_port(port) && controller_alive(&ctrl, &secret);
+        let init_bypass = bypass_rules.clone();
         let snap = ClashSnapshot {
             engine_dir: dir,
             connected,
@@ -256,6 +262,7 @@ impl ClashService {
             allowances,
             direct_cn,
             country_priority,
+            bypass_rules,
             status_text: if connected {
                 format!("代理已连接（127.0.0.1:{port}）")
             } else {
@@ -277,8 +284,9 @@ impl ClashService {
                 ..Default::default()
             },
         };
-        // 若代理已在运行，启动时后台拉取一次节点与延迟；若开启了 TUN 模式但当前未激活，自动尝试重新开启
+        // 若代理已在运行，启动时同步一次系统代理绕过规则（含 Tailscale/CGNAT 与自定义白名单）并后台拉取节点与延迟；若 TUN 未激活则自动尝试开启
         if connected {
+            let _ = set_system_proxy(true, port, &init_bypass);
             let bg = svc.clone();
             std::thread::Builder::new()
                 .name("daozai-clash-init".into())
@@ -317,10 +325,10 @@ impl ClashService {
             .as_deref()
             .map(read_engine_params)
             .unwrap_or((7897, "127.0.0.1:9097".into(), String::new()));
-        let (sources, direct_cn, country_priority, tun_mode) = dir
+        let (sources, direct_cn, country_priority, tun_mode, bypass_rules) = dir
             .as_deref()
             .map(load_engine_settings)
-            .unwrap_or_else(|| (Vec::new(), true, vec!["SG".into(), "KR".into(), "US".into()], true));
+            .unwrap_or_else(|| (Vec::new(), true, vec!["SG".into(), "KR".into(), "US".into()], true, Vec::new()));
         let allowances = dir.as_deref().map(load_allowances).unwrap_or_default();
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.engine_dir = dir;
@@ -329,6 +337,7 @@ impl ClashService {
         st.direct_cn = direct_cn;
         st.country_priority = country_priority;
         st.tun_mode = tun_mode;
+        st.bypass_rules = bypass_rules;
         st.allowances = allowances;
     }
 
@@ -878,6 +887,7 @@ impl ClashService {
         let connected = st.connected;
         let prev_mode = st.mode.clone();
         let tun_mode = st.tun_mode;
+        let bypass_rules = st.bypass_rules.clone();
         // 立刻清空旧订阅的节点列表、延迟与国家筛选，避免切换期间界面残留上一个订阅的状态
         st.nodes.clear();
         st.node_delays.clear();
@@ -892,7 +902,7 @@ impl ClashService {
 
         if let Some(dir) = dir {
             let _ = save_engine_settings(&dir, &sources, direct_cn, &prio);
-            let _ = sync_config_yaml_with_active_source(&dir, &sources);
+            let _ = sync_config_yaml_with_active_source(&dir, &sources, &bypass_rules);
             // 关键：必须删除旧的 providers/sub0.yaml 缓存，否则 mihomo 在 interval=3600 内会继续加载旧订阅节点
             if active_is_http {
                 let _ = std::fs::remove_file(dir.join("data").join("providers").join("sub0.yaml"));
@@ -1132,6 +1142,123 @@ impl ClashService {
         }
     }
 
+    /// 添加一条或多条直连白名单（支持逗号/分号/空格分隔，自动识别 IP、CIDR 网段、通配符或域名，支持直接粘贴带端口的网址），
+    /// 并实时同步系统代理与 mihomo 配置。
+    pub fn add_bypass_rules(&self, raw_input: &str, ctx: eframe::egui::Context) -> Result<Vec<String>, String> {
+        let pieces: Vec<&str> = raw_input
+            .split(|c: char| matches!(c, ',' | '，' | ';' | '；' | '\n' | '\r' | '\t' | ' '))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if pieces.is_empty() {
+            return Err("请输入要放行的 IP、网段（如 192.168.50.0/24）或域名".into());
+        }
+        let mut normalized = Vec::new();
+        for piece in pieces {
+            let item = normalize_bypass_entry(piece)?;
+            if !normalized.iter().any(|x: &String| x.eq_ignore_ascii_case(&item)) {
+                normalized.push(item);
+            }
+        }
+        let (added, dir, sources, bypass_rules, connected, port) = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut added = Vec::new();
+            for item in normalized {
+                if !st.bypass_rules.iter().any(|x| x.eq_ignore_ascii_case(&item)) {
+                    st.bypass_rules.push(item.clone());
+                    added.push(item);
+                }
+            }
+            if added.is_empty() {
+                return Err("该 IP / 网段已在直连白名单中".into());
+            }
+            (
+                added,
+                st.engine_dir.clone(),
+                st.sources.clone(),
+                st.bypass_rules.clone(),
+                st.connected,
+                st.port,
+            )
+        };
+        if let Some(dir) = dir.as_deref() {
+            let _ = save_bypass_rules(dir, &bypass_rules);
+            let _ = sync_config_yaml_with_active_source(dir, &sources, &bypass_rules);
+        }
+        if connected {
+            let _ = set_system_proxy(true, port, &bypass_rules);
+            self.reload_bypass_in_mihomo(ctx.clone());
+        }
+        ctx.request_repaint();
+        Ok(added)
+    }
+
+    pub fn remove_bypass_rule(&self, idx: usize, ctx: eframe::egui::Context) -> Option<String> {
+        let (removed, dir, sources, bypass_rules, connected, port) = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if idx >= st.bypass_rules.len() {
+                return None;
+            }
+            let removed = st.bypass_rules.remove(idx);
+            (
+                removed,
+                st.engine_dir.clone(),
+                st.sources.clone(),
+                st.bypass_rules.clone(),
+                st.connected,
+                st.port,
+            )
+        };
+        if let Some(dir) = dir.as_deref() {
+            let _ = save_bypass_rules(dir, &bypass_rules);
+            let _ = sync_config_yaml_with_active_source(dir, &sources, &bypass_rules);
+        }
+        if connected {
+            let _ = set_system_proxy(true, port, &bypass_rules);
+            self.reload_bypass_in_mihomo(ctx.clone());
+        }
+        ctx.request_repaint();
+        Some(removed)
+    }
+
+    fn reload_bypass_in_mihomo(&self, ctx: eframe::egui::Context) {
+        let snap = self.snapshot();
+        let Some(dir) = snap.engine_dir else {
+            return;
+        };
+        let prev_mode = snap.mode;
+        let tun_mode = snap.tun_mode;
+        let prev_group = snap.group;
+        let prev_node = snap.current_node;
+        let me = self.clone();
+        std::thread::Builder::new()
+            .name("daozai-clash-reload-bypass".into())
+            .spawn(move || {
+                let (_port, ctrl, secret) = read_engine_params(&dir);
+                if !controller_alive(&ctrl, &secret) {
+                    return;
+                }
+                let cfg = dir.join("data").join("config.yaml");
+                if reload_mihomo_config(&ctrl, &secret, &cfg) {
+                    std::thread::sleep(Duration::from_millis(350));
+                    if !prev_mode.is_empty() && prev_mode != "rule" {
+                        let _ = patch_mihomo_mode(&ctrl, &secret, &prev_mode);
+                    }
+                    if tun_mode {
+                        let active = patch_mihomo_tun(&ctrl, &secret, true);
+                        let mut st = me.state.lock().unwrap_or_else(|e| e.into_inner());
+                        st.tun_active = active;
+                    }
+                    if !prev_group.is_empty() && !prev_node.is_empty() {
+                        let _ = pin_ai_exit_if_present(&ctrl, &secret, &prev_node);
+                        let _ = select_group_node(&ctrl, &secret, &prev_group, &prev_node);
+                    }
+                }
+                ctx.request_repaint();
+            })
+            .ok();
+    }
+
     pub fn refresh_allowances(&self, ctx: eframe::egui::Context) {
         {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -1175,7 +1302,7 @@ impl ClashService {
         if let Some(mut child) = self.child.lock().unwrap_or_else(|e| e.into_inner()).take() {
             let _ = child.kill();
             let _ = child.wait();
-            let _ = set_system_proxy(false, 7897);
+            let _ = set_system_proxy(false, 7897, &[]);
         }
     }
 
@@ -1193,8 +1320,8 @@ impl ClashService {
         if !cfg.is_file() {
             return Err(format!("找不到代理配置：{}", cfg.display()));
         }
-        // 将当前勾选的订阅同步写入 data/config.yaml，避免内核仍加载旧订阅
-        let sub_changed = sync_config_yaml_with_active_source(&dir, &snap.sources);
+        // 将当前勾选的订阅与自定义直连白名单同步写入 data/config.yaml，避免内核仍加载旧配置
+        let sub_changed = sync_config_yaml_with_active_source(&dir, &snap.sources, &snap.bypass_rules);
         let (port, ctrl, secret) = read_engine_params(&dir);
 
         if !controller_alive(&ctrl, &secret) {
@@ -1247,7 +1374,7 @@ impl ClashService {
         } else {
             false
         };
-        set_system_proxy(true, port)?;
+        set_system_proxy(true, port, &snap.bypass_rules)?;
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.connected = true;
         st.port = port;
@@ -1269,7 +1396,7 @@ impl ClashService {
                 let _ = patch_mihomo_tun(&ctrl, &secret, false);
             }
         }
-        let _ = set_system_proxy(false, port);
+        let _ = set_system_proxy(false, port, &[]);
         if let Some(mut child) = self.child.lock().unwrap_or_else(|e| e.into_inner()).take() {
             let _ = child.kill();
             let _ = child.wait();
@@ -1808,16 +1935,17 @@ fn host_from_url(url: &str) -> String {
     host.strip_prefix("www.").unwrap_or(host).to_string()
 }
 
-fn load_engine_settings(dir: &Path) -> (Vec<ProxySource>, bool, Vec<String>, bool) {
+fn load_engine_settings(dir: &Path) -> (Vec<ProxySource>, bool, Vec<String>, bool, Vec<String>) {
     let mut sources = Vec::new();
     let mut direct_cn = true;
     let mut prio = vec!["SG".to_string(), "KR".to_string(), "US".to_string()];
     let mut tun_mode = true;
+    let mut bypass_rules = Vec::new();
     let Ok(raw) = std::fs::read_to_string(dir.join("settings.json")) else {
-        return (sources, direct_cn, prio, tun_mode);
+        return (sources, direct_cn, prio, tun_mode, bypass_rules);
     };
     let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
-        return (sources, direct_cn, prio, tun_mode);
+        return (sources, direct_cn, prio, tun_mode, bypass_rules);
     };
     if let Some(arr) = val.get("sources").and_then(|v| v.as_array()) {
         for item in arr {
@@ -1847,7 +1975,39 @@ fn load_engine_settings(dir: &Path) -> (Vec<ProxySource>, bool, Vec<String>, boo
             prio = parsed;
         }
     }
-    (sources, direct_cn, prio, tun_mode)
+    if let Some(arr) = val.get("bypass_rules").and_then(|v| v.as_array()) {
+        for x in arr {
+            if let Some(s) = x.as_str() {
+                if let Ok(norm) = normalize_bypass_entry(s) {
+                    if !bypass_rules.iter().any(|existing: &String| existing.eq_ignore_ascii_case(&norm)) {
+                        bypass_rules.push(norm);
+                    }
+                }
+            }
+        }
+    }
+    (sources, direct_cn, prio, tun_mode, bypass_rules)
+}
+
+fn save_bypass_rules(dir: &Path, bypass_rules: &[String]) -> Result<(), String> {
+    let path = dir.join("settings.json");
+    let mut root = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+    root.insert(
+        "bypass_rules".into(),
+        serde_json::Value::Array(
+            bypass_rules
+                .iter()
+                .map(|r| serde_json::Value::String(r.clone()))
+                .collect(),
+        ),
+    );
+    let bytes = serde_json::to_vec_pretty(&serde_json::Value::Object(root))
+        .map_err(|e| format!("序列化代理配置失败：{e}"))?;
+    crate::model::atomic_write(&path, &bytes).map_err(|e| format!("保存 settings.json 失败：{e}"))
 }
 
 fn save_tun_mode(dir: &Path, tun_mode: bool) -> Result<(), String> {
@@ -2118,67 +2278,405 @@ fn url_encode(s: &str) -> String {
     out
 }
 
-/// 将 `settings.json` 中当前启用的订阅（HTTP 链接或本地 YAML）同步写入 `data/config.yaml` 的 `sub0` provider。
-fn sync_config_yaml_with_active_source(dir: &Path, sources: &[ProxySource]) -> bool {
-    let Some(active) = sources.iter().find(|s| s.enabled) else {
-        return false;
-    };
-    let is_http = active.kind == "http" && !active.url.trim().is_empty();
-    let is_file = active.kind == "file" && !active.path.trim().is_empty();
-    if !is_http && !is_file {
-        return false;
+const CUSTOM_BYPASS_TAG: &str = "# daozai-bypass";
+
+fn parse_ipv4_cidr(s: &str) -> Option<(std::net::Ipv4Addr, u8)> {
+    let (ip_str, prefix_str) = s.split_once('/')?;
+    let ip: std::net::Ipv4Addr = ip_str.parse().ok()?;
+    let prefix: u8 = prefix_str.parse().ok()?;
+    if prefix == 0 || prefix > 32 {
+        return None;
     }
+    let mask = u32::MAX.checked_shl(32 - prefix as u32).unwrap_or(0);
+    let net = std::net::Ipv4Addr::from(u32::from(ip) & mask);
+    Some((net, prefix))
+}
+
+fn parse_ipv6_cidr(s: &str) -> Option<(std::net::Ipv6Addr, u8)> {
+    let (ip_str, prefix_str) = s.split_once('/')?;
+    let ip: std::net::Ipv6Addr = ip_str.parse().ok()?;
+    let prefix: u8 = prefix_str.parse().ok()?;
+    if prefix < 8 || prefix > 128 {
+        return None;
+    }
+    Some((ip, prefix))
+}
+
+fn parse_ipv4_wildcard(s: &str) -> Option<(std::net::Ipv4Addr, u8)> {
+    let prefix_str = s.strip_suffix(".*")?;
+    let parts: Vec<&str> = prefix_str.split('.').collect();
+    if parts.is_empty() || parts.len() > 3 {
+        return None;
+    }
+    let mut octets = [0u8; 4];
+    for (i, p) in parts.iter().enumerate() {
+        octets[i] = p.parse::<u8>().ok()?;
+    }
+    let prefix = (parts.len() as u8) * 8;
+    Some((std::net::Ipv4Addr::from(octets), prefix))
+}
+
+/// 校验并规范化用户输入的一条直连白名单条目（支持 IPv4 / IPv4 CIDR / IPv4 通配符 / IPv6 / IPv6 CIDR / 域名，
+/// 也支持直接粘贴 `http://100.112.115.20:5666/path` 或 `100.112.115.20:5666`）。
+pub fn normalize_bypass_entry(raw: &str) -> Result<String, String> {
+    let mut s = raw.trim();
+    if s.is_empty() {
+        return Err("请输入有效的 IP、网段或域名".into());
+    }
+    let had_scheme = s.starts_with("http://") || s.starts_with("https://");
+    if let Some(rest) = s.strip_prefix("http://").or_else(|| s.strip_prefix("https://")) {
+        s = rest.split('/').next().unwrap_or("");
+        s = s.split('?').next().unwrap_or("");
+        s = s.split('#').next().unwrap_or("");
+    }
+    if s.starts_with('[') {
+        if let Some(end) = s.find(']') {
+            s = &s[1..end];
+        }
+    } else if !s.contains('/') || had_scheme {
+        if let Some((host, port)) = s.rsplit_once(':') {
+            if !host.contains(':') && !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()) {
+                s = host;
+            }
+        }
+    }
+    let s = s.trim();
+    if s.is_empty() || s.len() > 253 || s.chars().any(|c| c.is_control() || c.is_whitespace() || matches!(c, '"' | '\'' | '\\' | '#')) {
+        return Err(format!("「{raw}」格式无效，请输入 IP、网段（如 192.168.50.0/24）或域名"));
+    }
+    if let Ok(ip) = s.parse::<std::net::Ipv4Addr>() {
+        return Ok(ip.to_string());
+    }
+    if let Some((net, prefix)) = parse_ipv4_cidr(s) {
+        return Ok(format!("{net}/{prefix}"));
+    }
+    if parse_ipv4_wildcard(s).is_some() {
+        return Ok(s.to_string());
+    }
+    if let Ok(ip6) = s.parse::<std::net::Ipv6Addr>() {
+        return Ok(ip6.to_string());
+    }
+    if let Some((ip6, prefix)) = parse_ipv6_cidr(s) {
+        return Ok(format!("{ip6}/{prefix}"));
+    }
+    let lower = s.to_ascii_lowercase();
+    let lower = if let Some(rest) = lower.strip_prefix("+.") {
+        format!("*.{rest}")
+    } else {
+        lower
+    };
+    let domain_body = lower.strip_prefix("*.").unwrap_or(&lower);
+    let valid_domain = !domain_body.is_empty()
+        && !domain_body.starts_with('.')
+        && !domain_body.ends_with('.')
+        && !domain_body.contains("..")
+        && domain_body.contains('.')
+        && domain_body
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.'));
+    if valid_domain {
+        return Ok(lower);
+    }
+    Err(format!("「{raw}」格式无效，支持 IP（100.112.115.20）、网段（192.168.50.0/24）或域名（*.nas.local）"))
+}
+
+/// 返回界面展示用的简短类型标签。
+pub fn bypass_entry_kind(entry: &str) -> &'static str {
+    if entry.parse::<std::net::Ipv4Addr>().is_ok() {
+        "IP"
+    } else if parse_ipv4_cidr(entry).is_some() || parse_ipv4_wildcard(entry).is_some() {
+        "网段"
+    } else if entry.parse::<std::net::Ipv6Addr>().is_ok() || parse_ipv6_cidr(entry).is_some() {
+        "IPv6"
+    } else {
+        "域名"
+    }
+}
+
+fn ipv4_cidr_to_wininet_tokens(net: std::net::Ipv4Addr, prefix: u8) -> Vec<String> {
+    let base = u32::from(net);
+    let [a, b, c, _] = net.octets();
+    if prefix == 32 {
+        return vec![net.to_string()];
+    }
+    if prefix >= 28 {
+        let count = 1u32 << (32 - prefix);
+        return (0..count).map(|i| std::net::Ipv4Addr::from(base + i).to_string()).collect();
+    }
+    if prefix >= 24 {
+        return vec![format!("{a}.{b}.{c}.*")];
+    }
+    if prefix >= 16 {
+        let count = 1u32 << (24 - prefix);
+        if count <= 64 {
+            return (0..count).map(|i| format!("{a}.{b}.{}.*", c as u32 + i)).collect();
+        }
+        return vec![format!("{a}.{b}.*")];
+    }
+    if prefix >= 8 {
+        let count = 1u32 << (16 - prefix);
+        if count <= 64 {
+            return (0..count).map(|i| format!("{a}.{}.*", b as u32 + i)).collect();
+        }
+        return vec![format!("{a}.*")];
+    }
+    vec![format!("{net}/{prefix}")]
+}
+
+fn bypass_entry_wininet_tokens(entry: &str) -> Vec<String> {
+    if let Ok(ip) = entry.parse::<std::net::Ipv4Addr>() {
+        return vec![ip.to_string()];
+    }
+    if let Some((net, prefix)) = parse_ipv4_cidr(entry) {
+        return ipv4_cidr_to_wininet_tokens(net, prefix);
+    }
+    if parse_ipv4_wildcard(entry).is_some() {
+        return vec![entry.to_string()];
+    }
+    if entry.parse::<std::net::Ipv6Addr>().is_ok() || parse_ipv6_cidr(entry).is_some() {
+        return Vec::new();
+    }
+    vec![entry.to_string()]
+}
+
+fn bypass_entry_mihomo_parts(entry: &str) -> (Option<String>, Option<String>, Option<String>) {
+    // 返回 (fake_ip_filter, route_exclude_cidr, clash_rule)
+    if let Ok(ip) = entry.parse::<std::net::Ipv4Addr>() {
+        let cidr = format!("{ip}/32");
+        return (None, Some(cidr.clone()), Some(format!("IP-CIDR,{cidr},DIRECT,no-resolve")));
+    }
+    if let Some((net, prefix)) = parse_ipv4_cidr(entry) {
+        let cidr = format!("{net}/{prefix}");
+        return (None, Some(cidr.clone()), Some(format!("IP-CIDR,{cidr},DIRECT,no-resolve")));
+    }
+    if let Some((net, prefix)) = parse_ipv4_wildcard(entry) {
+        let cidr = format!("{net}/{prefix}");
+        return (None, Some(cidr.clone()), Some(format!("IP-CIDR,{cidr},DIRECT,no-resolve")));
+    }
+    if let Ok(ip6) = entry.parse::<std::net::Ipv6Addr>() {
+        let cidr = format!("{ip6}/128");
+        return (None, Some(cidr.clone()), Some(format!("IP-CIDR6,{cidr},DIRECT,no-resolve")));
+    }
+    if let Some((ip6, prefix)) = parse_ipv6_cidr(entry) {
+        let cidr = format!("{ip6}/{prefix}");
+        return (None, Some(cidr.clone()), Some(format!("IP-CIDR6,{cidr},DIRECT,no-resolve")));
+    }
+    let rule = if let Some(suffix) = entry.strip_prefix("*.") {
+        format!("DOMAIN-SUFFIX,{suffix},DIRECT")
+    } else {
+        format!("DOMAIN,{entry},DIRECT")
+    };
+    (Some(entry.to_string()), None, Some(rule))
+}
+
+/// 为 `data/config.yaml` 同步内置 Tailscale/CGNAT 绕过配置与用户自定义直连白名单（幂等、支持增删）：
+/// - 内置规则补齐 `*.ts.net`、`100.64.0.0/10`、`fd7a:115c:a1e0::/48`；
+/// - 自定义规则以 `# daozai-bypass` 标记写入 `fake-ip-filter`、`tun.route-exclude-address` 与 `rules`，删改时自动清理重建。
+fn ensure_tailscale_bypass_in_config_yaml(raw: &str) -> (String, bool) {
+    sync_bypass_rules_in_config_yaml(raw, &[])
+}
+
+fn sync_bypass_rules_in_config_yaml(raw: &str, custom_rules: &[String]) -> (String, bool) {
+    let cleaned_lines: Vec<&str> = raw
+        .lines()
+        .filter(|line| !line.trim_end().ends_with(CUSTOM_BYPASS_TAG))
+        .collect();
+    let base = if cleaned_lines.is_empty() {
+        String::new()
+    } else {
+        let mut s = cleaned_lines.join("\n");
+        s.push('\n');
+        s
+    };
+
+    let mut custom_fake_ips: Vec<String> = Vec::new();
+    let mut custom_excludes: Vec<String> = Vec::new();
+    let mut custom_clash_rules: Vec<String> = Vec::new();
+    for entry in custom_rules {
+        let (fip, exc, rule) = bypass_entry_mihomo_parts(entry);
+        if let Some(f) = fip {
+            if !custom_fake_ips.contains(&f) {
+                custom_fake_ips.push(f);
+            }
+        }
+        if let Some(e) = exc {
+            if !custom_excludes.contains(&e) {
+                custom_excludes.push(e);
+            }
+        }
+        if let Some(r) = rule {
+            if !custom_clash_rules.contains(&r) {
+                custom_clash_rules.push(r);
+            }
+        }
+    }
+
+    let need_builtin_fake_ip = base.contains("fake-ip-filter:") && !base.contains("ts.net");
+    let has_tun_block = base.contains("\ntun:\n") || base.starts_with("tun:\n") || base.contains("\ntun:\r\n");
+    let has_route_exclude = base.contains("route-exclude-address:");
+    let need_builtin_tun = has_tun_block && !has_route_exclude;
+    let need_rule_ts = base.contains("rules:") && !base.contains("DOMAIN-SUFFIX,ts.net,DIRECT");
+    let need_rule_v4 = base.contains("rules:") && !base.contains("100.64.0.0/10");
+    let need_rule_v6 = base.contains("rules:") && !base.contains("fd7a:115c:a1e0::/48");
+
+    let mut out: Vec<String> = Vec::new();
+    let mut inserted_fake_ip = false;
+    let mut inserted_tun_exclude = false;
+    let mut inserted_rules = false;
+    let mut in_tun = false;
+
+    for line in base.lines() {
+        let trimmed = line.trim();
+        if trimmed == "tun:" {
+            in_tun = true;
+        } else if in_tun && !line.starts_with(' ') && !trimmed.is_empty() {
+            if need_builtin_tun && !inserted_tun_exclude {
+                out.push("  route-exclude-address:".into());
+                out.push("    - 100.64.0.0/10".into());
+                out.push("    - fd7a:115c:a1e0::/48".into());
+                for exc in &custom_excludes {
+                    out.push(format!("    - {exc} {CUSTOM_BYPASS_TAG}"));
+                }
+                inserted_tun_exclude = true;
+            }
+            in_tun = false;
+        }
+
+        out.push(line.to_string());
+
+        if !inserted_fake_ip && trimmed == "fake-ip-filter:" {
+            if need_builtin_fake_ip {
+                out.push("    - \"*.ts.net\"".into());
+            }
+            for f in &custom_fake_ips {
+                out.push(format!("    - \"{f}\" {CUSTOM_BYPASS_TAG}"));
+            }
+            inserted_fake_ip = true;
+        }
+        if in_tun && !inserted_tun_exclude {
+            if has_route_exclude && trimmed == "route-exclude-address:" {
+                for exc in &custom_excludes {
+                    out.push(format!("    - {exc} {CUSTOM_BYPASS_TAG}"));
+                }
+                inserted_tun_exclude = true;
+            } else if need_builtin_tun && trimmed.starts_with("auto-route:") {
+                out.push("  route-exclude-address:".into());
+                out.push("    - 100.64.0.0/10".into());
+                out.push("    - fd7a:115c:a1e0::/48".into());
+                for exc in &custom_excludes {
+                    out.push(format!("    - {exc} {CUSTOM_BYPASS_TAG}"));
+                }
+                inserted_tun_exclude = true;
+            }
+        }
+        if !inserted_rules
+            && (trimmed == "- IP-CIDR,100.64.0.0/10,DIRECT,no-resolve"
+                || (need_rule_v4 && trimmed == "rules:"))
+        {
+            if need_rule_v4 {
+                out.push("  - IP-CIDR,100.64.0.0/10,DIRECT,no-resolve".into());
+            }
+            if need_rule_v6 {
+                out.push("  - IP-CIDR6,fd7a:115c:a1e0::/48,DIRECT,no-resolve".into());
+            }
+            if need_rule_ts {
+                out.push("  - DOMAIN-SUFFIX,ts.net,DIRECT".into());
+            }
+            for r in &custom_clash_rules {
+                out.push(format!("  - {r} {CUSTOM_BYPASS_TAG}"));
+            }
+            inserted_rules = true;
+        }
+    }
+
+    if in_tun && need_builtin_tun && !inserted_tun_exclude {
+        out.push("  route-exclude-address:".into());
+        out.push("    - 100.64.0.0/10".into());
+        out.push("    - fd7a:115c:a1e0::/48".into());
+        for exc in &custom_excludes {
+            out.push(format!("    - {exc} {CUSTOM_BYPASS_TAG}"));
+        }
+    }
+
+    let mut body = out.join("\n");
+    if !body.is_empty() {
+        body.push('\n');
+    }
+    let normalized_raw = raw.replace("\r\n", "\n");
+    let changed = body != normalized_raw;
+    (body, changed)
+}
+
+/// 将 `settings.json` 中当前启用的订阅（HTTP 链接或本地 YAML）同步写入 `data/config.yaml` 的 `sub0` provider，
+/// 同时确保 Tailscale / CGNAT 与用户自定义直连白名单就绪。
+fn sync_config_yaml_with_active_source(dir: &Path, sources: &[ProxySource], bypass_rules: &[String]) -> bool {
     let cfg_path = dir.join("data").join("config.yaml");
     let Ok(raw) = std::fs::read_to_string(&cfg_path) else {
         return false;
     };
-    let target_type = if is_http { "http" } else { "file" };
-    let target_url = if is_http { active.url.trim() } else { "" };
-    let mut in_sub0 = false;
-    let mut changed = false;
-    let mut out_lines: Vec<String> = Vec::new();
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        if trimmed == "sub0:" {
-            in_sub0 = true;
-        } else if in_sub0 && !line.starts_with("    ") && !trimmed.is_empty() {
-            in_sub0 = false;
-        }
-        if in_sub0 && line.starts_with("    type:") {
-            let new_line = format!("    type: {target_type}");
-            if line != new_line {
-                changed = true;
+    let (mut working, bypass_changed) = sync_bypass_rules_in_config_yaml(&raw, bypass_rules);
+    let mut sub_changed = false;
+    let mut is_file_active = false;
+    let mut active_file_path = String::new();
+
+    if let Some(active) = sources.iter().find(|s| s.enabled) {
+        let is_http = active.kind == "http" && !active.url.trim().is_empty();
+        let is_file = active.kind == "file" && !active.path.trim().is_empty();
+        if is_http || is_file {
+            is_file_active = is_file;
+            active_file_path = active.path.trim().to_string();
+            let target_type = if is_http { "http" } else { "file" };
+            let target_url = if is_http { active.url.trim() } else { "" };
+            let mut in_sub0 = false;
+            let mut out_lines: Vec<String> = Vec::new();
+            for line in working.lines() {
+                let trimmed = line.trim();
+                if trimmed == "sub0:" {
+                    in_sub0 = true;
+                } else if in_sub0 && !line.starts_with("    ") && !trimmed.is_empty() {
+                    in_sub0 = false;
+                }
+                if in_sub0 && line.starts_with("    type:") {
+                    let new_line = format!("    type: {target_type}");
+                    if line != new_line {
+                        sub_changed = true;
+                    }
+                    out_lines.push(new_line);
+                } else if in_sub0 && line.starts_with("    url:") {
+                    let new_line = format!("    url: \"{target_url}\"");
+                    if line != new_line {
+                        sub_changed = true;
+                    }
+                    out_lines.push(new_line);
+                } else {
+                    out_lines.push(line.to_string());
+                }
             }
-            out_lines.push(new_line);
-        } else if in_sub0 && line.starts_with("    url:") {
-            let new_line = format!("    url: \"{target_url}\"");
-            if line != new_line {
-                changed = true;
+            if sub_changed {
+                let mut body = out_lines.join("\n");
+                body.push('\n');
+                working = body;
             }
-            out_lines.push(new_line);
-        } else {
-            out_lines.push(line.to_string());
         }
     }
-    if changed {
-        let mut body = out_lines.join("\n");
-        body.push('\n');
-        let _ = crate::model::atomic_write(&cfg_path, body.as_bytes());
+
+    if sub_changed || bypass_changed {
+        let _ = crate::model::atomic_write(&cfg_path, working.as_bytes());
     }
     let sub0_cache = dir.join("data").join("providers").join("sub0.yaml");
-    if is_file {
-        let src_path = Path::new(active.path.trim());
+    if is_file_active {
+        let src_path = Path::new(&active_file_path);
         if src_path.is_file() {
             if let Some(parent) = sub0_cache.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
             let _ = std::fs::copy(src_path, &sub0_cache);
-            changed = true;
+            sub_changed = true;
         }
-    } else if changed {
+    } else if sub_changed {
         let _ = std::fs::remove_file(&sub0_cache);
     }
-    changed
+    sub_changed || bypass_changed
 }
 
 /// 通知正在运行的 mihomo 热重载 `data/config.yaml`（切换订阅后立即生效）。
@@ -2265,10 +2763,41 @@ fn is_system_proxy_enabled_for_port(_port: u16) -> bool {
     false
 }
 
+/// 生成 Windows WinINET / Chromium 兼容的系统代理绕过列表：
+/// 包含本机回环、RFC 1918 私网、RFC 6598 共享地址空间（Tailscale / CGNAT `100.64.0.0/10`）、`*.ts.net` 以及用户自定义白名单。
+fn system_proxy_bypass(custom_rules: &[String]) -> String {
+    let mut parts: Vec<String> = vec![
+        "localhost".into(),
+        "127.*".into(),
+        "192.168.*".into(),
+        "10.*".into(),
+    ];
+    for b in 16..=31 {
+        parts.push(format!("172.{b}.*"));
+    }
+    for b in 64..=127 {
+        parts.push(format!("100.{b}.*"));
+    }
+    parts.extend([
+        "*.ts.net".into(),
+        "*.local".into(),
+        "*.lan".into(),
+    ]);
+    for entry in custom_rules {
+        for tok in bypass_entry_wininet_tokens(entry) {
+            if !parts.iter().any(|p| p.eq_ignore_ascii_case(&tok)) {
+                parts.push(tok);
+            }
+        }
+    }
+    parts.push("<local>".into());
+    parts.join(";")
+}
+
 /// 参考 clash-verge-rev (`sysproxy`) 实现：通过 WinINET `INTERNET_OPTION_PER_CONNECTION_OPTION (75)`
 /// 原子更新 Windows `DefaultConnectionSettings` 与系统代理注册表，确保 Chrome / Edge 等浏览器即时生效。
 #[cfg(windows)]
-fn set_system_proxy(enable: bool, port: u16) -> Result<(), String> {
+fn set_system_proxy(enable: bool, port: u16, custom_bypass: &[String]) -> Result<(), String> {
     const INTERNET_OPTION_REFRESH: u32 = 37;
     const INTERNET_OPTION_SETTINGS_CHANGED: u32 = 39;
     const INTERNET_OPTION_PER_CONNECTION_OPTION: u32 = 75;
@@ -2315,9 +2844,7 @@ fn set_system_proxy(enable: bool, port: u16) -> Result<(), String> {
     }
 
     let mut server_w = wide(&format!("127.0.0.1:{port}"));
-    let mut bypass_w = wide(
-        "localhost;127.*;192.168.*;10.*;172.16.*;172.17.*;172.18.*;172.19.*;172.20.*;172.21.*;172.22.*;172.23.*;172.24.*;172.25.*;172.26.*;172.27.*;172.28.*;172.29.*;172.30.*;172.31.*;<local>",
-    );
+    let mut bypass_w = wide(&system_proxy_bypass(custom_bypass));
 
     unsafe {
         if enable {
@@ -2385,7 +2912,7 @@ fn set_system_proxy(enable: bool, port: u16) -> Result<(), String> {
 }
 
 #[cfg(not(windows))]
-fn set_system_proxy(_enable: bool, _port: u16) -> Result<(), String> {
+fn set_system_proxy(_enable: bool, _port: u16, _custom_bypass: &[String]) -> Result<(), String> {
     Ok(())
 }
 
@@ -2542,5 +3069,61 @@ mod subscription_switch_tests {
         assert_eq!(snap.selected_country, None);
         assert!(!snap.refreshing_nodes);
         assert!(snap.status_text.contains("备用节点"));
+    }
+
+    #[test]
+    fn system_proxy_bypass_covers_tailscale_cgnat_and_magicdns() {
+        let custom = vec!["198.19.10.0/24".into(), "45.67.89.10".into(), "*.nas.home".into()];
+        let bypass = system_proxy_bypass(&custom);
+        let tokens: Vec<&str> = bypass.split(';').collect();
+        assert!(tokens.contains(&"100.64.*"));
+        assert!(tokens.contains(&"100.112.*"));
+        assert!(tokens.contains(&"100.127.*"));
+        assert!(!tokens.contains(&"100.63.*"));
+        assert!(!tokens.contains(&"100.128.*"));
+        assert!(tokens.contains(&"*.ts.net"));
+        assert!(tokens.contains(&"198.19.10.*"));
+        assert!(tokens.contains(&"45.67.89.10"));
+        assert!(tokens.contains(&"*.nas.home"));
+        assert_eq!(tokens.last().copied(), Some("<local>"));
+    }
+
+    #[test]
+    fn normalize_bypass_entry_parses_urls_ips_cidrs_wildcards_and_domains() {
+        assert_eq!(normalize_bypass_entry("http://100.112.115.20:5666/web").unwrap(), "100.112.115.20");
+        assert_eq!(normalize_bypass_entry("100.112.115.20:5666").unwrap(), "100.112.115.20");
+        assert_eq!(normalize_bypass_entry("192.168.50.1/24").unwrap(), "192.168.50.0/24");
+        assert_eq!(normalize_bypass_entry("10.20.*").unwrap(), "10.20.*");
+        assert_eq!(normalize_bypass_entry("+.Synology.ME").unwrap(), "*.synology.me");
+        assert_eq!(normalize_bypass_entry("fd7a:115c:a1e0::/48").unwrap(), "fd7a:115c:a1e0::/48");
+        assert!(normalize_bypass_entry("0.0.0.0/0").is_err());
+        assert!(normalize_bypass_entry("not a valid host").is_err());
+    }
+
+    #[test]
+    fn config_yaml_custom_bypass_sync_supports_add_and_clean_remove() {
+        let sample = "dns:\n  fake-ip-filter:\n    - \"*.lan\"\ntun:\n  enable: false\n  auto-route: true\nrules:\n  - IP-CIDR,100.64.0.0/10,DIRECT,no-resolve\n  - MATCH,自动选择\n";
+        let (patched, changed) = ensure_tailscale_bypass_in_config_yaml(sample);
+        assert!(changed);
+        assert!(patched.contains("    - \"*.ts.net\""));
+        assert!(patched.contains("  route-exclude-address:\n    - 100.64.0.0/10\n    - fd7a:115c:a1e0::/48"));
+        assert!(patched.contains("  - IP-CIDR6,fd7a:115c:a1e0::/48,DIRECT,no-resolve"));
+        assert!(patched.contains("  - DOMAIN-SUFFIX,ts.net,DIRECT"));
+        let (again, changed_again) = ensure_tailscale_bypass_in_config_yaml(&patched);
+        assert!(!changed_again);
+        assert_eq!(again, patched);
+
+        let custom = vec!["198.19.10.0/24".into(), "*.nas.home".into()];
+        let (with_custom, c1) = sync_bypass_rules_in_config_yaml(&patched, &custom);
+        assert!(c1);
+        assert!(with_custom.contains("    - 198.19.10.0/24 # daozai-bypass"));
+        assert!(with_custom.contains("  - IP-CIDR,198.19.10.0/24,DIRECT,no-resolve # daozai-bypass"));
+        assert!(with_custom.contains("    - \"*.nas.home\" # daozai-bypass"));
+        assert!(with_custom.contains("  - DOMAIN-SUFFIX,nas.home,DIRECT # daozai-bypass"));
+
+        let (removed, c2) = sync_bypass_rules_in_config_yaml(&with_custom, &[]);
+        assert!(c2);
+        assert!(!removed.contains("daozai-bypass"));
+        assert_eq!(removed, patched);
     }
 }

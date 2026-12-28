@@ -12122,6 +12122,78 @@ fn mail_sender_grouping_folds_drills_down_marks_group_read_and_toggles_flat() {
     assert_eq!(flat_count, 2, "关闭按发件人聚合后应恢复平铺列表");
 }
 
+#[test]
+fn proxy_settings_allows_adding_and_removing_custom_bypass_subnets() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut h = H::new();
+    h.app.clash.set_test_snapshot(|st| {
+        st.engine_dir = None;
+        st.connected = false;
+        st.sources.clear();
+        st.nodes.clear();
+        st.allowances.clear();
+        st.bypass_rules.clear();
+    });
+    h.app.clash.ui.bypass_input = "http://198.19.10.25:5666, 192.168.50.1/24".into();
+    let render = |h: &mut H, events: Vec<egui::Event>| {
+        h.ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(760.0, 960.0))),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        h.app.clash_proxy_settings_ui(ui);
+                    });
+                });
+            },
+        )
+    };
+    let out = render(&mut h, vec![]);
+    let texts: Vec<&str> = out.shapes.iter().filter_map(|s| match &s.shape {
+        egui::Shape::Text(t) => Some(t.galley.text()),
+        _ => None,
+    }).collect();
+    assert!(texts.contains(&"直连放行网段 / IP"), "代理设置页应展示直连放行网段卡片");
+    let add_pt = out.shapes.iter().find_map(|s| match &s.shape {
+        egui::Shape::Text(t) if t.galley.text() == "添加放行" => Some(t.visual_bounding_rect().center()),
+        _ => None,
+    }).expect("应找到添加放行按钮");
+
+    for pressed in [true, false] {
+        render(&mut h, vec![
+            egui::Event::PointerMoved(add_pt),
+            egui::Event::PointerButton { pos: add_pt, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() },
+        ]);
+    }
+    let snap = h.app.clash.snapshot();
+    assert_eq!(snap.bypass_rules, vec!["198.19.10.25".to_string(), "192.168.50.0/24".to_string()]);
+    assert!(h.app.clash.ui.bypass_input.is_empty());
+
+    // 再次渲染并点击第一个条目的移除按钮
+    let out2 = render(&mut h, vec![]);
+    let first_rule_rect = out2.shapes.iter().find_map(|s| match &s.shape {
+        egui::Shape::Text(t) if t.galley.text() == "198.19.10.25" => Some(t.visual_bounding_rect()),
+        _ => None,
+    }).expect("应找到第一条放行规则文本");
+    let rm_pt = out2.shapes.iter().filter_map(|s| match &s.shape {
+        egui::Shape::Text(t) if t.galley.text() == "×" => {
+            let c = t.visual_bounding_rect().center();
+            ((c.y - first_rule_rect.center().y).abs() < 16.0 && c.x > first_rule_rect.right()).then_some(c)
+        }
+        _ => None,
+    }).min_by(|a, b| a.x.total_cmp(&b.x)).expect("应找到放行条目的移除按钮");
+    for pressed in [true, false] {
+        render(&mut h, vec![
+            egui::Event::PointerMoved(rm_pt),
+            egui::Event::PointerButton { pos: rm_pt, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() },
+        ]);
+    }
+    assert_eq!(h.app.clash.snapshot().bypass_rules, vec!["192.168.50.0/24".to_string()]);
+}
+
 #[cfg(all(windows, feature = "sdk-js"))]
 #[path = "plugin_status_ui_tests.rs"]
 mod plugin_status_ui_tests;

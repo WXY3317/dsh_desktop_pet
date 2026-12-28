@@ -94,6 +94,7 @@ dns:
   enhanced-mode: fake-ip
   fake-ip-range: 198.18.0.1/16
   fake-ip-filter:
+    - "*.ts.net"
     - "*.lan"
     - "*.local"
     - "*.localdomain"
@@ -122,6 +123,9 @@ tun:
   stack: mixed
   device: ClashOne
   auto-route: true
+  route-exclude-address:
+    - 100.64.0.0/10
+    - fd7a:115c:a1e0::/48
   auto-detect-interface: true
   strict-route: false
   dns-hijack:
@@ -165,6 +169,8 @@ rules:
   - IP-CIDR,172.16.0.0/12,DIRECT,no-resolve
   - IP-CIDR,192.168.0.0/16,DIRECT,no-resolve
   - IP-CIDR,100.64.0.0/10,DIRECT,no-resolve
+  - IP-CIDR6,fd7a:115c:a1e0::/48,DIRECT,no-resolve
+  - DOMAIN-SUFFIX,ts.net,DIRECT
   - IP-CIDR,169.254.0.0/16,DIRECT,no-resolve
   - IP-CIDR6,fe80::/10,DIRECT,no-resolve
   - DOMAIN-SUFFIX,openai.com,AI 出口

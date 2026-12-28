@@ -1561,7 +1561,184 @@ impl App {
             });
         });
 
-        // 4. 分流规则、紧凑国家优先级标签与可折叠高级路径
+        // 4. 直连放行网段 / IP（绕过系统代理与 TUN 虚拟网卡，支持自定义增删并实时热生效）
+        ui.add_space(10.0);
+        card_frame().show(ui, |ui| {
+            ui.set_width((full_w - 34.0).max(320.0));
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("直连放行网段 / IP").size(13.5).strong().color(text_primary));
+                ui.label(
+                    egui::RichText::new("绕过系统代理与 TUN 直连（增删实时生效）")
+                        .size(11.5)
+                        .color(text_muted),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let (bg, fg) = if snap.bypass_rules.is_empty() {
+                        (sub_bg, text_muted)
+                    } else {
+                        (green_soft, green)
+                    };
+                    egui::Frame::new()
+                        .fill(bg)
+                        .corner_radius(999.0)
+                        .inner_margin(egui::Margin::symmetric(9, 2))
+                        .show(ui, |ui| {
+                            ui.label(
+                                egui::RichText::new(format!("自定义 {} 条", snap.bypass_rules.len()))
+                                    .size(11.0)
+                                    .strong()
+                                    .color(fg),
+                            );
+                        });
+                });
+            });
+            ui.add_space(8.0);
+
+            // 内置默认放行说明条
+            egui::Frame::new()
+                .fill(sub_bg)
+                .stroke(egui::Stroke::new(1.0_f32, sub_border))
+                .corner_radius(8.0)
+                .inner_margin(egui::Margin::symmetric(10, 6))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(
+                        egui::RichText::new(
+                            "已内置放行：本机与常见局域网（127.0.0.0/8、10.0.0.0/8、172.16.0.0/12、192.168.0.0/16）· Tailscale / CGNAT（100.64.0.0/10、fd7a:115c:a1e0::/48、*.ts.net）",
+                        )
+                        .size(11.5)
+                        .color(text_muted),
+                    );
+                });
+            ui.add_space(8.0);
+
+            if snap.bypass_rules.is_empty() {
+                ui.label(
+                    egui::RichText::new("暂无自定义放行规则，可在下方添加 NAS / 内网 / 异地组网 IP、网段或域名。")
+                        .size(12.0)
+                        .color(text_muted),
+                );
+            } else {
+                let mut remove_idx: Option<usize> = None;
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+                    for (idx, rule) in snap.bypass_rules.iter().enumerate() {
+                        let kind = crate::clash_proxy::bypass_entry_kind(rule);
+                        egui::Frame::new()
+                            .fill(sub_bg)
+                            .stroke(egui::Stroke::new(1.0_f32, sub_border))
+                            .corner_radius(999.0)
+                            .inner_margin(egui::Margin::symmetric(8, 4))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 5.0;
+                                    egui::Frame::new()
+                                        .fill(accent_soft)
+                                        .corner_radius(999.0)
+                                        .inner_margin(egui::Margin::symmetric(6, 1))
+                                        .show(ui, |ui| {
+                                            ui.label(
+                                                egui::RichText::new(kind)
+                                                    .size(10.0)
+                                                    .strong()
+                                                    .color(accent),
+                                            );
+                                        });
+                                    ui.label(egui::RichText::new(rule).size(12.0).color(text_primary));
+                                    if ui
+                                        .add(
+                                            egui::Button::new(egui::RichText::new("×").size(12.5).color(text_muted))
+                                                .frame(false),
+                                        )
+                                        .on_hover_text("移除此直连放行规则")
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .clicked()
+                                    {
+                                        remove_idx = Some(idx);
+                                    }
+                                });
+                            });
+                    }
+                });
+                if let Some(idx) = remove_idx {
+                    if let Some(removed) = self.clash.remove_bypass_rule(idx, ui.ctx().clone()) {
+                        self.clash.ui.bypass_tip = format!(
+                            "已移除直连放行：{removed}{}",
+                            if snap.connected { "（已实时更新）" } else { "" }
+                        );
+                        self.clash.ui.bypass_tip_err = false;
+                    }
+                }
+            }
+
+            ui.add_space(8.0);
+            let bypass_input_w = (ui.available_width() - 96.0).max(180.0);
+            let mut submit_bypass = false;
+            ui.horizontal(|ui| {
+                egui::Frame::new()
+                    .fill(sub_bg)
+                    .stroke(egui::Stroke::new(1.0_f32, sub_border))
+                    .corner_radius(8.0)
+                    .inner_margin(egui::Margin::symmetric(8, 4))
+                    .show(ui, |ui| {
+                        let resp = ui.add(
+                            egui::TextEdit::singleline(&mut self.clash.ui.bypass_input)
+                                .frame(false)
+                                .desired_width((bypass_input_w - 18.0).max(140.0))
+                                .hint_text("输入 IP / 网段 / 域名，如 192.168.50.0/24、10.8.0.5、*.nas.local（支持直接粘贴网址）…"),
+                        );
+                        if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                            submit_bypass = true;
+                        }
+                    });
+                let add_bypass_btn = egui::Button::new(egui::RichText::new("添加放行").size(12.0).color(Color32::WHITE))
+                    .fill(accent)
+                    .corner_radius(8.0)
+                    .min_size(egui::vec2(82.0, 26.0));
+                if ui
+                    .add(add_bypass_btn)
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+                {
+                    submit_bypass = true;
+                }
+            });
+            if submit_bypass {
+                let raw = self.clash.ui.bypass_input.clone();
+                match self.clash.add_bypass_rules(&raw, ui.ctx().clone()) {
+                    Ok(added) => {
+                        self.clash.ui.bypass_input.clear();
+                        self.clash.ui.bypass_tip = format!(
+                            "已添加直连放行：{}{}",
+                            added.join("、"),
+                            if snap.connected { "（已实时生效）" } else { "（连接代理后生效）" }
+                        );
+                        self.clash.ui.bypass_tip_err = false;
+                    }
+                    Err(err) => {
+                        self.clash.ui.bypass_tip = err;
+                        self.clash.ui.bypass_tip_err = true;
+                    }
+                }
+            }
+            if !self.clash.ui.bypass_tip.is_empty() {
+                ui.add_space(6.0);
+                let (bg, fg) = if self.clash.ui.bypass_tip_err {
+                    (red_soft, red)
+                } else {
+                    (green_soft, green)
+                };
+                egui::Frame::new()
+                    .fill(bg)
+                    .corner_radius(8.0)
+                    .inner_margin(egui::Margin::symmetric(10, 5))
+                    .show(ui, |ui| {
+                        ui.label(egui::RichText::new(&self.clash.ui.bypass_tip).size(11.5).color(fg));
+                    });
+            }
+        });
+
+        // 5. 分流规则、紧凑国家优先级标签与可折叠高级路径
         ui.add_space(10.0);
         card_frame().show(ui, |ui| {
             ui.set_width((full_w - 34.0).max(320.0));
