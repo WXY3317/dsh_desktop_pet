@@ -1,6 +1,6 @@
 //! WorkBuddy 风格极简 AI 对话窗口 + 1:1 直连原版 `dsh_codex` AI 配置（`%APPDATA%\dsh-pet-standalone\config.json`）：
 //! - 直接读写原版 `chat.providers` / `chat.active_provider` / `chat.default_system_prompt` / `chat.web_search`；
-//! - 原生支持 3 种后端：`WorkBuddy`（直调本机 WorkBuddy / CodeBuddy CLI 流式输出）、`DSH Agent`、`OpenAI 兼容 API`；
+//! - 原生支持 4 种后端：`WorkBuddy`（直调本机 WorkBuddy / CodeBuddy CLI 流式输出）、`DSH Agent`、`Antigravity`（直调本机 `agy` CLI 双向 `stream-json`）、`OpenAI 兼容 API`；
 //! - 极简居中欢迎态（`{角色名}, 我帮你` + 右上角探头桌宠 + 悬浮圆角大输入框）+ 实时 SSE / CLI stream-json 流式对话。
 
 use std::collections::{HashMap, HashSet};
@@ -41,6 +41,41 @@ pub const DSH_MODEL_PRESETS: &[(&str, &str)] = &[
     ("deepseek-v4-pro", "DeepSeek-V4-Pro · 旗舰"),
 ];
 
+pub const ANTIGRAVITY_MODEL_PRESETS: &[(&str, &str)] = &[
+    ("auto", "跟随 CLI 默认"),
+    ("gemini-4-neon-high", "Gemini Neon (High)"),
+    ("gemini-4-neon-xhigh", "Gemini Neon (XHigh)"),
+    ("gemini-4-carbon-high", "Gemini Carbon (High)"),
+    ("gemini-4-hydrogen-high", "Gemini Hydrogen (High)"),
+    ("gemini-4-hydrogen-medium", "Gemini Hydrogen (Medium)"),
+    ("gemini-pro-orchestrator-neon", "Orchestrator (Neon)"),
+    ("claude-sonnet-5-5-high", "Claude Sonnet 5.5 (High)"),
+    ("claude-opus-5-5-high", "Claude Opus 5.5 (High)"),
+];
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AntigravityModel {
+    pub id: String,
+    pub name: String,
+}
+
+pub fn antigravity_model_display_label(model_id: &str, live_models: &[AntigravityModel]) -> String {
+    let trimmed = model_id.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+        return "CLI 默认".into();
+    }
+    if let Some(m) = live_models.iter().find(|m| m.id == trimmed) {
+        return m.name.clone();
+    }
+    if let Some((_, lbl)) = ANTIGRAVITY_MODEL_PRESETS
+        .iter()
+        .find(|(id, _)| *id == trimmed)
+    {
+        return (*lbl).to_string();
+    }
+    trimmed.to_string()
+}
+
 fn dsh_model_display_label(model_id: &str) -> String {
     match normalize_dsh_sdk_model(model_id).as_str() {
         "deepseek-flash" => "DeepSeek-V4.1-Flash".into(),
@@ -70,15 +105,18 @@ const ROLEPLAY_GUIDE: &str = "\
 pub struct DshProviderProfile {
     pub id: String,
     pub name: String,
-    pub backend: String, // "dsh" | "workbuddy" | "openai"
+    pub backend: String, // "dsh" | "workbuddy" | "antigravity" | "openai"
     pub base_url: String,
     pub model: String,
     pub workbuddy_model: String,
+    pub antigravity_model: String,
     pub dsh_workspace: String,
     pub workbuddy_workspace: String,
+    pub antigravity_workspace: String,
     pub dsh_permission_mode: String, // "read-only" | "workspace-write" | "danger-full-access"
     pub dsh_bin: String,
     pub workbuddy_bin: String,
+    pub antigravity_bin: String,
     pub dsh_sdk_path: String,
     pub thinking: String,         // "auto" | "enabled" | "disabled"
     pub reasoning_effort: String, // "low" | "high" | "max"
@@ -99,11 +137,14 @@ impl Default for DshProviderProfile {
             base_url: "https://api.deepseek.com/v1".into(),
             model: "deepseek-chat".into(),
             workbuddy_model: "deepseek-v4.1-flash".into(),
+            antigravity_model: "auto".into(),
             dsh_workspace: String::new(),
             workbuddy_workspace: String::new(),
+            antigravity_workspace: String::new(),
             dsh_permission_mode: "workspace-write".into(),
             dsh_bin: String::new(),
             workbuddy_bin: String::new(),
+            antigravity_bin: String::new(),
             dsh_sdk_path: String::new(),
             thinking: "auto".into(),
             reasoning_effort: "high".into(),
@@ -124,6 +165,12 @@ impl DshProviderProfile {
             if !m.is_empty() {
                 return m;
             }
+        } else if self.backend == "antigravity" {
+            let m = self.antigravity_model.trim();
+            if !m.is_empty() {
+                return m;
+            }
+            return "auto";
         }
         let m = self.model.trim();
         if m.is_empty() { "deepseek-chat" } else { m }
@@ -133,6 +180,7 @@ impl DshProviderProfile {
         match self.backend.as_str() {
             "workbuddy" => "WorkBuddy",
             "dsh" => "DSH Agent",
+            "antigravity" => "Antigravity",
             _ => "OpenAI 兼容 API",
         }
     }
@@ -164,6 +212,8 @@ pub struct DshChatStore {
     pub providers: Vec<DshProviderProfile>,
     pub workbuddy_login_user: Option<String>,
     pub workbuddy_models: Vec<WorkBuddyModel>,
+    pub antigravity_cli_path: Option<PathBuf>,
+    pub antigravity_models: Vec<AntigravityModel>,
 }
 
 impl DshChatStore {
@@ -178,6 +228,7 @@ impl DshChatStore {
         self.loaded = true;
         self.workbuddy_login_user = read_workbuddy_login_user();
         self.workbuddy_models = read_cached_workbuddy_models();
+        self.antigravity_cli_path = resolve_antigravity_cmd("").ok();
         let Some(path) = dsh_config_path() else {
             if self.providers.is_empty() {
                 let def = DshProviderProfile::default();
@@ -252,11 +303,14 @@ impl DshChatStore {
                     base_url: s("base_url", "https://api.deepseek.com/v1"),
                     model: s("model", "deepseek-chat"),
                     workbuddy_model: s("workbuddy_model", "deepseek-v4.1-flash"),
+                    antigravity_model: s("antigravity_model", "auto"),
                     dsh_workspace: s("dsh_workspace", ""),
                     workbuddy_workspace: s("workbuddy_workspace", ""),
+                    antigravity_workspace: s("antigravity_workspace", ""),
                     dsh_permission_mode: s("dsh_permission_mode", "workspace-write"),
                     dsh_bin: s("dsh_bin", ""),
                     workbuddy_bin: s("workbuddy_bin", ""),
+                    antigravity_bin: s("antigravity_bin", ""),
                     dsh_sdk_path: s("dsh_sdk_path", ""),
                     thinking: s("thinking", "auto"),
                     reasoning_effort: s("reasoning_effort", "high"),
@@ -372,11 +426,14 @@ impl DshChatStore {
             m.insert("base_url".into(), p.base_url.clone().into());
             m.insert("model".into(), p.model.clone().into());
             m.insert("workbuddy_model".into(), p.workbuddy_model.clone().into());
+            m.insert("antigravity_model".into(), p.antigravity_model.clone().into());
             m.insert("dsh_workspace".into(), p.dsh_workspace.clone().into());
             m.insert("workbuddy_workspace".into(), p.workbuddy_workspace.clone().into());
+            m.insert("antigravity_workspace".into(), p.antigravity_workspace.clone().into());
             m.insert("dsh_permission_mode".into(), p.dsh_permission_mode.clone().into());
             m.insert("dsh_bin".into(), p.dsh_bin.clone().into());
             m.insert("workbuddy_bin".into(), p.workbuddy_bin.clone().into());
+            m.insert("antigravity_bin".into(), p.antigravity_bin.clone().into());
             m.insert("dsh_sdk_path".into(), p.dsh_sdk_path.clone().into());
             m.insert("thinking".into(), p.thinking.clone().into());
             m.insert("reasoning_effort".into(), p.reasoning_effort.clone().into());
@@ -420,11 +477,14 @@ pub struct ChatSession {
     pub dsh_session_id: String,
     #[serde(default)]
     pub workbuddy_session_id: String,
+    #[serde(default)]
+    pub antigravity_session_id: String,
 }
 
 enum StreamEvent {
     SessionId(String),
     WorkBuddySessionId(String),
+    AntigravitySessionId(String),
     Status(String),
     Delta(String),
     Done,
@@ -450,6 +510,11 @@ pub struct PetChatWindow {
     agent_started_at: Option<Instant>,
     wb_worker: Arc<Mutex<Option<WorkBuddyWorker>>>,
     dsh_worker: Arc<Mutex<Option<DshSdkWorker>>>,
+    agy_worker: Arc<Mutex<Option<AntigravityWorker>>>,
+    agy_models_rx: Option<Receiver<Result<(PathBuf, Vec<AntigravityModel>), String>>>,
+    pub agy_models_loading: bool,
+    agy_models_fetched: bool,
+    pub agy_models_error: Option<String>,
     vision_rx: Option<Receiver<Result<String, String>>>,
     vision_msg_idx: Option<usize>,
     test_rx: Option<Receiver<Result<String, String>>>,
@@ -494,6 +559,7 @@ impl Default for PetChatWindow {
                 messages: Vec::new(),
                 dsh_session_id: String::new(),
                 workbuddy_session_id: String::new(),
+                antigravity_session_id: String::new(),
             }],
             active_idx: 0,
             input: String::new(),
@@ -504,6 +570,11 @@ impl Default for PetChatWindow {
             agent_started_at: None,
             wb_worker: Arc::new(Mutex::new(None)),
             dsh_worker: Arc::new(Mutex::new(None)),
+            agy_worker: Arc::new(Mutex::new(None)),
+            agy_models_rx: None,
+            agy_models_loading: false,
+            agy_models_fetched: false,
+            agy_models_error: None,
             vision_rx: None,
             vision_msg_idx: None,
             test_rx: None,
@@ -538,8 +609,69 @@ impl PetChatWindow {
     pub fn active_model_label(&self) -> String {
         self.dsh
             .active()
-            .map(|p| p.effective_model().to_string())
+            .map(|p| {
+                if p.backend == "antigravity" {
+                    antigravity_model_display_label(
+                        p.effective_model(),
+                        &self.dsh.antigravity_models,
+                    )
+                } else {
+                    p.effective_model().to_string()
+                }
+            })
             .unwrap_or_else(|| "deepseek-chat".into())
+    }
+
+    pub fn poll_antigravity_models(&mut self) {
+        if let Some(rx) = &self.agy_models_rx {
+            if let Ok(res) = rx.try_recv() {
+                self.agy_models_loading = false;
+                self.agy_models_fetched = true;
+                match res {
+                    Ok((exe, models)) => {
+                        self.dsh.antigravity_cli_path = Some(exe);
+                        if !models.is_empty() {
+                            self.dsh.antigravity_models = models;
+                        }
+                        self.agy_models_error = None;
+                    }
+                    Err(err) => {
+                        self.agy_models_error = Some(err);
+                    }
+                }
+                self.agy_models_rx = None;
+            }
+        }
+    }
+
+    pub fn refresh_antigravity_models(&mut self, ctx: egui::Context) {
+        if self.agy_models_loading {
+            return;
+        }
+        let custom_bin = self
+            .dsh
+            .active()
+            .filter(|p| p.backend == "antigravity")
+            .map(|p| p.antigravity_bin.clone())
+            .unwrap_or_default();
+        self.agy_models_loading = true;
+        self.agy_models_error = None;
+        let (tx, rx) = mpsc::channel();
+        self.agy_models_rx = Some(rx);
+        std::thread::Builder::new()
+            .name("daozai-agy-models".into())
+            .spawn(move || {
+                let res = fetch_antigravity_models_blocking(&custom_bin);
+                let _ = tx.send(res);
+                ctx.request_repaint();
+            })
+            .ok();
+    }
+
+    pub fn ensure_antigravity_models_loaded(&mut self, ctx: egui::Context) {
+        if !self.agy_models_fetched && !self.agy_models_loading {
+            self.refresh_antigravity_models(ctx);
+        }
     }
 
     fn ensure_loaded(&mut self) {
@@ -650,6 +782,8 @@ impl PetChatWindow {
                     test_workbuddy_blocking(&prof)
                 } else if prof.backend == "dsh" {
                     test_dsh_blocking(&prof)
+                } else if prof.backend == "antigravity" {
+                    test_antigravity_blocking(&prof)
                 } else {
                     test_connection_blocking(&prof.base_url, &prof.model, &prof.api_key, prof.timeout.min(15) as u64)
                 };
@@ -670,6 +804,7 @@ impl PetChatWindow {
                 messages: Vec::new(),
                 dsh_session_id: String::new(),
                 workbuddy_session_id: String::new(),
+                antigravity_session_id: String::new(),
             },
         );
         self.active_idx = 0;
@@ -717,6 +852,11 @@ impl PetChatWindow {
                     StreamEvent::WorkBuddySessionId(sid) => {
                         if let Some(sess) = self.sessions.get_mut(self.active_idx) {
                             sess.workbuddy_session_id = sid;
+                        }
+                    }
+                    StreamEvent::AntigravitySessionId(sid) => {
+                        if let Some(sess) = self.sessions.get_mut(self.active_idx) {
+                            sess.antigravity_session_id = sid;
                         }
                     }
                     StreamEvent::Status(status) => {
@@ -963,7 +1103,7 @@ impl PetChatWindow {
              - 你正在与用户进行实时语音通话，请用自然、简短、干脆的口语回答（1-2 句直奔重点），避免念出 Markdown 符号或长串代码。\n\
              - 日常闲聊、情绪陪伴、简单常识问答请直接流畅回应，无需调用工具。\n\
              - 一旦用户要求：查看/修改/删除/整理本机文件或桌面、写代码/改代码/排查报错、执行命令、联网深入检索资料，\
-             或者查看分析用户上传/粘贴的图片与截图时，立刻调用 run_desktop_agent 工具把任务交给本机 Agent（WorkBuddy/DSH）执行，\
+             或者查看分析用户上传/粘贴的图片与截图时，立刻调用 run_desktop_agent 工具把任务交给本机 Agent（WorkBuddy/DSH/Antigravity）执行，\
              收到工具返回后立刻用 1-2 句简短口语向用户汇报核心结果。",
         );
         if let Some(sess) = self.sessions.get(self.active_idx) {
@@ -988,6 +1128,10 @@ impl PetChatWindow {
 
     pub fn show(&mut self, ctx: &egui::Context, settings: &crate::model::Settings) -> Option<String> {
         self.ensure_loaded();
+        self.poll_antigravity_models();
+        if self.dsh.active().is_some_and(|p| p.backend == "antigravity") {
+            self.ensure_antigravity_models_loaded(ctx.clone());
+        }
         self.poll_vision();
         let reply = self.poll_stream();
         if let Some(ref finished_text) = reply {
@@ -1551,6 +1695,7 @@ impl PetChatWindow {
                                         sess.messages.clear();
                                         sess.dsh_session_id.clear();
                                         sess.workbuddy_session_id.clear();
+                                        sess.antigravity_session_id.clear();
                                         sess.title = "新会话".into();
                                     }
                                     self.save_sessions();
@@ -1581,6 +1726,7 @@ impl PetChatWindow {
                             );
                             if !is_workbuddy
                                 && active_prof.backend != "dsh"
+                                && active_prof.backend != "antigravity"
                                 && active_prof.api_key.trim().is_empty()
                                 && active_prof.api_key_ref.trim().is_empty()
                                 && !active_prof.base_url.contains("127.0.0.1")
@@ -1598,7 +1744,7 @@ impl PetChatWindow {
                                     .show(ui, |ui| {
                                         ui.label(
                                             egui::RichText::new(
-                                                "提示：先到「岛仔设置 → AI 对话」填写 API Key 或切换为 WorkBuddy 后端",
+                                                "提示：先到「岛仔设置 → AI 对话」填写 API Key 或切换为 WorkBuddy / DSH / Antigravity 后端",
                                             )
                                             .size(11.5)
                                             .color(Color32::from_rgb(217, 119, 6)),
@@ -2453,13 +2599,22 @@ impl PetChatWindow {
         let active_prof = self.dsh.active().cloned().unwrap_or_default();
         let model_lbl = if active_prof.backend == "dsh" {
             dsh_model_display_label(active_prof.effective_model())
+        } else if active_prof.backend == "antigravity" {
+            antigravity_model_display_label(
+                active_prof.effective_model(),
+                &self.dsh.antigravity_models,
+            )
         } else {
             active_prof.effective_model().to_string()
         };
         let name_trimmed = active_prof.name.trim();
         let name_lower = name_trimmed.to_ascii_lowercase();
-        let backend_mismatch = (active_prof.backend == "workbuddy" && name_lower.contains("dsh"))
-            || (active_prof.backend == "dsh" && name_lower.contains("workbuddy"));
+        let backend_mismatch = (active_prof.backend == "workbuddy"
+            && (name_lower.contains("dsh") || name_lower.contains("antigravity")))
+            || (active_prof.backend == "dsh"
+                && (name_lower.contains("workbuddy") || name_lower.contains("antigravity")))
+            || (active_prof.backend == "antigravity"
+                && (name_lower.contains("workbuddy") || name_lower.contains("dsh")));
         let status_txt = if !name_trimmed.is_empty() && name_trimmed != active_prof.backend_label() {
             if backend_mismatch {
                 format!("{} ({}) · {}", name_trimmed, active_prof.backend_label(), model_lbl)
@@ -2542,7 +2697,17 @@ impl PetChatWindow {
                 } else {
                     p.name.trim().to_string()
                 };
-                let subtitle = format!("{} · {}", p.backend_label(), p.effective_model());
+                let model_disp = if p.backend == "antigravity" {
+                    antigravity_model_display_label(
+                        p.effective_model(),
+                        &self.dsh.antigravity_models,
+                    )
+                } else if p.backend == "dsh" {
+                    dsh_model_display_label(p.effective_model())
+                } else {
+                    p.effective_model().to_string()
+                };
+                let subtitle = format!("{} · {}", p.backend_label(), model_disp);
                 (p.id.clone(), title, subtitle)
             })
             .collect();
@@ -2765,7 +2930,9 @@ impl PetChatWindow {
             .to_string();
         let is_wb = active_backend == "workbuddy";
         let is_dsh = active_backend == "dsh";
+        let is_agy = active_backend == "antigravity";
         let mut chosen_model: Option<String> = None;
+        let mut refresh_agy_now = false;
 
         let popup_id = ui.make_persistent_id("pet-chat-inline-model-popup");
         let hover_bg = if dark {
@@ -2785,6 +2952,8 @@ impl PetChatWindow {
             }
         } else if is_dsh {
             dsh_model_display_label(current_model)
+        } else if is_agy {
+            antigravity_model_display_label(current_model, &self.dsh.antigravity_models)
         } else {
             current_model.to_string()
         };
@@ -2797,11 +2966,16 @@ impl PetChatWindow {
                 if !refreshed.is_empty() {
                     self.dsh.workbuddy_models = refreshed;
                 }
+            } else if is_agy && opening && self.dsh.antigravity_models.is_empty() && !self.agy_models_loading {
+                refresh_agy_now = true;
             }
             ui.memory_mut(|m| m.toggle_popup(popup_id));
         }
 
         let wb_models = self.dsh.workbuddy_models.clone();
+        let agy_models = self.dsh.antigravity_models.clone();
+        let agy_loading = self.agy_models_loading;
+        let agy_err = self.agy_models_error.clone();
         let max_popup_h = (ui.ctx().screen_rect().height() * 0.56).clamp(180.0, 340.0);
 
         egui::popup_above_or_below_widget(
@@ -2876,6 +3050,88 @@ impl PetChatWindow {
                             ui.memory_mut(|mem| mem.close_popup());
                         }
                     }
+                } else if is_agy {
+                    ui.set_min_width(260.0);
+                    ui.set_max_width(310.0);
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("Antigravity 模型").weak().size(11.0));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let lbl = if agy_loading { "刷新中…" } else { "↻ 刷新" };
+                            let btn = egui::Button::new(
+                                egui::RichText::new(lbl).size(10.5).color(text_secondary),
+                            )
+                            .fill(Color32::TRANSPARENT)
+                            .stroke(egui::Stroke::NONE);
+                            if ui
+                                .add_enabled(!agy_loading, btn)
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                refresh_agy_now = true;
+                            }
+                        });
+                    });
+                    ui.add_space(4.0);
+                    egui::ScrollArea::vertical()
+                        .id_salt("pet-chat-inline-agy-model-scroll")
+                        .max_height(max_popup_h)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            let auto_sel = current_model.trim().is_empty()
+                                || current_model.eq_ignore_ascii_case("auto");
+                            if draw_popup_option(
+                                ui,
+                                "跟随 CLI 默认 (auto)",
+                                auto_sel,
+                                dark,
+                                text_primary,
+                            ) {
+                                chosen_model = Some("auto".into());
+                                ui.memory_mut(|mem| mem.close_popup());
+                            }
+                            if !agy_models.is_empty() {
+                                ui.add_space(3.0);
+                                ui.separator();
+                                ui.add_space(3.0);
+                                for m in &agy_models {
+                                    if draw_popup_option(
+                                        ui,
+                                        &m.name,
+                                        current_model == m.id,
+                                        dark,
+                                        text_primary,
+                                    ) {
+                                        chosen_model = Some(m.id.clone());
+                                        ui.memory_mut(|mem| mem.close_popup());
+                                    }
+                                }
+                            } else {
+                                ui.add_space(3.0);
+                                ui.separator();
+                                ui.add_space(3.0);
+                                for &(id, label) in ANTIGRAVITY_MODEL_PRESETS.iter().skip(1) {
+                                    if draw_popup_option(
+                                        ui,
+                                        label,
+                                        current_model == id,
+                                        dark,
+                                        text_primary,
+                                    ) {
+                                        chosen_model = Some(id.to_string());
+                                        ui.memory_mut(|mem| mem.close_popup());
+                                    }
+                                }
+                            }
+                        });
+                    if let Some(ref err) = agy_err {
+                        ui.add_space(4.0);
+                        ui.label(
+                            egui::RichText::new(truncate_single_line(err, 42))
+                                .size(10.5)
+                                .color(Color32::from_rgb(217, 119, 6)),
+                        );
+                    }
                 } else {
                     ui.set_min_width(210.0);
                     ui.label(egui::RichText::new("OpenAI 兼容模型").weak().size(11.0));
@@ -2908,10 +3164,15 @@ impl PetChatWindow {
             },
         );
 
+        if refresh_agy_now {
+            self.refresh_antigravity_models(ui.ctx().clone());
+        }
         if let Some(m) = chosen_model {
             if let Some(p) = self.dsh.active_mut() {
                 if p.backend == "workbuddy" {
                     p.workbuddy_model = m;
+                } else if p.backend == "antigravity" {
+                    p.antigravity_model = m;
                 } else {
                     p.model = m;
                 }
@@ -3349,6 +3610,11 @@ impl PetChatWindow {
             .get(self.active_idx)
             .map(|s| s.workbuddy_session_id.trim().to_string())
             .filter(|s| !s.is_empty());
+        let agy_sid = self
+            .sessions
+            .get(self.active_idx)
+            .map(|s| s.antigravity_session_id.trim().to_string())
+            .filter(|s| !s.is_empty());
         if prof.backend == "workbuddy" {
             let slot = self.wb_worker.clone();
             std::thread::Builder::new()
@@ -3363,6 +3629,14 @@ impl PetChatWindow {
                 .name("daozai-dsh-prewarm".into())
                 .spawn(move || {
                     prewarm_dsh_sdk_worker(&slot, &prof, voice_active);
+                })
+                .ok();
+        } else if prof.backend == "antigravity" {
+            let slot = self.agy_worker.clone();
+            std::thread::Builder::new()
+                .name("daozai-agy-prewarm".into())
+                .spawn(move || {
+                    prewarm_antigravity_worker(&slot, &prof, agy_sid.as_deref());
                 })
                 .ok();
         }
@@ -3497,6 +3771,11 @@ impl PetChatWindow {
             .get(self.active_idx)
             .map(|s| s.workbuddy_session_id.trim().to_string())
             .filter(|s| !s.is_empty());
+        let antigravity_session_id = self
+            .sessions
+            .get(self.active_idx)
+            .map(|s| s.antigravity_session_id.trim().to_string())
+            .filter(|s| !s.is_empty());
 
         let (tx, rx) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -3508,6 +3787,7 @@ impl PetChatWindow {
         self.agent_started_at = Some(Instant::now());
         let wb_worker_slot = self.wb_worker.clone();
         let dsh_worker_slot = self.dsh_worker.clone();
+        let agy_worker_slot = self.agy_worker.clone();
 
         std::thread::Builder::new()
             .name("daozai-pet-chat-stream".into())
@@ -3536,6 +3816,20 @@ impl PetChatWindow {
                         &attached,
                         dsh_session_id.as_deref(),
                         voice_active,
+                        &cancel,
+                        &child_pid_slot,
+                        &tx,
+                        &ctx,
+                    );
+                } else if prof.backend == "antigravity" {
+                    stream_antigravity(
+                        &agy_worker_slot,
+                        &prof,
+                        &stable_system_prompt,
+                        &history,
+                        &user_text,
+                        &attached,
+                        antigravity_session_id.as_deref(),
                         &cancel,
                         &child_pid_slot,
                         &tx,
@@ -4075,13 +4369,13 @@ fn describe_tool_status(tool_name: &str, input: Option<&serde_json::Value>) -> S
         || lower.contains("command")
         || lower.contains("terminal")
     {
-        if let Some(cmd) = get_str(&["command", "cmd", "script", "input"]) {
+        if let Some(cmd) = get_str(&["command", "CommandLine", "cmd", "script", "input"]) {
             return format!("正在执行命令：{}", truncate_single_line(&cmd, 34));
         }
         return "正在执行命令…".into();
     }
     if lower.contains("read") || lower.contains("view") || lower == "cat" {
-        if let Some(p) = get_str(&["file_path", "path", "target_file", "file"]) {
+        if let Some(p) = get_str(&["file_path", "path", "Path", "AbsolutePath", "TargetFile", "target_file", "file"]) {
             let base = Path::new(&p)
                 .file_name()
                 .and_then(|n| n.to_str())
@@ -4095,8 +4389,9 @@ fn describe_tool_status(tool_name: &str, input: Option<&serde_json::Value>) -> S
         || lower.contains("replace")
         || lower.contains("patch")
         || lower.contains("create")
+        || lower == "sed_file"
     {
-        if let Some(p) = get_str(&["file_path", "path", "target_file", "file"]) {
+        if let Some(p) = get_str(&["file_path", "path", "Path", "AbsolutePath", "TargetFile", "target_file", "file"]) {
             let base = Path::new(&p)
                 .file_name()
                 .and_then(|n| n.to_str())
@@ -4117,8 +4412,14 @@ fn describe_tool_status(tool_name: &str, input: Option<&serde_json::Value>) -> S
         }
         return "正在检索文件与代码…".into();
     }
-    if lower.contains("web") || lower.contains("fetch") || lower.contains("browser") {
+    if lower.contains("web") || lower.contains("fetch") || lower.contains("browser") || lower.contains("url") {
         return "正在联网获取资料…".into();
+    }
+    if lower.contains("subagent") {
+        return "正在调度子任务…".into();
+    }
+    if lower.contains("image") {
+        return "正在处理图像…".into();
     }
     if lower.is_empty() {
         "正在执行操作…".into()
@@ -5149,6 +5450,107 @@ fn run_parallel_vision_blocking(
         } else {
             format!("看图失败：{}", stderr.chars().take(160).collect::<String>())
         });
+    } else if prof.backend == "antigravity" {
+        let exe = resolve_antigravity_cmd(&prof.antigravity_bin)?;
+        let mut args: Vec<String> = vec![
+            "--input-format".into(),
+            "stream-json".into(),
+            "--output-format".into(),
+            "stream-json".into(),
+        ];
+        args.extend(map_antigravity_permission_args(&prof.dsh_permission_mode));
+        let agy_model = prof.antigravity_model.trim();
+        if !agy_model.is_empty() && !agy_model.eq_ignore_ascii_case("auto") {
+            args.push("--model".into());
+            args.push(agy_model.to_string());
+        }
+        let mut added_dirs: Vec<PathBuf> = Vec::new();
+        for f in attached {
+            if let Some(parent) = f.parent() {
+                let pbuf = parent.to_path_buf();
+                if !added_dirs.contains(&pbuf) {
+                    added_dirs.push(pbuf.clone());
+                    args.push("--add-dir".into());
+                    args.push(pbuf.to_string_lossy().to_string());
+                }
+            }
+        }
+        let mut prompt = String::from(
+            "【已上传附件图片，请直接读取并简洁清晰地回答用户问题，适合直接口语播报】\n",
+        );
+        for f in attached {
+            prompt.push_str(&format!("- {}\n", f.display()));
+        }
+        prompt.push('\n');
+        prompt.push_str(question);
+
+        let mut cmd = Command::new(&exe);
+        cmd.args(&args)
+            .env(AGY_DISABLE_AUTO_UPDATE_KEY, "true")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if let Some(ws) = resolve_antigravity_workspace(prof) {
+            cmd.current_dir(ws);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("启动 Antigravity 并行看图失败：{e}"))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            let payload = serde_json::json!({
+                "event": "user",
+                "message": { "content": prompt }
+            });
+            let _ = writeln!(stdin, "{payload}");
+            let _ = stdin.flush();
+        }
+        let out = child
+            .wait_with_output()
+            .map_err(|e| format!("等待 Antigravity 看图结果失败：{e}"))?;
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let mut delta_buf = String::new();
+        let mut final_text = String::new();
+        for line in stdout.lines() {
+            match parse_antigravity_stream_line(line) {
+                AntigravityStreamEvent::Delta { text, .. } => delta_buf.push_str(&text),
+                AntigravityStreamEvent::Result {
+                    status,
+                    response,
+                    error,
+                    ..
+                } => {
+                    if !status.eq_ignore_ascii_case("SUCCESS") {
+                        let raw = if !error.trim().is_empty() {
+                            error
+                        } else {
+                            format!("Antigravity 看图失败（状态：{status}）")
+                        };
+                        return Err(classify_antigravity_error(&raw));
+                    }
+                    if !response.trim().is_empty() {
+                        final_text = response.trim().to_string();
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !final_text.is_empty() {
+            return Ok(final_text);
+        }
+        if !delta_buf.trim().is_empty() {
+            return Ok(delta_buf.trim().to_string());
+        }
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if stderr.is_empty() {
+            "未能读取到 Antigravity 图片分析结果，请重试".into()
+        } else {
+            format!("看图失败：{}", classify_antigravity_error(&stderr))
+        });
     }
 
     // OpenAI 兼容或 DSH 回退多模态直连
@@ -5183,6 +5585,1139 @@ fn run_parallel_vision_blocking(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "模型未返回图片分析内容".into())
+}
+
+// ---- Antigravity CLI (agy) 探测与双向 stream-json 流式执行 ----
+
+const AGY_DISABLE_AUTO_UPDATE_KEY: &str = "AGY_CLI_DISABLE_AUTO_UPDATE";
+
+fn resolve_antigravity_cmd_with_candidates(
+    custom_bin: &str,
+    candidates: &[PathBuf],
+    search_path: bool,
+) -> Result<PathBuf, String> {
+    let raw = custom_bin.trim().trim_matches('"').trim_matches('\'').trim();
+    if !raw.is_empty() {
+        let p = PathBuf::from(raw);
+        if p.is_file() {
+            return Ok(p);
+        }
+        if p.is_dir() {
+            #[cfg(windows)]
+            let names = ["agy.exe", "agy.cmd", "agy"];
+            #[cfg(not(windows))]
+            let names = ["agy"];
+            for name in names {
+                let direct = p.join(name);
+                if direct.is_file() {
+                    return Ok(direct);
+                }
+                let nested = p.join("bin").join(name);
+                if nested.is_file() {
+                    return Ok(nested);
+                }
+            }
+        }
+        return Err(format!("未找到指定的 Antigravity CLI：{raw}"));
+    }
+
+    for cand in candidates {
+        if cand.is_file() {
+            return Ok(cand.clone());
+        }
+    }
+
+    if search_path {
+        #[cfg(windows)]
+        let names = ["agy.exe", "agy.cmd", "agy"];
+        #[cfg(not(windows))]
+        let names = ["agy"];
+        if let Some(found) = find_exe_in_path(&names) {
+            return Ok(found);
+        }
+    }
+
+    Err("未检测到本机 Antigravity CLI（agy），请先安装或在设置中手动指定 CLI 路径".into())
+}
+
+fn resolve_antigravity_cmd(custom_bin: &str) -> Result<PathBuf, String> {
+    let mut candidates = Vec::new();
+    #[cfg(windows)]
+    if let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
+        candidates.push(local.join("agy").join("bin").join("agy.exe"));
+        candidates.push(
+            local
+                .join("Microsoft")
+                .join("WinGet")
+                .join("Links")
+                .join("agy.exe"),
+        );
+    }
+    #[cfg(not(windows))]
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        candidates.push(home.join(".local").join("bin").join("agy"));
+    }
+    resolve_antigravity_cmd_with_candidates(custom_bin, &candidates, true)
+}
+
+fn resolve_antigravity_workspace(prof: &DshProviderProfile) -> Option<PathBuf> {
+    let ws = prof.antigravity_workspace.trim();
+    if !ws.is_empty() && Path::new(ws).is_dir() {
+        return Some(PathBuf::from(ws));
+    }
+    std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from)
+}
+
+fn map_antigravity_permission_args(mode: &str) -> Vec<String> {
+    match mode.trim().to_ascii_lowercase().as_str() {
+        "read-only" => vec!["--mode".into(), "plan".into()],
+        "danger-full-access" => vec!["--dangerously-skip-permissions".into()],
+        _ => vec!["--mode".into(), "accept-edits".into()],
+    }
+}
+
+fn is_valid_antigravity_model_slug(slug: &str) -> bool {
+    !slug.is_empty()
+        && !slug.ends_with(':')
+        && !slug.ends_with('.')
+        && slug
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | ':'))
+        && slug.chars().any(|c| c.is_ascii_alphanumeric())
+}
+
+fn parse_antigravity_models_output(raw: &str) -> Vec<AntigravityModel> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("fetching ")
+            || lower.starts_with("available ")
+            || lower.starts_with("warning:")
+            || lower.starts_with("error:")
+            || lower.starts_with("usage:")
+        {
+            continue;
+        }
+        let (slug, label) = if let Some((left, right)) = trimmed.split_once('\t') {
+            (left.trim(), right.trim())
+        } else if let Some(idx) = trimmed.find("  ") {
+            (trimmed[..idx].trim(), trimmed[idx..].trim())
+        } else {
+            continue;
+        };
+        if !is_valid_antigravity_model_slug(slug) {
+            continue;
+        }
+        if !seen.insert(slug.to_string()) {
+            continue;
+        }
+        let name = if label.is_empty() {
+            slug.to_string()
+        } else {
+            label.to_string()
+        };
+        out.push(AntigravityModel {
+            id: slug.to_string(),
+            name,
+        });
+    }
+    out
+}
+
+fn classify_antigravity_error(raw: &str) -> String {
+    let lower = raw.to_ascii_lowercase();
+    if [
+        "authentication required",
+        "not logged in",
+        "not signed in",
+        "login required",
+        "unauthenticated",
+        "please sign in",
+        "please authenticate",
+    ]
+    .iter()
+    .any(|k| lower.contains(k))
+    {
+        return "Antigravity CLI 尚未登录，请先在终端运行 agy 完成 Google 账号登录".into();
+    }
+    if lower.contains("invalid model selection") || lower.contains("not recognized as a known model")
+    {
+        return "所选 Antigravity 模型不可用，请切换其他模型或设为 auto（跟随 CLI 默认）".into();
+    }
+    if lower.contains("resource_exhausted")
+        || lower.contains("too many requests")
+        || lower.contains("status code 429")
+    {
+        return "Antigravity 当前请求频率或配额受限，请稍后重试或切换其他模型".into();
+    }
+    let cleaned = raw.trim();
+    if cleaned.is_empty() {
+        "Antigravity 执行失败".into()
+    } else {
+        cleaned.chars().take(240).collect()
+    }
+}
+
+fn fetch_antigravity_models_blocking(
+    custom_bin: &str,
+) -> Result<(PathBuf, Vec<AntigravityModel>), String> {
+    let exe = resolve_antigravity_cmd(custom_bin)?;
+    let mut cmd = Command::new(&exe);
+    cmd.arg("models")
+        .env(AGY_DISABLE_AUTO_UPDATE_KEY, "true")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let out = cmd
+        .output()
+        .map_err(|e| format!("执行 agy models 失败：{e}"))?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let models = parse_antigravity_models_output(&stdout);
+    if !models.is_empty() {
+        return Ok((exe, models));
+    }
+    if !out.status.success() {
+        let diag = if !stderr.trim().is_empty() {
+            stderr.trim()
+        } else {
+            stdout.trim()
+        };
+        return Err(classify_antigravity_error(diag));
+    }
+    Ok((exe, models))
+}
+
+fn test_antigravity_blocking(prof: &DshProviderProfile) -> Result<String, String> {
+    let exe = resolve_antigravity_cmd(&prof.antigravity_bin)?;
+    let mut ver_cmd = Command::new(&exe);
+    ver_cmd
+        .arg("--version")
+        .env(AGY_DISABLE_AUTO_UPDATE_KEY, "true")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        ver_cmd.creation_flags(0x0800_0000);
+    }
+    let ver_out = ver_cmd
+        .output()
+        .map_err(|e| format!("启动 Antigravity CLI 失败：{e}"))?;
+    let ver_stdout = String::from_utf8_lossy(&ver_out.stdout);
+    let ver_stderr = String::from_utf8_lossy(&ver_out.stderr);
+    if !ver_out.status.success() {
+        let diag = if !ver_stderr.trim().is_empty() {
+            ver_stderr.trim()
+        } else {
+            ver_stdout.trim()
+        };
+        return Err(format!(
+            "Antigravity CLI 自检失败：{}",
+            classify_antigravity_error(diag)
+        ));
+    }
+    let ver = ver_stdout
+        .lines()
+        .chain(ver_stderr.lines())
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("unknown")
+        .to_string();
+
+    match fetch_antigravity_models_blocking(&prof.antigravity_bin) {
+        Ok((_, models)) if !models.is_empty() => Ok(format!(
+            "Antigravity 就绪（{ver} · 可用 {} 个模型）",
+            models.len()
+        )),
+        Ok(_) => Ok(format!("Antigravity CLI 已检测到（{ver}）")),
+        Err(err) => Err(format!("CLI 已检测到（{ver}），{err}")),
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum AntigravityStreamEvent {
+    Init {
+        conversation_id: Option<String>,
+    },
+    Delta {
+        conversation_id: Option<String>,
+        text: String,
+    },
+    Status {
+        conversation_id: Option<String>,
+        text: String,
+    },
+    Result {
+        conversation_id: Option<String>,
+        status: String,
+        response: String,
+        error: String,
+    },
+    Ignore {
+        conversation_id: Option<String>,
+    },
+}
+
+fn extract_agy_conversation_id(
+    primary: Option<&serde_json::Value>,
+    fallback: &serde_json::Value,
+) -> Option<String> {
+    primary
+        .and_then(|v| v.get("conversation_id"))
+        .or_else(|| fallback.get("conversation_id"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn parse_antigravity_stream_line(line: &str) -> AntigravityStreamEvent {
+    let t = line.trim();
+    if !t.starts_with('{') {
+        return AntigravityStreamEvent::Ignore {
+            conversation_id: None,
+        };
+    }
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(t) else {
+        return AntigravityStreamEvent::Ignore {
+            conversation_id: None,
+        };
+    };
+    let ev = val
+        .get("event")
+        .or_else(|| val.get("type"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    match ev {
+        "init" => AntigravityStreamEvent::Init {
+            conversation_id: extract_agy_conversation_id(val.get("init"), &val),
+        },
+        "step_update" => {
+            let su = val.get("step_update").unwrap_or(&val);
+            let cid = extract_agy_conversation_id(Some(su), &val);
+            let step_type = su
+                .get("step_type")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let state = su.get("state").and_then(|v| v.as_str()).unwrap_or("");
+            if step_type == "agent_response" {
+                if let Some(delta) = su.get("text_delta").and_then(|v| v.as_str()) {
+                    if !delta.is_empty() {
+                        return AntigravityStreamEvent::Delta {
+                            conversation_id: cid,
+                            text: delta.to_string(),
+                        };
+                    }
+                }
+                return AntigravityStreamEvent::Ignore {
+                    conversation_id: cid,
+                };
+            }
+            if step_type == "tool" {
+                if state.eq_ignore_ascii_case("DONE") {
+                    return AntigravityStreamEvent::Status {
+                        conversation_id: cid,
+                        text: "执行完成，正在整理回复…".into(),
+                    };
+                }
+                let tool_name = su
+                    .get("tool_name")
+                    .or_else(|| su.pointer("/tool_info/name"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let params = su.pointer("/tool_info/parameters");
+                return AntigravityStreamEvent::Status {
+                    conversation_id: cid,
+                    text: describe_tool_status(tool_name, params),
+                };
+            }
+            if step_type == "subagent" || su.get("subagent_info").is_some() {
+                return AntigravityStreamEvent::Status {
+                    conversation_id: cid,
+                    text: "正在调度子任务…".into(),
+                };
+            }
+            let st_lower = step_type.to_ascii_lowercase();
+            if st_lower.contains("think")
+                || st_lower.contains("thought")
+                || st_lower.contains("plan")
+            {
+                return AntigravityStreamEvent::Status {
+                    conversation_id: cid,
+                    text: "正在思考方案…".into(),
+                };
+            }
+            AntigravityStreamEvent::Ignore {
+                conversation_id: cid,
+            }
+        }
+        "result" => {
+            let res = val.get("result").unwrap_or(&val);
+            let cid = extract_agy_conversation_id(Some(res), &val);
+            let status = res
+                .get("status")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let response = res
+                .get("response")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let error = res
+                .get("error")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            AntigravityStreamEvent::Result {
+                conversation_id: cid,
+                status,
+                response,
+                error,
+            }
+        }
+        _ => AntigravityStreamEvent::Ignore {
+            conversation_id: extract_agy_conversation_id(None, &val),
+        },
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct AntigravityWorkerKey {
+    exe: PathBuf,
+    workspace: String,
+    permission_mode: String,
+    model: String,
+    extra_dirs: Vec<String>,
+}
+
+struct AntigravityWorker {
+    key: AntigravityWorkerKey,
+    session_id: Option<String>,
+    sent_turns: u32,
+    last_system_prompt_hash: u64,
+    child: Child,
+    child_pid: u32,
+    stdin: Option<ChildStdin>,
+    stdout: BufReader<ChildStdout>,
+    stderr_buf: Arc<Mutex<String>>,
+}
+
+impl Drop for AntigravityWorker {
+    fn drop(&mut self) {
+        self.stdin.take();
+        kill_process_tree(self.child_pid);
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl AntigravityWorker {
+    fn is_alive(&mut self) -> bool {
+        self.child.try_wait().ok().flatten().is_none()
+    }
+
+    fn spawn(
+        key: AntigravityWorkerKey,
+        resume_session_id: Option<&str>,
+    ) -> Result<Self, String> {
+        let mut args: Vec<String> = vec![
+            "--input-format".into(),
+            "stream-json".into(),
+            "--output-format".into(),
+            "stream-json".into(),
+        ];
+        args.extend(map_antigravity_permission_args(&key.permission_mode));
+        let resumed = resume_session_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if let Some(ref sid) = resumed {
+            args.push("--conversation".into());
+            args.push(sid.clone());
+        }
+        if !key.model.is_empty() && !key.model.eq_ignore_ascii_case("auto") {
+            args.push("--model".into());
+            args.push(key.model.clone());
+        }
+        for dir in &key.extra_dirs {
+            args.push("--add-dir".into());
+            args.push(dir.clone());
+        }
+
+        let mut cmd = Command::new(&key.exe);
+        cmd.args(&args)
+            .env(AGY_DISABLE_AUTO_UPDATE_KEY, "true")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if !key.workspace.is_empty() && Path::new(&key.workspace).is_dir() {
+            cmd.current_dir(&key.workspace);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("启动 Antigravity 常驻 CLI 失败：{e}"))?;
+        let child_pid = child.id();
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| "Antigravity 常驻 CLI 缺少 stdin 管道".to_string())?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "Antigravity 常驻 CLI 缺少 stdout 管道".to_string())?;
+        let stderr_buf = Arc::new(Mutex::new(String::new()));
+        if let Some(stderr) = child.stderr.take() {
+            let buf_ref = stderr_buf.clone();
+            std::thread::Builder::new()
+                .name("daozai-agy-stderr".into())
+                .spawn(move || {
+                    let mut r = BufReader::new(stderr);
+                    let mut line = String::new();
+                    while r.read_line(&mut line).unwrap_or(0) > 0 {
+                        if let Ok(mut guard) = buf_ref.lock() {
+                            if guard.len() > 3072 {
+                                let keep = guard.len().saturating_sub(1536);
+                                let drain_at = guard
+                                    .char_indices()
+                                    .find(|(idx, _)| *idx >= keep)
+                                    .map(|(idx, _)| idx)
+                                    .unwrap_or(guard.len());
+                                guard.drain(..drain_at);
+                            }
+                            guard.push_str(&line);
+                        }
+                        line.clear();
+                    }
+                })
+                .ok();
+        }
+        Ok(Self {
+            key,
+            session_id: resumed,
+            sent_turns: 0,
+            last_system_prompt_hash: 0,
+            child,
+            child_pid,
+            stdin: Some(stdin),
+            stdout: BufReader::new(stdout),
+            stderr_buf,
+        })
+    }
+}
+
+fn build_antigravity_worker_key(
+    exe: &Path,
+    prof: &DshProviderProfile,
+    attached: &[PathBuf],
+) -> AntigravityWorkerKey {
+    let mut dirs: Vec<String> = Vec::new();
+    // 始终放行系统临时目录，避免发剪贴板截图时重启常驻进程
+    let tmp = std::env::temp_dir().to_string_lossy().to_string();
+    if !tmp.is_empty() {
+        dirs.push(tmp);
+    }
+    for f in attached {
+        if let Some(parent) = f.parent() {
+            let s = parent.to_string_lossy().to_string();
+            if !s.is_empty() && !dirs.contains(&s) {
+                dirs.push(s);
+            }
+        }
+    }
+    dirs.sort();
+    AntigravityWorkerKey {
+        exe: exe.to_path_buf(),
+        workspace: resolve_antigravity_workspace(prof)
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_default(),
+        permission_mode: normalize_dsh_permission_mode(&prof.dsh_permission_mode).to_string(),
+        model: prof.antigravity_model.trim().to_string(),
+        extra_dirs: dirs,
+    }
+}
+
+fn prewarm_antigravity_worker(
+    slot: &Arc<Mutex<Option<AntigravityWorker>>>,
+    prof: &DshProviderProfile,
+    session_id: Option<&str>,
+) {
+    let Ok(exe) = resolve_antigravity_cmd(&prof.antigravity_bin) else {
+        return;
+    };
+    let key = build_antigravity_worker_key(&exe, prof, &[]);
+    let Ok(mut guard) = slot.try_lock() else {
+        return;
+    };
+    let want_sid = session_id.map(str::trim).filter(|s| !s.is_empty());
+    let reusable = guard.as_mut().is_some_and(|w| {
+        w.is_alive() && w.key == key && w.session_id.as_deref() == want_sid
+    });
+    if reusable {
+        return;
+    }
+    *guard = None;
+    if let Ok(worker) = AntigravityWorker::spawn(key, want_sid) {
+        *guard = Some(worker);
+    }
+}
+
+fn build_antigravity_prompt_text(
+    system_prompt: &str,
+    inject_system_prompt: bool,
+    is_mode_update: bool,
+    history: &[ChatMsg],
+    user_text: &str,
+    attached: &[PathBuf],
+    include_prior_context: bool,
+) -> String {
+    let mut prompt_text = String::new();
+    if inject_system_prompt && !system_prompt.trim().is_empty() {
+        let heading = if is_mode_update {
+            "【对话模式更新，请按以下要求继续回复】\n"
+        } else {
+            "【角色与对话要求】\n"
+        };
+        prompt_text.push_str(heading);
+        prompt_text.push_str(system_prompt.trim());
+        prompt_text.push_str("\n\n");
+    }
+    if include_prior_context {
+        if let Some(ctx_block) =
+            build_prior_context_block(history, CLI_FALLBACK_HISTORY_MESSAGES, CLI_FALLBACK_HISTORY_CHARS)
+        {
+            prompt_text.push_str(&ctx_block);
+            prompt_text.push('\n');
+        }
+    }
+    if !attached.is_empty() {
+        prompt_text.push_str("【已上传附件文件，请直接读取并分析以下路径】\n");
+        for f in attached {
+            prompt_text.push_str(&format!("- {}\n", f.display()));
+        }
+        prompt_text.push('\n');
+    }
+    if user_text.trim().is_empty() {
+        prompt_text.push_str("请查看并分析上面附加的文件。");
+    } else {
+        prompt_text.push_str(user_text);
+    }
+    prompt_text
+}
+
+/// 在常驻 Antigravity (`--input-format stream-json --output-format stream-json`) 进程上执行一轮对话：
+/// - 命中常驻热进程时跳过冷启动并直接复用 `conversation_id` 上下文；
+/// - 实时转发 `text_delta` 增量文本与 `tool` / `thinking` 执行状态。
+#[allow(clippy::too_many_arguments)]
+fn run_antigravity_persistent_turn(
+    slot: &Arc<Mutex<Option<AntigravityWorker>>>,
+    exe: &Path,
+    prof: &DshProviderProfile,
+    stable_system_prompt: &str,
+    history: &[ChatMsg],
+    user_text: &str,
+    attached: &[PathBuf],
+    session_id: Option<&str>,
+    cancel: &AtomicBool,
+    child_pid_slot: &AtomicU32,
+    tx: &mpsc::Sender<StreamEvent>,
+    ctx: &egui::Context,
+) -> (bool, String, bool) {
+    let key = build_antigravity_worker_key(exe, prof, attached);
+    let want_sid = session_id.map(str::trim).filter(|s| !s.is_empty());
+
+    let Ok(mut guard) = slot.lock() else {
+        return (false, "Antigravity 常驻锁异常".into(), false);
+    };
+
+    let mut reused_existing = false;
+    let can_reuse = guard.as_mut().is_some_and(|w| {
+        if !w.is_alive() {
+            return false;
+        }
+        let dirs_covered = key.extra_dirs.iter().all(|d| w.key.extra_dirs.contains(d));
+        let same_base = w.key.exe == key.exe
+            && w.key.workspace == key.workspace
+            && w.key.permission_mode == key.permission_mode
+            && w.key.model == key.model
+            && dirs_covered;
+        if !same_base {
+            return false;
+        }
+        match want_sid {
+            Some(sid) => w.session_id.as_deref() == Some(sid),
+            None => w.session_id.is_none(),
+        }
+    });
+    if can_reuse {
+        reused_existing = true;
+    } else {
+        *guard = None;
+        let _ = tx.send(StreamEvent::Status("正在启动 Antigravity 引擎…".into()));
+        ctx.request_repaint();
+        match AntigravityWorker::spawn(key, want_sid) {
+            Ok(w) => *guard = Some(w),
+            Err(e) => return (false, e, false),
+        }
+    }
+
+    let Some(worker) = guard.as_mut() else {
+        return (false, "Antigravity 常驻进程未就绪".into(), reused_existing);
+    };
+    if let Ok(mut eb) = worker.stderr_buf.lock() {
+        eb.clear();
+    }
+    child_pid_slot.store(worker.child_pid, Ordering::Release);
+    if cancel.load(Ordering::Relaxed) {
+        *guard = None;
+        child_pid_slot.store(0, Ordering::Release);
+        return (false, String::new(), reused_existing);
+    }
+
+    let prompt_hash = stable_string_hash(stable_system_prompt);
+    let is_fresh_session = want_sid.is_none() && worker.sent_turns == 0;
+    let mode_changed_mid_session = !is_fresh_session
+        && worker.last_system_prompt_hash != 0
+        && worker.last_system_prompt_hash != prompt_hash;
+    let prompt_text = build_antigravity_prompt_text(
+        stable_system_prompt,
+        is_fresh_session || mode_changed_mid_session,
+        mode_changed_mid_session,
+        history,
+        user_text,
+        attached,
+        want_sid.is_none(),
+    );
+    let payload = serde_json::json!({
+        "event": "user",
+        "message": {
+            "content": prompt_text,
+        }
+    });
+    let write_ok = if let Some(stdin) = worker.stdin.as_mut() {
+        writeln!(stdin, "{payload}").and_then(|_| stdin.flush()).is_ok()
+    } else {
+        false
+    };
+    if !write_ok {
+        *guard = None;
+        child_pid_slot.store(0, Ordering::Release);
+        return (
+            false,
+            "向 Antigravity 常驻进程发送消息失败".into(),
+            reused_existing,
+        );
+    }
+
+    let mut emitted = false;
+    let mut err_msg = String::new();
+    let mut sid_sent = false;
+    let mut got_result = false;
+    let mut turn_succeeded = false;
+    let mut line = String::new();
+
+    loop {
+        line.clear();
+        if cancel.load(Ordering::Relaxed) {
+            *guard = None;
+            child_pid_slot.store(0, Ordering::Release);
+            return (emitted, String::new(), reused_existing);
+        }
+        match worker.stdout.read_line(&mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        let parsed = parse_antigravity_stream_line(&line);
+        let maybe_cid = match &parsed {
+            AntigravityStreamEvent::Init { conversation_id }
+            | AntigravityStreamEvent::Delta { conversation_id, .. }
+            | AntigravityStreamEvent::Status { conversation_id, .. }
+            | AntigravityStreamEvent::Result { conversation_id, .. }
+            | AntigravityStreamEvent::Ignore { conversation_id } => conversation_id.as_deref(),
+        };
+        if let Some(cid) = maybe_cid {
+            worker.session_id = Some(cid.to_string());
+            if !sid_sent {
+                sid_sent = true;
+                let _ = tx.send(StreamEvent::AntigravitySessionId(cid.to_string()));
+            }
+        }
+        match parsed {
+            AntigravityStreamEvent::Init { .. } => {
+                if !emitted {
+                    let _ = tx.send(StreamEvent::Status("正在分析指令…".into()));
+                    ctx.request_repaint();
+                }
+            }
+            AntigravityStreamEvent::Status { text, .. } => {
+                if !text.trim().is_empty() {
+                    let _ = tx.send(StreamEvent::Status(text));
+                    ctx.request_repaint();
+                }
+            }
+            AntigravityStreamEvent::Delta { text, .. } => {
+                if !text.is_empty() {
+                    emitted = true;
+                    let _ = tx.send(StreamEvent::Delta(text));
+                    ctx.request_repaint();
+                }
+            }
+            AntigravityStreamEvent::Result {
+                status,
+                response,
+                error,
+                ..
+            } => {
+                got_result = true;
+                if status.eq_ignore_ascii_case("SUCCESS") {
+                    turn_succeeded = true;
+                    if !emitted && !response.is_empty() {
+                        emitted = true;
+                        let _ = tx.send(StreamEvent::Delta(response));
+                        ctx.request_repaint();
+                    }
+                } else {
+                    let raw_err = if !error.trim().is_empty() {
+                        error
+                    } else {
+                        format!("Antigravity 执行失败（状态：{status}）")
+                    };
+                    err_msg = classify_antigravity_error(&raw_err);
+                }
+                break;
+            }
+            AntigravityStreamEvent::Ignore { .. } => {}
+        }
+    }
+
+    child_pid_slot.store(0, Ordering::Release);
+    if got_result && turn_succeeded {
+        worker.sent_turns = worker.sent_turns.saturating_add(1);
+        worker.last_system_prompt_hash = prompt_hash;
+    } else {
+        let stderr_tail = worker
+            .stderr_buf
+            .lock()
+            .ok()
+            .map(|g| g.trim().to_string())
+            .unwrap_or_default();
+        *guard = None;
+        if err_msg.is_empty() && !emitted && !cancel.load(Ordering::Relaxed) {
+            if !stderr_tail.is_empty() {
+                err_msg = classify_antigravity_error(&stderr_tail);
+            } else {
+                err_msg = "Antigravity 常驻连接中断".into();
+            }
+        }
+    }
+    (emitted, err_msg, reused_existing)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_antigravity_once(
+    exe: &Path,
+    prof: &DshProviderProfile,
+    system_prompt: &str,
+    history: &[ChatMsg],
+    user_text: &str,
+    attached: &[PathBuf],
+    session_id: Option<&str>,
+    cancel: &AtomicBool,
+    child_pid_slot: &AtomicU32,
+    tx: &mpsc::Sender<StreamEvent>,
+    ctx: &egui::Context,
+) -> (bool, String) {
+    let resumed = session_id.map(str::trim).filter(|s| !s.is_empty());
+    let prompt_text = build_antigravity_prompt_text(
+        system_prompt,
+        resumed.is_none(),
+        false,
+        history,
+        user_text,
+        attached,
+        resumed.is_none(),
+    );
+    let mut args: Vec<String> = vec![
+        "-p".into(),
+        prompt_text,
+        "--output-format".into(),
+        "stream-json".into(),
+    ];
+    args.extend(map_antigravity_permission_args(&prof.dsh_permission_mode));
+    if let Some(sid) = resumed {
+        args.push("--conversation".into());
+        args.push(sid.to_string());
+    }
+    let agy_model = prof.antigravity_model.trim();
+    if !agy_model.is_empty() && !agy_model.eq_ignore_ascii_case("auto") {
+        args.push("--model".into());
+        args.push(agy_model.to_string());
+    }
+    let mut added_dirs: Vec<PathBuf> = Vec::new();
+    for f in attached {
+        if let Some(parent) = f.parent() {
+            let pbuf = parent.to_path_buf();
+            if !added_dirs.contains(&pbuf) {
+                added_dirs.push(pbuf.clone());
+                args.push("--add-dir".into());
+                args.push(pbuf.to_string_lossy().to_string());
+            }
+        }
+    }
+
+    let mut cmd = Command::new(exe);
+    cmd.args(&args)
+        .env(AGY_DISABLE_AUTO_UPDATE_KEY, "true")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(ws) = resolve_antigravity_workspace(prof) {
+        cmd.current_dir(ws);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => return (false, format!("启动 Antigravity CLI 失败：{e}")),
+    };
+    let child_pid = child.id();
+    child_pid_slot.store(child_pid, Ordering::Release);
+    if cancel.load(Ordering::Relaxed) {
+        kill_process_tree(child_pid);
+        let _ = child.kill();
+        let _ = child.wait();
+        child_pid_slot.store(0, Ordering::Release);
+        return (false, String::new());
+    }
+    let stderr_handle = child.stderr.take().map(|stderr| {
+        std::thread::spawn(move || {
+            let mut buf = String::new();
+            let mut r = BufReader::new(stderr);
+            let mut line = String::new();
+            while r.read_line(&mut line).unwrap_or(0) > 0 {
+                if buf.len() < 4096 {
+                    buf.push_str(&line);
+                }
+                line.clear();
+            }
+            buf
+        })
+    });
+
+    let mut emitted = false;
+    let mut err_msg = String::new();
+    let mut sid_sent = false;
+    if let Some(stdout) = child.stdout.take() {
+        let reader = BufReader::new(stdout);
+        for line_res in reader.lines() {
+            if cancel.load(Ordering::Relaxed) {
+                kill_process_tree(child_pid);
+                let _ = child.kill();
+                break;
+            }
+            let Ok(line) = line_res else { break };
+            let parsed = parse_antigravity_stream_line(&line);
+            let maybe_cid = match &parsed {
+                AntigravityStreamEvent::Init { conversation_id }
+                | AntigravityStreamEvent::Delta { conversation_id, .. }
+                | AntigravityStreamEvent::Status { conversation_id, .. }
+                | AntigravityStreamEvent::Result { conversation_id, .. }
+                | AntigravityStreamEvent::Ignore { conversation_id } => conversation_id.as_deref(),
+            };
+            if !sid_sent {
+                if let Some(cid) = maybe_cid {
+                    sid_sent = true;
+                    let _ = tx.send(StreamEvent::AntigravitySessionId(cid.to_string()));
+                }
+            }
+            match parsed {
+                AntigravityStreamEvent::Status { text, .. } => {
+                    if !text.trim().is_empty() {
+                        let _ = tx.send(StreamEvent::Status(text));
+                        ctx.request_repaint();
+                    }
+                }
+                AntigravityStreamEvent::Delta { text, .. } => {
+                    if !text.is_empty() {
+                        emitted = true;
+                        let _ = tx.send(StreamEvent::Delta(text));
+                        ctx.request_repaint();
+                    }
+                }
+                AntigravityStreamEvent::Result {
+                    status,
+                    response,
+                    error,
+                    ..
+                } => {
+                    if status.eq_ignore_ascii_case("SUCCESS") {
+                        if !emitted && !response.is_empty() {
+                            emitted = true;
+                            let _ = tx.send(StreamEvent::Delta(response));
+                            ctx.request_repaint();
+                        }
+                    } else {
+                        let raw_err = if !error.trim().is_empty() {
+                            error
+                        } else {
+                            format!("Antigravity 执行失败（状态：{status}）")
+                        };
+                        err_msg = classify_antigravity_error(&raw_err);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let status = child.wait().ok();
+    child_pid_slot.store(0, Ordering::Release);
+    let stderr_text = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    if err_msg.is_empty()
+        && !emitted
+        && !cancel.load(Ordering::Relaxed)
+        && status.is_some_and(|s| !s.success())
+    {
+        let trimmed = stderr_text.trim();
+        if !trimmed.is_empty() {
+            err_msg = classify_antigravity_error(trimmed);
+        }
+    }
+    (emitted, err_msg)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stream_antigravity(
+    worker_slot: &Arc<Mutex<Option<AntigravityWorker>>>,
+    prof: &DshProviderProfile,
+    system_prompt: &str,
+    history: &[ChatMsg],
+    user_text: &str,
+    attached: &[PathBuf],
+    session_id: Option<&str>,
+    cancel: &AtomicBool,
+    child_pid_slot: &AtomicU32,
+    tx: &mpsc::Sender<StreamEvent>,
+    ctx: &egui::Context,
+) {
+    let exe = match resolve_antigravity_cmd(&prof.antigravity_bin) {
+        Ok(p) => p,
+        Err(e) => {
+            let _ = tx.send(StreamEvent::Error(e));
+            return;
+        }
+    };
+    let (mut emitted, mut err_msg, reused_warm) = run_antigravity_persistent_turn(
+        worker_slot,
+        &exe,
+        prof,
+        system_prompt,
+        history,
+        user_text,
+        attached,
+        session_id,
+        cancel,
+        child_pid_slot,
+        tx,
+        ctx,
+    );
+    // 若复用的热进程因超时/管道断开而未产出文本，自动以新常驻进程重试一次
+    if reused_warm && !emitted && !err_msg.is_empty() && !cancel.load(Ordering::Relaxed) {
+        let (retry_emitted, retry_err, _) = run_antigravity_persistent_turn(
+            worker_slot,
+            &exe,
+            prof,
+            system_prompt,
+            history,
+            user_text,
+            attached,
+            session_id,
+            cancel,
+            child_pid_slot,
+            tx,
+            ctx,
+        );
+        emitted = retry_emitted;
+        err_msg = retry_err;
+    }
+    // 若复用的 Antigravity conversation 失效或不存在，自动新建会话并注入历史上下文无缝重试一次
+    if session_id.is_some_and(|s| !s.trim().is_empty())
+        && !emitted
+        && !err_msg.is_empty()
+        && !cancel.load(Ordering::Relaxed)
+        && !err_msg.contains("尚未登录")
+        && !err_msg.contains("模型不可用")
+    {
+        let _ = tx.send(StreamEvent::AntigravitySessionId(String::new()));
+        let (retry_emitted, retry_err, _) = run_antigravity_persistent_turn(
+            worker_slot,
+            &exe,
+            prof,
+            system_prompt,
+            history,
+            user_text,
+            attached,
+            None,
+            cancel,
+            child_pid_slot,
+            tx,
+            ctx,
+        );
+        emitted = retry_emitted;
+        err_msg = retry_err;
+    }
+    // 兜底：若旧版 CLI 不支持 `--input-format stream-json`，自动回退一次性 `-p` 模式
+    if !emitted && !err_msg.is_empty() && !cancel.load(Ordering::Relaxed) {
+        let lower = err_msg.to_ascii_lowercase();
+        if lower.contains("input-format")
+            || lower.contains("unknown flag")
+            || lower.contains("flag provided but not defined")
+        {
+            let (fb_emitted, fb_err) = run_antigravity_once(
+                &exe,
+                prof,
+                system_prompt,
+                history,
+                user_text,
+                attached,
+                session_id,
+                cancel,
+                child_pid_slot,
+                tx,
+                ctx,
+            );
+            emitted = fb_emitted;
+            err_msg = fb_err;
+        }
+    }
+    let _ = emitted;
+    if !err_msg.is_empty() {
+        let _ = tx.send(StreamEvent::Error(err_msg));
+    } else {
+        let _ = tx.send(StreamEvent::Done);
+    }
 }
 
 // ---- DeepSeek Harness (dsh) CLI 探测与流式执行 ----
@@ -8171,5 +9706,264 @@ mod dsh_tests {
         assert!(compact.contains("目录已清空"));
         assert!(!compact.contains("```"));
         assert!(!compact.contains("rm -rf"));
+    }
+
+    #[test]
+    fn antigravity_stream_json_event_parsing() {
+        assert_eq!(
+            parse_antigravity_stream_line(
+                r#"{"event":"init","conversation_id":"cid-123","init":{"model":"gemini-4-hydrogen-low","cwd":"D:\\code"}}"#
+            ),
+            AntigravityStreamEvent::Init {
+                conversation_id: Some("cid-123".into()),
+            }
+        );
+        assert_eq!(
+            parse_antigravity_stream_line(
+                r#"{"event":"step_update","step_update":{"conversation_id":"cid-123","step_index":1,"state":"ACTIVE","step_type":"agent_response","text_delta":"你好主人"}}"#
+            ),
+            AntigravityStreamEvent::Delta {
+                conversation_id: Some("cid-123".into()),
+                text: "你好主人".into(),
+            }
+        );
+        assert_eq!(
+            parse_antigravity_stream_line(
+                r#"{"event":"step_update","step_update":{"conversation_id":"cid-123","step_index":2,"state":"ACTIVE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"cargo test"}}}}"#
+            ),
+            AntigravityStreamEvent::Status {
+                conversation_id: Some("cid-123".into()),
+                text: "正在执行命令：cargo test".into(),
+            }
+        );
+        assert_eq!(
+            parse_antigravity_stream_line(
+                r#"{"event":"step_update","step_update":{"conversation_id":"cid-123","step_index":3,"state":"ACTIVE","step_type":"tool","tool_name":"view_file","tool_info":{"name":"view_file","parameters":{"AbsolutePath":"D:\\code\\pet_chat.rs"}}}}"#
+            ),
+            AntigravityStreamEvent::Status {
+                conversation_id: Some("cid-123".into()),
+                text: "正在查看文件：pet_chat.rs".into(),
+            }
+        );
+        assert_eq!(
+            parse_antigravity_stream_line(
+                r#"{"event":"step_update","step_update":{"conversation_id":"cid-123","step_index":3,"state":"DONE","step_type":"tool","tool_name":"view_file"}}"#
+            ),
+            AntigravityStreamEvent::Status {
+                conversation_id: Some("cid-123".into()),
+                text: "执行完成，正在整理回复…".into(),
+            }
+        );
+        assert_eq!(
+            parse_antigravity_stream_line(
+                r#"{"event":"step_update","step_update":{"conversation_id":"cid-123","step_index":4,"state":"ACTIVE","step_type":"thinking"}}"#
+            ),
+            AntigravityStreamEvent::Status {
+                conversation_id: Some("cid-123".into()),
+                text: "正在思考方案…".into(),
+            }
+        );
+        assert_eq!(
+            parse_antigravity_stream_line(
+                r#"{"event":"result","result":{"conversation_id":"cid-123","status":"SUCCESS","response":"完成\n","num_turns":1}}"#
+            ),
+            AntigravityStreamEvent::Result {
+                conversation_id: Some("cid-123".into()),
+                status: "SUCCESS".into(),
+                response: "完成\n".into(),
+                error: String::new(),
+            }
+        );
+        assert_eq!(
+            parse_antigravity_stream_line(
+                r#"{"event":"result","result":{"conversation_id":"","status":"ERROR","response":"","error":"authentication required"}}"#
+            ),
+            AntigravityStreamEvent::Result {
+                conversation_id: None,
+                status: "ERROR".into(),
+                response: String::new(),
+                error: "authentication required".into(),
+            }
+        );
+        assert_eq!(
+            parse_antigravity_stream_line("warning: some stderr or stdout notice"),
+            AntigravityStreamEvent::Ignore {
+                conversation_id: None,
+            }
+        );
+    }
+
+    #[test]
+    fn antigravity_models_output_parsing_and_display_labels() {
+        let raw = "\
+Fetching available models...\n\
+gemini-4-neon-high\tGemini Neon (High)\n\
+gemini-4-hydrogen-low\tGemini Hydrogen (Low)\n\
+gemini-4-neon-high\tGemini Neon (High)\n\
+claude-sonnet-5-5-high   Claude Sonnet 5.5 (High)\n\
+warning: ignored line\n";
+        let models = parse_antigravity_models_output(raw);
+        assert_eq!(models.len(), 3);
+        assert_eq!(models[0].id, "gemini-4-neon-high");
+        assert_eq!(models[0].name, "Gemini Neon (High)");
+        assert_eq!(models[1].id, "gemini-4-hydrogen-low");
+        assert_eq!(models[2].id, "claude-sonnet-5-5-high");
+        assert_eq!(models[2].name, "Claude Sonnet 5.5 (High)");
+
+        assert_eq!(antigravity_model_display_label("", &models), "CLI 默认");
+        assert_eq!(antigravity_model_display_label("auto", &models), "CLI 默认");
+        assert_eq!(
+            antigravity_model_display_label("gemini-4-hydrogen-low", &models),
+            "Gemini Hydrogen (Low)"
+        );
+        assert_eq!(
+            antigravity_model_display_label("gemini-4-carbon-high", &[]),
+            "Gemini Carbon (High)"
+        );
+        assert_eq!(
+            antigravity_model_display_label("custom-experimental-model", &models),
+            "custom-experimental-model"
+        );
+    }
+
+    #[test]
+    fn antigravity_cli_resolution_permissions_prompt_and_errors() {
+        assert_eq!(
+            map_antigravity_permission_args("read-only"),
+            vec!["--mode".to_string(), "plan".to_string()]
+        );
+        assert_eq!(
+            map_antigravity_permission_args("workspace-write"),
+            vec!["--mode".to_string(), "accept-edits".to_string()]
+        );
+        assert_eq!(
+            map_antigravity_permission_args("danger-full-access"),
+            vec!["--dangerously-skip-permissions".to_string()]
+        );
+
+        assert!(classify_antigravity_error("authentication required").contains("尚未登录"));
+        assert!(classify_antigravity_error("invalid model selection").contains("模型不可用"));
+        assert!(classify_antigravity_error("HTTP status code 429").contains("配额受限"));
+
+        struct TempDirGuard(PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let unique = format!(
+            "daozai-agy-resolve-test-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        );
+        let base = std::env::temp_dir().join(unique);
+        let bin_dir = base.join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let _guard = TempDirGuard(base.clone());
+
+        #[cfg(windows)]
+        let exe_name = "agy.exe";
+        #[cfg(not(windows))]
+        let exe_name = "agy";
+        let fake_exe = bin_dir.join(exe_name);
+        std::fs::write(&fake_exe, "mock").unwrap();
+
+        assert_eq!(
+            resolve_antigravity_cmd_with_candidates("", &[fake_exe.clone()], false).unwrap(),
+            fake_exe
+        );
+        let quoted_root = format!("\"{}\"", base.display());
+        assert_eq!(
+            resolve_antigravity_cmd_with_candidates(&quoted_root, &[], false).unwrap(),
+            fake_exe
+        );
+        assert!(
+            resolve_antigravity_cmd_with_candidates(
+                &base.join("missing.exe").to_string_lossy(),
+                &[],
+                false
+            )
+            .is_err()
+        );
+
+        let history = vec![
+            ChatMsg {
+                role: "user".into(),
+                content: "上一轮消息".into(),
+                images: Vec::new(),
+                created_at: String::new(),
+            },
+            ChatMsg {
+                role: "assistant".into(),
+                content: "上一轮回复".into(),
+                images: Vec::new(),
+                created_at: String::new(),
+            },
+            ChatMsg {
+                role: "user".into(),
+                content: "当前问题".into(),
+                images: Vec::new(),
+                created_at: String::new(),
+            },
+            ChatMsg {
+                role: "assistant".into(),
+                content: String::new(),
+                images: Vec::new(),
+                created_at: String::new(),
+            },
+        ];
+        let fresh = build_antigravity_prompt_text(
+            "你是小蓝鲸女仆",
+            true,
+            false,
+            &history,
+            "当前问题",
+            &[PathBuf::from("C:\\tmp\\shot.png")],
+            true,
+        );
+        assert!(fresh.contains("【角色与对话要求】"));
+        assert!(fresh.contains("你是小蓝鲸女仆"));
+        assert!(fresh.contains("用户：上一轮消息"));
+        assert!(fresh.contains("C:\\tmp\\shot.png"));
+        assert!(fresh.ends_with("当前问题"));
+
+        let resumed = build_antigravity_prompt_text(
+            "你是小蓝鲸女仆",
+            false,
+            false,
+            &history,
+            "第二轮",
+            &[],
+            false,
+        );
+        assert_eq!(resumed, "第二轮");
+
+        let mode_update = build_antigravity_prompt_text(
+            "【语音通话模式】简洁口语",
+            true,
+            true,
+            &history,
+            "你好",
+            &[],
+            false,
+        );
+        assert!(mode_update.contains("【对话模式更新"));
+        assert!(mode_update.contains("【语音通话模式】"));
+    }
+
+    #[test]
+    fn installed_antigravity_cli_auto_detects_and_passes_self_test() {
+        let Ok(exe) = resolve_antigravity_cmd("") else {
+            return;
+        };
+        assert!(exe.is_file(), "resolved agy executable should exist: {}", exe.display());
+        let mut prof = DshProviderProfile::default();
+        prof.backend = "antigravity".into();
+        let msg = test_antigravity_blocking(&prof)
+            .expect("installed Antigravity CLI self-test should succeed");
+        assert!(
+            msg.contains("Antigravity"),
+            "unexpected Antigravity self-test output: {msg}"
+        );
     }
 }

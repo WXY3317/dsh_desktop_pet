@@ -1862,6 +1862,17 @@ impl App {
     pub(crate) fn pet_chat_settings_ui(&mut self, ui: &mut egui::Ui) {
         self.pet_chat.dsh.ensure_loaded();
         self.pet_chat.poll_test_connection();
+        self.pet_chat.poll_antigravity_models();
+        if self
+            .pet_chat
+            .dsh
+            .active()
+            .is_some_and(|p| p.backend == "antigravity")
+        {
+            self.pet_chat
+                .ensure_antigravity_models_loaded(ui.ctx().clone());
+        }
+        let mut refresh_agy_models_now = false;
         let th = SettingsUiTheme::from_ui(ui);
         let full_w = ui.available_width().max(360.0);
         let inner_w = (full_w - 34.0).max(320.0);
@@ -1884,6 +1895,14 @@ impl App {
                     ui.add_space(4.0);
                     if ui.add(th.secondary_btn("↻ 刷新")).clicked() {
                         self.pet_chat.dsh.reload();
+                        if self
+                            .pet_chat
+                            .dsh
+                            .active()
+                            .is_some_and(|p| p.backend == "antigravity")
+                        {
+                            refresh_agy_models_now = true;
+                        }
                         self.pet_chat.test_ok = Some(true);
                         self.pet_chat.test_status = "已重新同步 dsh-pet-standalone/config.json".into();
                     }
@@ -1930,8 +1949,16 @@ impl App {
                                 if is_act { th.accent } else { th.text_muted },
                                 p.backend_label(),
                             );
+                            let model_disp = if p.backend == "antigravity" {
+                                crate::pet_chat::antigravity_model_display_label(
+                                    p.effective_model(),
+                                    &self.pet_chat.dsh.antigravity_models,
+                                )
+                            } else {
+                                p.effective_model().to_string()
+                            };
                             ui.label(
-                                egui::RichText::new(p.effective_model())
+                                egui::RichText::new(model_disp)
                                     .size(11.5)
                                     .color(th.text_muted),
                             );
@@ -1960,7 +1987,16 @@ impl App {
         ui.add_space(10.0);
         let wb_user = self.pet_chat.dsh.workbuddy_login_user.clone();
         let wb_models_snap = self.pet_chat.dsh.workbuddy_models.clone();
+        let agy_models_snap = self.pet_chat.dsh.antigravity_models.clone();
+        let agy_cli_present = self.pet_chat.dsh.antigravity_cli_path.is_some();
+        let agy_loading = self.pet_chat.agy_models_loading;
+        let agy_err = self.pet_chat.agy_models_error.clone();
         let is_wb_active = self.pet_chat.dsh.active().is_some_and(|p| p.backend == "workbuddy");
+        let is_agy_active = self
+            .pet_chat
+            .dsh
+            .active()
+            .is_some_and(|p| p.backend == "antigravity");
         let mut changed = false;
         let field_w = (inner_w - 132.0).clamp(240.0, 520.0);
 
@@ -1974,6 +2010,25 @@ impl App {
                             th.pill(ui, th.green_soft, th.green, &format!("● 已登录（{u}）"));
                         } else {
                             th.pill(ui, th.amber_soft, th.amber, "● 未检测到登录文件");
+                        }
+                    });
+                } else if is_agy_active {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if !agy_models_snap.is_empty() {
+                            th.pill(
+                                ui,
+                                th.green_soft,
+                                th.green,
+                                &format!("● CLI 已就绪（{} 个模型）", agy_models_snap.len()),
+                            );
+                        } else if agy_loading {
+                            th.pill(ui, th.sub_bg, th.text_muted, "● 正在读取模型…");
+                        } else if agy_err.is_some() {
+                            th.pill(ui, th.amber_soft, th.amber, "● 请在终端运行 agy 登录");
+                        } else if agy_cli_present {
+                            th.pill(ui, th.green_soft, th.green, "● 已检测到 agy CLI");
+                        } else {
+                            th.pill(ui, th.amber_soft, th.amber, "● 未检测到 agy.exe");
                         }
                     });
                 }
@@ -1993,11 +2048,15 @@ impl App {
                                 for (bk, lbl) in [
                                     ("workbuddy", "WorkBuddy"),
                                     ("dsh", "DSH Agent"),
+                                    ("antigravity", "Antigravity"),
                                     ("openai", "OpenAI 兼容 API"),
                                 ] {
                                     let sel = p.backend == bk;
                                     if th.segment_btn(ui, sel, lbl).clicked() && !sel {
                                         p.backend = bk.to_string();
+                                        if bk == "antigravity" && agy_models_snap.is_empty() {
+                                            refresh_agy_models_now = true;
+                                        }
                                         changed = true;
                                     }
                                 }
@@ -2135,6 +2194,165 @@ impl App {
                                             .frame(false)
                                             .desired_width(field_w)
                                             .hint_text("留空自动探测本机 WorkBuddy / CodeBuddy CLI"),
+                                    )
+                                    .changed()
+                                {
+                                    changed = true;
+                                }
+                            });
+                            ui.end_row();
+                        } else if p.backend == "antigravity" {
+                            ui.label(egui::RichText::new("Antigravity 模型").size(12.5).color(th.text_muted));
+                            ui.vertical(|ui| {
+                                ui.horizontal(|ui| {
+                                    th.input_frame().show(ui, |ui| {
+                                        if ui
+                                            .add(
+                                                egui::TextEdit::singleline(&mut p.antigravity_model)
+                                                    .frame(false)
+                                                    .desired_width((field_w - 92.0).max(160.0))
+                                                    .hint_text("auto（跟随 CLI 默认）或模型 slug"),
+                                            )
+                                            .changed()
+                                        {
+                                            changed = true;
+                                        }
+                                    });
+                                    let btn_lbl = if agy_loading { "读取中…" } else { "↻ 刷新模型" };
+                                    if ui
+                                        .add_enabled(!agy_loading, th.secondary_btn(btn_lbl))
+                                        .clicked()
+                                    {
+                                        refresh_agy_models_now = true;
+                                    }
+                                });
+                                ui.add_space(5.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = egui::vec2(5.0, 5.0);
+                                    let auto_sel = p.antigravity_model.trim().is_empty()
+                                        || p.antigravity_model.eq_ignore_ascii_case("auto");
+                                    let auto_chip = egui::Button::new(
+                                        egui::RichText::new("跟随 CLI 默认")
+                                            .size(11.0)
+                                            .color(if auto_sel { th.accent } else { th.text_muted }),
+                                    )
+                                    .fill(if auto_sel { th.accent_soft } else { th.sub_bg })
+                                    .stroke(egui::Stroke::new(
+                                        1.0_f32,
+                                        if auto_sel { th.accent } else { th.sub_border },
+                                    ))
+                                    .corner_radius(999.0);
+                                    if ui
+                                        .add(auto_chip)
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .on_hover_text("不传 --model，直接使用本机 agy 默认模型")
+                                        .clicked()
+                                    {
+                                        p.antigravity_model = "auto".into();
+                                        changed = true;
+                                    }
+                                    if !agy_models_snap.is_empty() {
+                                        for m in &agy_models_snap {
+                                            let sel = p.antigravity_model == m.id;
+                                            let chip = egui::Button::new(
+                                                egui::RichText::new(&m.name)
+                                                    .size(11.0)
+                                                    .color(if sel { th.accent } else { th.text_muted }),
+                                            )
+                                            .fill(if sel { th.accent_soft } else { th.sub_bg })
+                                            .stroke(egui::Stroke::new(
+                                                1.0_f32,
+                                                if sel { th.accent } else { th.sub_border },
+                                            ))
+                                            .corner_radius(999.0);
+                                            if ui
+                                                .add(chip)
+                                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                .on_hover_text(&m.id)
+                                                .clicked()
+                                            {
+                                                p.antigravity_model = m.id.clone();
+                                                changed = true;
+                                            }
+                                        }
+                                    } else {
+                                        for &(id, label) in
+                                            crate::pet_chat::ANTIGRAVITY_MODEL_PRESETS.iter().skip(1)
+                                        {
+                                            let sel = p.antigravity_model == id;
+                                            let chip = egui::Button::new(
+                                                egui::RichText::new(label)
+                                                    .size(11.0)
+                                                    .color(if sel { th.accent } else { th.text_muted }),
+                                            )
+                                            .fill(if sel { th.accent_soft } else { th.sub_bg })
+                                            .stroke(egui::Stroke::new(
+                                                1.0_f32,
+                                                if sel { th.accent } else { th.sub_border },
+                                            ))
+                                            .corner_radius(999.0);
+                                            if ui
+                                                .add(chip)
+                                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                .on_hover_text(id)
+                                                .clicked()
+                                            {
+                                                p.antigravity_model = id.to_string();
+                                                changed = true;
+                                            }
+                                        }
+                                    }
+                                });
+                                if let Some(ref err) = agy_err {
+                                    ui.add_space(4.0);
+                                    ui.label(egui::RichText::new(err).size(11.0).color(th.amber));
+                                }
+                            });
+                            ui.end_row();
+
+                            ui.label(egui::RichText::new("权限模式").size(12.5).color(th.text_muted));
+                            th.segment_track().show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 3.0;
+                                    for (pm, lbl) in [
+                                        ("read-only", "仅可查看 (plan)"),
+                                        ("workspace-write", "工作区内修改"),
+                                        ("danger-full-access", "完全权限"),
+                                    ] {
+                                        let sel = p.dsh_permission_mode == pm;
+                                        if th.segment_btn(ui, sel, lbl).clicked() && !sel {
+                                            p.dsh_permission_mode = pm.to_string();
+                                            changed = true;
+                                        }
+                                    }
+                                });
+                            });
+                            ui.end_row();
+
+                            ui.label(egui::RichText::new("工作区目录").size(12.5).color(th.text_muted));
+                            th.input_frame().show(ui, |ui| {
+                                if ui
+                                    .add(
+                                        egui::TextEdit::singleline(&mut p.antigravity_workspace)
+                                            .frame(false)
+                                            .desired_width(field_w)
+                                            .hint_text("留空为用户主目录"),
+                                    )
+                                    .changed()
+                                {
+                                    changed = true;
+                                }
+                            });
+                            ui.end_row();
+
+                            ui.label(egui::RichText::new("CLI 路径").size(12.5).color(th.text_muted));
+                            th.input_frame().show(ui, |ui| {
+                                if ui
+                                    .add(
+                                        egui::TextEdit::singleline(&mut p.antigravity_bin)
+                                            .frame(false)
+                                            .desired_width(field_w)
+                                            .hint_text("留空自动探测本机 Antigravity CLI (agy.exe)"),
                                     )
                                     .changed()
                                 {
@@ -2403,7 +2621,7 @@ impl App {
             ui.add_space(6.0);
             ui.label(
                 egui::RichText::new(
-                    "端到端模式：全双工 ~440ms 自然回应、可随时插话，遇到查文件/写代码/看图自动委托 WorkBuddy / DSH 执行并语音汇报。"
+                    "端到端模式：全双工 ~440ms 自然回应、可随时插话，遇到查文件/写代码/看图自动委托 WorkBuddy / DSH / Antigravity 执行并语音汇报。"
                 )
                 .size(11.5)
                 .color(th.text_muted),
@@ -2541,6 +2759,9 @@ impl App {
 
         if changed {
             let _ = self.pet_chat.dsh.save();
+        }
+        if refresh_agy_models_now {
+            self.pet_chat.refresh_antigravity_models(ui.ctx().clone());
         }
     }
 
