@@ -5,7 +5,7 @@
 ## 目录结构
 
 - **`xiaotang-daozai/`**：唯一核心 Rust 工程目录
-  - `src/`：岛仔灵动岛主体 + 原生 Rust 桌宠（`desktop_pet.rs` / `desktop_pet_ui.rs`）、AI 对话（`pet_chat.rs`）、Clash/Mihomo 代理控制（`clash_proxy.rs`）、离线高精度语音通话（`voice_call.rs`）、全局快捷键（`global_hotkeys.rs`）等
+  - `src/`：岛仔灵动岛主体（`app.rs`、`app/`）+ 原生 Rust 桌宠（`desktop_pet.rs`、`desktop_pet/`、`desktop_pet_ui.rs`、`desktop_pet_ui/`）、AI 对话（`pet_chat/`）、Clash/Mihomo 代理控制（`clash_proxy.rs`、`clash_proxy/`）、离线高精度语音通话（`voice_call.rs`）、全局快捷键（`global_hotkeys.rs`）等
   - `assets/voice_bridge.py`：SenseVoice + Silero VAD + Edge-TTS 语音桥接脚本
   - `resources/clash/`：随仓库提供的脱敏代理内核包；`scripts/setup-assets.ps1` 负责解压和初始化
   - `prebuilt/daozai.exe`：随 `main` 提供的 Windows x64 程序，克隆后可直接启动
